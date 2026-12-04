@@ -6,6 +6,17 @@ defmodule Recurse.Gateway.EtsTables do
   Reads and writes bypass this GenServer and hit ETS directly; the process
   exists solely to own the tables for the lifetime of `RecurseGateway.Supervisor`
   and hibernates immediately after creating them.
+
+  ## Ownership & Restart Semantics
+
+    * **Test-fallback ownership:** When `Recurse.Gateway.EtsTables` is not
+      running (for example in isolated unit tests that do not boot the full
+      gateway supervision tree), `ensure_table!/2` falls back to creating the
+      ETS table owned by the calling process so unit tests remain self-contained.
+    * **Owner restart:** If this owner process is restarted by its supervisor,
+      the BEAM drops its owned ETS tables and `init/1` recreates them empty.
+      In-memory state stored in these tables — including the bypass DNS cache
+      and audit-agent per-principal rate-limit counters — resets on restart.
   """
 
   use GenServer

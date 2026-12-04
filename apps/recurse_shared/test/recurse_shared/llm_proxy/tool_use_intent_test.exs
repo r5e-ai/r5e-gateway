@@ -137,8 +137,9 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
     test "characterizes OTP 29 map iteration order for tool_args_hash across 3, 32, 33, 64, and 128 keys" do
       # Track 0 equivalence gate: OTP 29 changed large-map (>32 keys) iteration
       # order, which changes Jason.encode!(map) bytes for maps with >32 keys.
-      # Pin the exact current OTP 29 digests here without altering Track 0
-      # hashing semantics; explicit canonicalization is deferred to Wave 2.
+      # This characterization test pins current Track 0 OTP 29 digests without
+      # altering Track 0 hashing semantics; Wave 2 replaces Jason.encode!/1
+      # here with canonical RFC 8785 (JCS) encoding (key-order invariant).
       expected_by_key_count = %{
         3 => "240841767e98f2d7e5f39e09141d7046af4a744978789e7d8ab4610d5f9d8c18",
         32 => "b9530e32bce31b010ba36a7a3b6854b69ed559d70d86574a18e945c2bf3c9d11",

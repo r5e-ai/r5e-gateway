@@ -190,23 +190,19 @@ defmodule Recurse.Shared.LlmProxy.Parsers.Shared do
   end
 
   # Returns {block_with_terminator_stripped, terminator, remainder} or
-  # :not_found. All three separators are searched and the earliest wins,
-  # so a stream that mixes LF, CRLF and CR blocks splits at the right
-  # place.
+  # :not_found. All three separators are searched in a single pass and
+  # the earliest wins, so a stream that mixes LF, CRLF and CR blocks
+  # splits at the right place without rescanning the remainder.
+  @sse_terminators ["\n\n", "\r\n\r\n", "\r\r"]
+
   defp find_sse_terminator(binary) do
-    [
-      {"\n\n", :binary.match(binary, "\n\n")},
-      {"\r\n\r\n", :binary.match(binary, "\r\n\r\n")},
-      {"\r\r", :binary.match(binary, "\r\r")}
-    ]
-    |> Enum.reject(fn {_sep, m} -> m == :nomatch end)
-    |> Enum.min_by(fn {_sep, {start, _len}} -> start end, fn -> nil end)
-    |> case do
-      nil ->
+    case :binary.match(binary, @sse_terminators) do
+      :nomatch ->
         :not_found
 
-      {sep, {start, len}} ->
+      {start, len} ->
         prefix = :binary.part(binary, 0, start)
+        sep = :binary.part(binary, start, len)
         suffix = :binary.part(binary, start + len, byte_size(binary) - start - len)
         {prefix, sep, suffix}
     end

@@ -427,15 +427,22 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponses do
   # direct concat of all `:forward` directive bytes equals what the
   # client would see.
   defp handle_sse_events(state, events) do
-    Enum.reduce(events, {state, [], []}, fn ev, {st, intents_acc, directives_acc} ->
-      raw_size = byte_size(ev.raw) + 2
-      raw_bytes = ev.raw <> "\n\n"
+    {final_state, intents_rev, directives_rev} =
+      Enum.reduce(events, {state, [], []}, fn ev, {st, intents_acc, directives_acc} ->
+        raw_size = byte_size(ev.raw) + 2
+        raw_bytes = ev.raw <> "\n\n"
 
-      {st2, new_intents, new_directives} =
-        handle_event_payload(st, ev.data, raw_bytes, raw_size)
+        {st2, new_intents, new_directives} =
+          handle_event_payload(st, ev.data, raw_bytes, raw_size)
 
-      {st2, intents_acc ++ new_intents, directives_acc ++ new_directives}
-    end)
+        {
+          st2,
+          Enum.reverse(new_intents, intents_acc),
+          Enum.reverse(new_directives, directives_acc)
+        }
+      end)
+
+    {final_state, Enum.reverse(intents_rev), Enum.reverse(directives_rev)}
   end
 
   # Decode one event payload (a JSON object as a string), classify its

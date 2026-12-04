@@ -523,15 +523,15 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesTest do
 
   describe "performance smoke (P-001)" do
     @tag :perf
-    test "per-chunk overhead stays within smoke ceiling for a 64KB-padded fixture (light verification)" do
+    test "per-chunk overhead < 50ms for a 64KB-padded fixture (light verification)" do
       events = load_events("parallel_tool_calls.jsonl")
       base = render_sse(events)
 
       # Pad to ~64KB by appending an unknown-event JSON. We measure the
       # parser's ability to handle a real-looking 64KB payload in one
-      # shot. Warm up once to avoid cold-container JIT/module-load variance,
-      # then assert against a 150ms ceiling so CI/Docker jitter does not
-      # flake while pathological regressions still fail loudly.
+      # shot. Warm up once to avoid first-run JIT/module-load variance,
+      # then assert against the 50ms smoke ceiling (the 5ms p95 target
+      # remains the design goal; this test guards against regressions).
       padding =
         for _ <- 1..1500 do
           ~s({"type":"response.brand.new.event","whatever":42})
@@ -553,7 +553,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesTest do
         end)
 
       assert length(intents) == length(warm_intents)
-      assert time_us < 150_000, "parse_chunk took #{time_us}us; budget 150000us"
+      assert time_us < 50_000, "parse_chunk took #{time_us}us; budget 50000us"
     end
   end
 

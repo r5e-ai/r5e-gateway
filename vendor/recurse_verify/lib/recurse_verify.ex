@@ -1672,6 +1672,8 @@ defmodule RecurseVerify do
 
   # The ref declaration at an RFC 6901 pointer, walked out of the Kind the
   # citing event admitted.
+  defp declaration_for(_event, entry, _index) when not is_map(entry), do: nil
+
   defp declaration_for(event, entry, index) do
     with payload when is_map(payload) <- index.payloads[event["hash"]],
          kind when is_map(kind) <- index.kinds[target_path(payload)],

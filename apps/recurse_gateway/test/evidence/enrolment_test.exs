@@ -995,4 +995,22 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
     assert {:error, :chain_has_no_top} =
              Enrolment.standing(chain_with_top, gateway.key_id, own_key, [])
   end
+
+  test "Admission maps bare :error from SessionName.parts/1 and badge/1 to caller-visible error tuples" do
+    alias Recurse.Gateway.Provenance.Admission
+
+    # Empty tenant produces a session name that SessionName.parts/1 rejects
+    # with bare `:error`, which open_session/2 maps to `:invalid_session_scope`.
+    assert {:error, :invalid_session_scope} =
+             Admission.open_session(
+               %{"clientSessionId" => "client-1"},
+               %{tenant: "", principal: "urn:r5e:principal:t:alice"}
+             )
+
+    # Unknown or malformed badge ref causes badge/1 to return bare `:error`,
+    # which revoke_badge/2 maps to `:no_such_badge`.
+    missing_ref = "evidence:sha256:" <> String.duplicate("00", 32)
+    assert {:error, :no_such_badge} = Admission.revoke_badge(missing_ref, "lost key")
+    assert {:error, :no_such_badge} = Admission.revoke_badge("not-a-badge-ref", "lost key")
+  end
 end
