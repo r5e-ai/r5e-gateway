@@ -457,5 +457,20 @@ defmodule Recurse.Provenance.Key do
   defp mod_pow(base, exponent, modulus),
     do: :binary.decode_unsigned(:crypto.mod_pow(base, exponent, modulus))
 
-  defp der(r, s), do: :public_key.der_encode(:"ECDSA-Sig-Value", {:"ECDSA-Sig-Value", r, s})
+  # Pure-Elixir ASN.1 DER encoder for ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }.
+  # Avoids relying on :public_key / :asn1 code-path availability during offline verification.
+  defp der(r, s) when r >= 1 and s >= 1 do
+    content = der_int(r) <> der_int(s)
+    <<0x30, byte_size(content), content::binary>>
+  end
+
+  defp der_int(n) do
+    bytes =
+      case :binary.encode_unsigned(n) do
+        <<1::1, _::bitstring>> = raw -> <<0, raw::binary>>
+        raw -> raw
+      end
+
+    <<0x02, byte_size(bytes), bytes::binary>>
+  end
 end

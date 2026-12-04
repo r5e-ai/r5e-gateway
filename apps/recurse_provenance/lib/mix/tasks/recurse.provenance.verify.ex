@@ -28,6 +28,8 @@ defmodule Mix.Tasks.Recurse.Provenance.Verify do
   """
   use Mix.Task
 
+  @requirements ["app.config"]
+
   alias Recurse.Provenance.{Export, Suite}
 
   @impl true
