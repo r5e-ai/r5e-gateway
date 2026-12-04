@@ -612,6 +612,210 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
     assert byte_size(Base.decode64!(v2_id_doc["sealedPrivate"])) == 3_184
   end
 
+  test "v1->v2 upgrade during transient KMS outage stays memory-only (never wraps new epochs under v1 X25519) and recovers cleanly to ML-KEM-1024",
+       ctx do
+    keys_dir = Path.join(ctx.dir, "spool-keys")
+    content_dir = Path.join(ctx.dir, "content")
+    File.mkdir_p!(keys_dir)
+    File.mkdir_p!(content_dir)
+
+    {v1_pub, v1_priv} = Spool.identity_keypair()
+    v1_id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+
+    v1_ctx =
+      "urn:r5e:spool-identity:#{ctx.deployment}:#{v1_id}:" <>
+        Base.encode16(:crypto.hash(:sha256, v1_pub), case: :lower)
+
+    {:ok, v1_wrapped} = FakeKeyService.wrap(ctx.fake, v1_priv, v1_ctx)
+
+    v1_id_path = Path.join(keys_dir, "identity-#{v1_id}.json")
+
+    File.write!(
+      v1_id_path,
+      JSON.encode!(%{
+        "v" => 1,
+        "deployment" => ctx.deployment,
+        "identity" => v1_id,
+        "public" => Base.encode64(v1_pub),
+        "wrapped" => Base.encode64(v1_wrapped),
+        "keyService" => FakeKeyService.describe(ctx.fake),
+        "createdAt" => "2026-10-01T00:00:00Z"
+      })
+    )
+
+    v1_epoch = :crypto.strong_rand_bytes(16)
+    v1_dek = :crypto.strong_rand_bytes(32)
+    v1_epoch_hex = Base.encode16(v1_epoch, case: :lower)
+
+    {:ok, %{ephemeral: e_pub, sealed: s_dek}} =
+      Spool.seal_epoch(v1_dek, v1_epoch, ctx.deployment, v1_pub)
+
+    v1_epoch_path = Path.join(keys_dir, "epoch-#{v1_epoch_hex}.json")
+
+    File.write!(
+      v1_epoch_path,
+      JSON.encode!(%{
+        "v" => 1,
+        "deployment" => ctx.deployment,
+        "epoch" => v1_epoch_hex,
+        "identity" => v1_id,
+        "ephemeral" => Base.encode64(e_pub),
+        "sealed" => Base.encode64(s_dek),
+        "createdAt" => "2026-10-01T00:00:01Z"
+      })
+    )
+
+    # Simulate transient KMS unavailability on v1->v2 upgrade boot.
+    FakeKeyService.set_available(ctx.fake, false)
+    start_runtime(ctx, grace_seconds: 0)
+
+    # Current epoch MUST be memory-only; NO new v1 epoch file may be written!
+    {:ok, outage_epoch, _} = SpoolKeys.current()
+    outage_hex = Base.encode16(outage_epoch, case: :lower)
+    assert Path.wildcard(Path.join(keys_dir, "epoch-*.json")) == [v1_epoch_path]
+    assert Path.wildcard(Path.join(keys_dir, "identity-*.json")) == [v1_id_path]
+    refute File.exists?(Path.join(keys_dir, "epoch-#{outage_hex}.json"))
+    assert {:error, {:key_service_unavailable, _}} = SpoolKeys.fetch(v1_epoch)
+
+    request = body(12_000)
+    assert {:ok, _} = Call.record(call_state(request, "ok"))
+
+    # Bring KMS back: v1 unlocks read-only, fresh v2 ML-KEM-1024 identity is
+    # created, and outage_epoch is durably resealed under v2 (ML-KEM-1024).
+    FakeKeyService.set_available(ctx.fake, true)
+
+    wait_until(fn ->
+      File.exists?(Path.join(keys_dir, "epoch-#{outage_hex}.json")) and
+        match?({:ok, ^v1_dek}, SpoolKeys.fetch(v1_epoch))
+    end)
+
+    outage_doc = Path.join(keys_dir, "epoch-#{outage_hex}.json") |> File.read!() |> JSON.decode!()
+    assert outage_doc["v"] == 2
+    assert outage_doc["alg"] == "ml-kem-1024"
+    assert outage_doc["identity"] != v1_id
+
+    assert :ok = Runtime.flush()
+    assert {:ok, ^request} = stored(ctx.handle, request)
+
+    # Once nothing waits under v1_epoch, sweeping retires both v1_epoch AND v1 identity file.
+    assert %{held: held} = SpoolKeys.sweep()
+    refute v1_epoch in held
+    refute File.exists?(v1_epoch_path)
+    refute File.exists?(v1_id_path)
+  end
+
+  test "KMS recovery after v2 outage-created epoch does not crash open_epoch_doc(nil, ...) and self-heals epoch docs from disk",
+       ctx do
+    # 1. Initial boot creates a v2 identity and writes a waiting R5ES2 file under epoch 1.
+    start_runtime(ctx)
+    {:ok, first_epoch, _} = SpoolKeys.current()
+    first_req = body(70_000)
+
+    FakeKeyService.set_available(ctx.fake, false)
+    assert {:ok, _} = Call.record(call_state(first_req, "r1"))
+    assert {:error, :not_shipped} = Runtime.flush()
+    stop_runtime()
+
+    # 2. Reboot while KMS is STILL down: v2 identity is unverified, first_epoch is :pending,
+    #    and new_epoch seals a second epoch under the same v2 identity.
+    start_runtime(ctx)
+    spool_keys_pid = Process.whereis(SpoolKeys)
+    mon = Process.monitor(spool_keys_pid)
+    {:ok, second_epoch, _} = SpoolKeys.current()
+    assert second_epoch != first_epoch
+    assert {:error, {:key_service_unavailable, _}} = SpoolKeys.fetch(first_epoch)
+
+    # Also force doc: nil on first_epoch in GenServer state to exercise disk self-healing directly.
+    :sys.replace_state(spool_keys_pid, fn st ->
+      put_in(st.epochs[first_epoch].doc, nil)
+    end)
+
+    second_req = body(68_000)
+    assert {:ok, _} = Call.record(call_state(second_req, "r2"))
+
+    # 3. Restore KMS and wait for :retry_identity to unlock v2 identity & open epochs.
+    FakeKeyService.set_available(ctx.fake, true)
+
+    wait_until(fn ->
+      match?({:ok, _}, SpoolKeys.fetch(first_epoch)) and
+        match?({:ok, _}, SpoolKeys.fetch(second_epoch))
+    end)
+
+    # SpoolKeys must have stayed alive (no BadMapError crash on open_epoch_doc(nil, ...)).
+    refute_received {:DOWN, ^mon, :process, ^spool_keys_pid, _}
+    assert Process.whereis(SpoolKeys) == spool_keys_pid
+    Process.demonitor(mon, [:flush])
+
+    assert :ok = Runtime.flush()
+    assert {:ok, ^first_req} = stored(ctx.handle, first_req)
+    assert {:ok, ^second_req} = stored(ctx.handle, second_req)
+  end
+
+  test "lose_identity shreds retired v1 identity and waiting epoch files when KMS key version is retired",
+       ctx do
+    keys_dir = Path.join(ctx.dir, "spool-keys")
+    File.mkdir_p!(keys_dir)
+
+    {v1_pub, v1_priv} = Spool.identity_keypair()
+    v1_id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+
+    v1_ctx =
+      "urn:r5e:spool-identity:#{ctx.deployment}:#{v1_id}:" <>
+        Base.encode16(:crypto.hash(:sha256, v1_pub), case: :lower)
+
+    {:ok, v1_wrapped} = FakeKeyService.wrap(ctx.fake, v1_priv, v1_ctx)
+    v1_id_path = Path.join(keys_dir, "identity-#{v1_id}.json")
+
+    File.write!(
+      v1_id_path,
+      JSON.encode!(%{
+        "v" => 1,
+        "deployment" => ctx.deployment,
+        "identity" => v1_id,
+        "public" => Base.encode64(v1_pub),
+        "wrapped" => Base.encode64(v1_wrapped),
+        "keyService" => FakeKeyService.describe(ctx.fake),
+        "createdAt" => "2026-10-01T00:00:00Z"
+      })
+    )
+
+    v1_epoch = :crypto.strong_rand_bytes(16)
+    v1_dek = :crypto.strong_rand_bytes(32)
+    v1_epoch_hex = Base.encode16(v1_epoch, case: :lower)
+
+    {:ok, %{ephemeral: e_pub, sealed: s_dek}} =
+      Spool.seal_epoch(v1_dek, v1_epoch, ctx.deployment, v1_pub)
+
+    v1_epoch_path = Path.join(keys_dir, "epoch-#{v1_epoch_hex}.json")
+
+    File.write!(
+      v1_epoch_path,
+      JSON.encode!(%{
+        "v" => 1,
+        "deployment" => ctx.deployment,
+        "epoch" => v1_epoch_hex,
+        "identity" => v1_id,
+        "ephemeral" => Base.encode64(e_pub),
+        "sealed" => Base.encode64(s_dek),
+        "createdAt" => "2026-10-01T00:00:01Z"
+      })
+    )
+
+    # Retire key version 1 in KMS so unlocking v1 identity returns :not_unwrappable.
+    :ok = FakeKeyService.rotate(ctx.fake)
+    :ok = FakeKeyService.set_min_decryption_version(ctx.fake, 2)
+
+    start_runtime(ctx)
+
+    refute File.exists?(v1_id_path)
+    refute File.exists?(v1_epoch_path)
+    assert {:error, :staged_content_lost} = SpoolKeys.fetch(v1_epoch)
+
+    # A fresh v2 ML-KEM-1024 identity is provisioned cleanly.
+    assert [v2_id_path] = Path.wildcard(Path.join(keys_dir, "identity-*.json"))
+    assert JSON.decode!(File.read!(v2_id_path))["v"] == 2
+  end
+
   test "without a key service the spool stays as it was" do
     capture = PayloadCapture.init(spool?: true)
     refute match?({:sealed, _, _}, capture.spool)

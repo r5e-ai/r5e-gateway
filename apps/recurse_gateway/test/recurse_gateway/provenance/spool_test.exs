@@ -435,5 +435,13 @@ defmodule Recurse.Gateway.Provenance.SpoolTest do
                  id_pub
                )
     end
+
+    test "public_of/1 returns empty binary on wrong-size or non-binary keys without crashing" do
+      assert Spool.public_of(<<>>) == <<>>
+      assert Spool.public_of(:crypto.strong_rand_bytes(16)) == <<>>
+      assert Spool.public_of(:crypto.strong_rand_bytes(64)) == <<>>
+      assert Spool.public_of(nil) == <<>>
+      assert Spool.public_of(:not_a_key) == <<>>
+    end
   end
 end

@@ -161,14 +161,31 @@ defmodule Recurse.Shared.Ulid do
 
   defp ensure_state do
     case :persistent_term.get(@pt_key, :unset) do
-      :unset ->
-        state = {:atomics.new(1, signed: false), :crypto.strong_rand_bytes(32)}
-        :persistent_term.put(@pt_key, state)
-        :persistent_term.get(@pt_key)
-
-      state ->
-        state
+      :unset -> init_state_once()
+      state -> state
     end
+  end
+
+  # Serialize cold-start lazy initialization on the local node so concurrent
+  # callers that race before `init/0` share one `:atomics` slot and boot secret
+  # without overwriting `:persistent_term`. Each caller passes `self()` as the
+  # `:global` lock requester id so locks are mutually exclusive across processes.
+  defp init_state_once do
+    :global.trans(
+      {{__MODULE__, :init}, self()},
+      fn ->
+        case :persistent_term.get(@pt_key, :unset) do
+          :unset ->
+            state = {:atomics.new(1, signed: false), :crypto.strong_rand_bytes(32)}
+            :persistent_term.put(@pt_key, state)
+            state
+
+          state ->
+            state
+        end
+      end,
+      [node()]
+    )
   end
 
   defp claim_slot(atomic_ref, now_ms) do

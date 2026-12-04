@@ -91,6 +91,51 @@ defmodule Recurse.Gateway.Tls.Config do
     filter_available_groups!(groups)
   end
 
+  @type trusted_cidr :: {:v4, <<_::32>>, 0..32} | {:v6, <<_::128>>, 0..128}
+
+  @doc """
+  Parse a trusted PROXY Protocol v2 peer IP/CIDR allowlist (e.g. from
+  `R5E_PROXY_PROTOCOL_V2_TRUSTED_PEERS` or keyword config) into validated
+  CIDR tuples.
+
+  Accepts `nil`, `""`, comma-separated strings (e.g. `"10.0.0.0/8, 127.0.0.1/32, ::1/128"`),
+  bare IPs (treated as `/32` for IPv4 or `/128` for IPv6), or lists of
+  strings / IP tuples / `{ip_tuple, prefix}` / pre-parsed CIDR tuples.
+  Raises `ArgumentError` on malformed entries.
+  """
+  @spec parse_trusted_peers!(
+          nil
+          | String.t()
+          | [
+              String.t()
+              | :inet.ip_address()
+              | {:inet.ip_address(), non_neg_integer()}
+              | trusted_cidr()
+            ]
+        ) :: [trusted_cidr()]
+  def parse_trusted_peers!(nil), do: []
+  def parse_trusted_peers!(""), do: []
+
+  def parse_trusted_peers!(raw) when is_binary(raw) do
+    raw
+    |> String.split(",", trim: true)
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.map(&parse_trusted_peer_entry!/1)
+    |> Enum.uniq()
+  end
+
+  def parse_trusted_peers!(entries) when is_list(entries) do
+    entries
+    |> Enum.map(&parse_trusted_peer_entry!/1)
+    |> Enum.uniq()
+  end
+
+  def parse_trusted_peers!(other) do
+    raise ArgumentError,
+          "invalid proxy_protocol_v2_trusted_peers #{inspect(other)}; expected string or list of IP/CIDRs"
+  end
+
   @doc """
   Build Bandit child options for `:http` or `:https` (including OTP 29 PQ
   TLS 1.3 defaults and optional PROXY Protocol v2 transport).
@@ -114,6 +159,12 @@ defmodule Recurse.Gateway.Tls.Config do
 
   @doc """
   Build OTP `:ssl` server `transport_options` for PQ TLS 1.3 termination.
+
+  PROXY Protocol v2 options (`:proxy_protocol_v2_timeout`,
+  `:proxy_protocol_v2_trusted_peers`) are included ONLY when
+  `proxy_protocol_v2?: true` is explicitly set; stock Bandit/ThousandIsland
+  SSL transport passes `transport_options` directly to `:ssl.listen/2`, which
+  rejects unknown options with `badarg`.
   """
   @spec ssl_transport_options(keyword()) :: keyword()
   def ssl_transport_options(opts \\ []) do
@@ -121,18 +172,42 @@ defmodule Recurse.Gateway.Tls.Config do
     ciphers = resolve_ciphers(versions)
     groups = parse_supported_groups!(Keyword.get(opts, :supported_groups))
     alpn = Keyword.get(opts, :alpn_preferred_protocols, ["h2", "http/1.1"])
+    proxy_v2? = Keyword.get(opts, :proxy_protocol_v2?, false) == true
 
-    [
-      versions: versions,
-      ciphers: ciphers,
-      honor_cipher_order: true,
-      honor_ecc_order: true,
-      supported_groups: groups,
-      alpn_preferred_protocols: alpn
-    ]
-    |> maybe_put(:cacertfile, Keyword.get(opts, :cacertfile))
-    |> maybe_put(:proxy_protocol_v2_timeout, Keyword.get(opts, :proxy_protocol_v2_timeout))
-    |> Keyword.merge(Keyword.get(opts, :extra_transport_options, []))
+    base =
+      [
+        versions: versions,
+        ciphers: ciphers,
+        honor_cipher_order: true,
+        honor_ecc_order: true,
+        supported_groups: groups,
+        alpn_preferred_protocols: alpn
+      ]
+      |> maybe_put(:cacertfile, Keyword.get(opts, :cacertfile))
+
+    with_proxy =
+      if proxy_v2? do
+        trusted_peers = parse_trusted_peers!(Keyword.get(opts, :proxy_protocol_v2_trusted_peers))
+
+        base
+        |> maybe_put(:proxy_protocol_v2_timeout, Keyword.get(opts, :proxy_protocol_v2_timeout))
+        |> Keyword.put(:proxy_protocol_v2_trusted_peers, trusted_peers)
+      else
+        base
+      end
+
+    extra =
+      opts
+      |> Keyword.get(:extra_transport_options, [])
+      |> then(fn kw ->
+        if proxy_v2? do
+          kw
+        else
+          Keyword.drop(kw, [:proxy_protocol_v2_timeout, :proxy_protocol_v2_trusted_peers])
+        end
+      end)
+
+    Keyword.merge(with_proxy, extra)
   end
 
   defp https_opts(opts) do
@@ -158,6 +233,74 @@ defmodule Recurse.Gateway.Tls.Config do
       otp_app: Keyword.get(opts, :otp_app, :recurse_gateway),
       thousand_island_options: ti_opts
     ]
+  end
+
+  defp parse_trusted_peer_entry!({:v4, <<_::32>>, prefix} = cidr) when prefix in 0..32, do: cidr
+  defp parse_trusted_peer_entry!({:v6, <<_::128>>, prefix} = cidr) when prefix in 0..128, do: cidr
+
+  defp parse_trusted_peer_entry!({a, b, c, d})
+       when a in 0..255 and b in 0..255 and c in 0..255 and d in 0..255 do
+    {:v4, <<a, b, c, d>>, 32}
+  end
+
+  defp parse_trusted_peer_entry!({a, b, c, d, e, f, g, h})
+       when a in 0..65_535 and b in 0..65_535 and c in 0..65_535 and d in 0..65_535 and
+              e in 0..65_535 and f in 0..65_535 and g in 0..65_535 and h in 0..65_535 do
+    {:v6, <<a::16, b::16, c::16, d::16, e::16, f::16, g::16, h::16>>, 128}
+  end
+
+  defp parse_trusted_peer_entry!({{a, b, c, d}, prefix})
+       when a in 0..255 and b in 0..255 and c in 0..255 and d in 0..255 and prefix in 0..32 do
+    {:v4, <<a, b, c, d>>, prefix}
+  end
+
+  defp parse_trusted_peer_entry!({{a, b, c, d, e, f, g, h}, prefix})
+       when a in 0..65_535 and b in 0..65_535 and c in 0..65_535 and d in 0..65_535 and
+              e in 0..65_535 and f in 0..65_535 and g in 0..65_535 and h in 0..65_535 and
+              prefix in 0..128 do
+    {:v6, <<a::16, b::16, c::16, d::16, e::16, f::16, g::16, h::16>>, prefix}
+  end
+
+  defp parse_trusted_peer_entry!(raw) when is_binary(raw) do
+    trimmed = String.trim(raw)
+
+    case String.split(trimmed, "/") do
+      [ip_str] ->
+        ip_str |> parse_strict_ip!(trimmed) |> parse_trusted_peer_entry!()
+
+      [ip_str, prefix_str] ->
+        ip = parse_strict_ip!(ip_str, trimmed)
+        max_prefix = if tuple_size(ip) == 4, do: 32, else: 128
+
+        case Integer.parse(prefix_str) do
+          {prefix, ""} when prefix >= 0 and prefix <= max_prefix ->
+            parse_trusted_peer_entry!({ip, prefix})
+
+          _ ->
+            raise ArgumentError,
+                  "invalid CIDR prefix length in proxy_protocol_v2_trusted_peers entry #{inspect(trimmed)}"
+        end
+
+      _ ->
+        raise ArgumentError,
+              "invalid CIDR in proxy_protocol_v2_trusted_peers entry #{inspect(trimmed)}"
+    end
+  end
+
+  defp parse_trusted_peer_entry!(other) do
+    raise ArgumentError,
+          "invalid proxy_protocol_v2_trusted_peers entry #{inspect(other)}"
+  end
+
+  defp parse_strict_ip!(ip_str, original) do
+    case :inet.parse_strict_address(String.to_charlist(ip_str)) do
+      {:ok, ip} ->
+        ip
+
+      {:error, _} ->
+        raise ArgumentError,
+              "invalid IP address in proxy_protocol_v2_trusted_peers entry #{inspect(original)}"
+    end
   end
 
   defp resolve_versions(:"tlsv1.3"), do: [:"tlsv1.3"]

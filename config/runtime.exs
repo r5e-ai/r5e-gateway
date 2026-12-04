@@ -849,8 +849,10 @@ end
 # are unset. When certs are provided (or `R5E_TLS_ENABLED=true`), terminates
 # TLS 1.3 directly in Bandit preferring `SecP384r1MLKEM1024`,
 # `X25519MLKEM768`, `SecP384r1`, `X25519` and `TLS_AES_256_GCM_SHA384`.
-# Set `R5E_PROXY_PROTOCOL_V2=true` when fronted by a TCP-passthrough load
-# balancer (e.g. NLB / HAProxy `send-proxy-v2`).
+# Set `R5E_PROXY_PROTOCOL_V2=true` and `R5E_PROXY_PROTOCOL_V2_TRUSTED_PEERS`
+# (comma-separated IP/CIDR allowlist) when fronted by a TCP-passthrough load
+# balancer (e.g. NLB / HAProxy `send-proxy-v2`). The LLM proxy port keeps
+# PROXY Protocol v2 strictly opt-in via `R5E_LLM_PROXY_PROXY_PROTOCOL_V2=true`.
 # ---------------------------------------------------------------------------
 tls_certfile = env.("R5E_TLS_CERTFILE")
 tls_keyfile = env.("R5E_TLS_KEYFILE")
@@ -859,6 +861,7 @@ tls_certs_present? = is_binary(tls_certfile) and is_binary(tls_keyfile)
 tls_enabled? = env_bool.("R5E_TLS_ENABLED", tls_certs_present?)
 proxy_v2? = env_bool.("R5E_PROXY_PROTOCOL_V2", false)
 proxy_v2_timeout_ms = env_int.("R5E_PROXY_PROTOCOL_V2_TIMEOUT_MS", "5000")
+proxy_v2_trusted_peers = env.("R5E_PROXY_PROTOCOL_V2_TRUSTED_PEERS")
 
 if tls_enabled? and not tls_certs_present? do
   raise ArgumentError,
@@ -866,25 +869,50 @@ if tls_enabled? and not tls_certs_present? do
 end
 
 if tls_enabled? do
-  config :recurse_gateway,
-    http_scheme: :https,
-    http_tls: [
+  http_tls_opts =
+    [
       certfile: tls_certfile,
       keyfile: tls_keyfile,
       cacertfile: tls_cacertfile,
       supported_groups: env.("R5E_TLS_SUPPORTED_GROUPS"),
       min_version: env.("R5E_TLS_MIN_VERSION") || "tlsv1.3",
-      proxy_protocol_v2?: proxy_v2?,
-      proxy_protocol_v2_timeout: proxy_v2_timeout_ms
-    ]
+      proxy_protocol_v2?: proxy_v2?
+    ] ++
+      if proxy_v2? do
+        [
+          proxy_protocol_v2_timeout: proxy_v2_timeout_ms,
+          proxy_protocol_v2_trusted_peers: proxy_v2_trusted_peers
+        ]
+      else
+        []
+      end
+
+  config :recurse_gateway,
+    http_scheme: :https,
+    http_tls: http_tls_opts
 end
 
 if llm_proxy_enabled? do
-  config :recurse_gateway,
-    llm_proxy_tls: [
+  llm_proxy_v2? = env_bool.("R5E_LLM_PROXY_PROXY_PROTOCOL_V2", false)
+
+  llm_proxy_v2_trusted_peers =
+    env.("R5E_LLM_PROXY_PROXY_PROTOCOL_V2_TRUSTED_PEERS") || proxy_v2_trusted_peers
+
+  llm_proxy_tls_opts =
+    [
       supported_groups: env.("R5E_TLS_SUPPORTED_GROUPS"),
       min_version: env.("R5E_TLS_MIN_VERSION") || "tlsv1.3",
-      proxy_protocol_v2?: env_bool.("R5E_LLM_PROXY_PROXY_PROTOCOL_V2", proxy_v2?),
-      proxy_protocol_v2_timeout: proxy_v2_timeout_ms
-    ]
+      proxy_protocol_v2?: llm_proxy_v2?
+    ] ++
+      if llm_proxy_v2? do
+        [
+          proxy_protocol_v2_timeout: proxy_v2_timeout_ms,
+          proxy_protocol_v2_trusted_peers: llm_proxy_v2_trusted_peers
+        ]
+      else
+        []
+      end
+
+  config :recurse_gateway,
+    llm_proxy_tls: llm_proxy_tls_opts
 end

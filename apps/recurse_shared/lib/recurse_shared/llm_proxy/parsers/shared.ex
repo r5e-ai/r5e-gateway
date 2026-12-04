@@ -363,6 +363,43 @@ defmodule Recurse.Shared.LlmProxy.Parsers.Shared do
 
   def json_buffer_push(%JsonBuffer{} = buf, _not_binary), do: buf
 
+  # Candidate continuations padded to >= 6 bytes so Erlang `:json` cannot defer
+  # validation of trailing escapes, lone high surrogates, UTF-8 sequences, or
+  # literals across a short EOF boundary.
+  @partial_json_probes [
+    "0      ",
+    "\"a\"    ",
+    "}      ",
+    "]      ",
+    ",      ",
+    ":      ",
+    "n      ",
+    "0000      ",
+    "000       ",
+    "00        ",
+    "0         ",
+    "00\\uDC00  ",
+    "0\\uDC00   ",
+    "\\uDC00    ",
+    "uDC00     ",
+    "DC00      ",
+    "C00       ",
+    <<0x80>> <> "      ",
+    <<0x80, 0x80>> <> "      ",
+    <<0xA0, 0x80>> <> "      ",
+    <<0x90, 0x80, 0x80>> <> "      ",
+    <<0x80, 0x80, 0x80>> <> "      ",
+    "rue    ",
+    "ue     ",
+    "e      ",
+    "alse   ",
+    "lse    ",
+    "se     ",
+    "ull    ",
+    "ll     ",
+    "l      "
+  ]
+
   @doc """
   Try to decode the buffer as a complete JSON value. Returns
   `{:ok, decoded}` if the buffer is currently a complete JSON value,
@@ -370,8 +407,11 @@ defmodule Recurse.Shared.LlmProxy.Parsers.Shared do
   input. Does NOT mutate the buffer; caller decides whether to reset
   it after a successful decode.
 
-  Total over byte input — uses Elixir stdlib `JSON.decode/1` (`{:unexpected_end, pos}`
-  distinguishes truncated/streaming input from structural errors) and never raises.
+  Total over byte input — uses Elixir stdlib `JSON.decode/1` and verifies
+  `:unexpected_end` states with `:json.decode_start/3` + `:json.decode_continue/2`
+  so lone high surrogates (`"\\uD800"`), invalid short `\\u` escapes, and bad
+  literal prefixes near EOF are classified immediately as `{:error, _}` rather
+  than `{:partial, raw}`. Never raises.
   """
   @spec json_buffer_try_decode(json_buffer()) ::
           {:ok, term()} | {:partial, binary()} | {:error, term()}
@@ -380,9 +420,36 @@ defmodule Recurse.Shared.LlmProxy.Parsers.Shared do
   def json_buffer_try_decode(%JsonBuffer{raw: raw}) do
     case JSON.decode(raw) do
       {:ok, value} -> {:ok, value}
-      {:error, {:unexpected_end, _pos}} -> {:partial, raw}
+      {:error, {:unexpected_end, pos}} -> classify_unexpected_end(raw, pos)
       {:error, reason} -> {:error, reason}
     end
+  end
+
+  defp classify_unexpected_end(raw, pos) do
+    case :json.decode_start(raw, :ok, %{}) do
+      {:continue, cont} ->
+        if extendable_json_prefix?(cont) do
+          {:partial, raw}
+        else
+          {:error, {:unexpected_sequence, pos, raw}}
+        end
+
+      _other ->
+        {:error, {:unexpected_end, pos}}
+    end
+  catch
+    :error, reason -> {:error, reason}
+  end
+
+  defp extendable_json_prefix?(cont) do
+    Enum.any?(@partial_json_probes, fn probe ->
+      try do
+        _ = :json.decode_continue(probe, cont)
+        true
+      catch
+        :error, _ -> false
+      end
+    end)
   end
 
   @doc "Return the raw buffer contents (used by callers that need to hash/forward the bytes)."

@@ -46,7 +46,22 @@ defmodule Recurse.Shared.LlmProxy.Parsers.SharedJsonBufferTest do
         "{123: 1}",
         "{\"a\": 01}",
         <<0xFF, 0xFE>>,
-        "{\"a\":\"" <> <<0xFF>>
+        "{\"a\":\"" <> <<0xFF>>,
+        # Lone high surrogates at or near end of stream MUST fail closed, never :partial.
+        "\"\\uD800\"",
+        "{\"a\":\"\\uD800\"}",
+        "{\"a\":\"\\uD800\"",
+        "{\"a\":\"\\uD800x\"}",
+        "{\"a\":\"\\uD800\\n\"}",
+        "{\"a\":\"\\uD800\\u\"}",
+        "{\"a\":\"\\uD800\\u00\"}",
+        "{\"a\":\"\\uD800\\u00",
+        "{\"a\":\"\\uD800\\uDA",
+        "{\"a\":\"\\uDC00\"}",
+        "{\"a\":\"\\uDC",
+        "{\"a\":\"\\u\"",
+        "{\"a\":\"\\u00\"",
+        "{\"a\":trux"
       ]
 
       for raw <- malformed do

@@ -105,10 +105,27 @@ defmodule Recurse.Gateway.TlsPqIntegrationTest do
       end
     end
 
-    test "leaves plain HTTP untouched when scheme is :http and wires PROXY v2 when requested" do
+    test "leaves plain HTTP untouched when scheme is :http, omits PROXY v2 opts when disabled, and wires PROXY v2 when requested" do
       http = Config.bandit_opts(plug: InspectPlug, port: 0, scheme: :http)
       assert http[:scheme] == :http
       refute Keyword.has_key?(http, :thousand_island_options)
+
+      https_default =
+        Config.bandit_opts(
+          plug: InspectPlug,
+          port: 0,
+          scheme: :https,
+          certfile: "/tmp/cert.pem",
+          keyfile: "/tmp/key.pem",
+          proxy_protocol_v2?: false,
+          proxy_protocol_v2_timeout: 5_000,
+          proxy_protocol_v2_trusted_peers: "127.0.0.1/32"
+        )
+
+      ti_default = https_default[:thousand_island_options]
+      refute Keyword.has_key?(ti_default, :transport_module)
+      refute Keyword.has_key?(ti_default[:transport_options], :proxy_protocol_v2_timeout)
+      refute Keyword.has_key?(ti_default[:transport_options], :proxy_protocol_v2_trusted_peers)
 
       https_proxy =
         Config.bandit_opts(
@@ -117,11 +134,50 @@ defmodule Recurse.Gateway.TlsPqIntegrationTest do
           scheme: :https,
           certfile: "/tmp/cert.pem",
           keyfile: "/tmp/key.pem",
-          proxy_protocol_v2?: true
+          proxy_protocol_v2?: true,
+          proxy_protocol_v2_timeout: 5_000,
+          proxy_protocol_v2_trusted_peers: "127.0.0.1/32, 10.0.0.0/8"
         )
 
       assert https_proxy[:thousand_island_options][:transport_module] ==
                ProxyProtocolV2SslTransport
+
+      assert https_proxy[:thousand_island_options][:transport_options][:proxy_protocol_v2_timeout] ==
+               5_000
+
+      assert length(
+               https_proxy[:thousand_island_options][:transport_options][
+                 :proxy_protocol_v2_trusted_peers
+               ]
+             ) == 2
+    end
+
+    test "parses trusted PROXY v2 peer CIDRs and matches IPv4, IPv6, and IPv4-mapped IPv6 peers" do
+      cidrs = Config.parse_trusted_peers!("10.0.0.0/8, 127.0.0.1, ::1/128, 2001:db8::/32")
+
+      assert ProxyProtocolV2SslTransport.trusted_peer?({10, 42, 0, 9}, cidrs)
+      assert ProxyProtocolV2SslTransport.trusted_peer?({127, 0, 0, 1}, cidrs)
+
+      assert ProxyProtocolV2SslTransport.trusted_peer?(
+               {0, 0, 0, 0, 0, 0xFFFF, 0x0A00, 0x0001},
+               cidrs
+             )
+
+      assert ProxyProtocolV2SslTransport.trusted_peer?({0, 0, 0, 0, 0, 0, 0, 1}, cidrs)
+      assert ProxyProtocolV2SslTransport.trusted_peer?({0x2001, 0x0DB8, 1, 2, 0, 0, 0, 9}, cidrs)
+
+      refute ProxyProtocolV2SslTransport.trusted_peer?({192, 168, 1, 1}, cidrs)
+      refute ProxyProtocolV2SslTransport.trusted_peer?({127, 0, 0, 2}, cidrs)
+      refute ProxyProtocolV2SslTransport.trusted_peer?({0x2001, 0x0DB9, 0, 0, 0, 0, 0, 1}, cidrs)
+      refute ProxyProtocolV2SslTransport.trusted_peer?({127, 0, 0, 1}, [])
+
+      assert_raise ArgumentError, ~r/invalid CIDR prefix length/, fn ->
+        Config.parse_trusted_peers!("10.0.0.0/33")
+      end
+
+      assert_raise ArgumentError, ~r/invalid IP address/, fn ->
+        Config.parse_trusted_peers!("not-an-ip/24")
+      end
     end
   end
 
@@ -315,19 +371,73 @@ defmodule Recurse.Gateway.TlsPqIntegrationTest do
 
       recorded_groups =
         calls
-        |> Enum.map(fn rec -> EvidenceCapture.details(rec)["tlsSelectedGroup"] end)
+        |> Enum.map(fn rec -> EvidenceCapture.details(rec)["inboundTlsSelectedGroup"] end)
         |> Enum.sort()
 
       assert recorded_groups == ["secp384r1mlkem1024", "x25519mlkem768"]
 
       for rec <- calls do
         details = EvidenceCapture.details(rec)
-        assert details["tlsProtocol"] == "tlsv1.3"
-        assert details["tlsCipherSuite"] == "TLS_AES_256_GCM_SHA384"
+        assert details["inboundTlsProtocol"] == "tlsv1.3"
+        assert details["inboundTlsCipherSuite"] == "TLS_AES_256_GCM_SHA384"
+        refute Map.has_key?(details, "tlsSelectedGroup")
+        refute Map.has_key?(details, "tlsProtocol")
+        refute Map.has_key?(details, "tlsCipherSuite")
       end
     end
 
-    test "terminates PROXY Protocol v2 + PQ TLS 1.3 and preserves real client IP while rejecting non-PROXY traffic",
+    test "boots stock Bandit HTTPS cleanly with proxy_protocol_v2?: false (even when timeout is present) and completes PQ TLS 1.3 handshake",
+         %{certfile: certfile, keyfile: keyfile} do
+      bandit_opts =
+        Config.bandit_opts(
+          plug: InspectPlug,
+          port: 0,
+          ip: {127, 0, 0, 1},
+          scheme: :https,
+          certfile: certfile,
+          keyfile: keyfile,
+          proxy_protocol_v2?: false,
+          proxy_protocol_v2_timeout: 5_000,
+          alpn_preferred_protocols: ["http/1.1"],
+          startup_log: false
+        )
+
+      {:ok, server_pid} = start_supervised({Bandit, bandit_opts}, id: :default_https_bandit)
+      {:ok, {_ip, port}} = ThousandIsland.listener_info(server_pid)
+
+      {:ok, ssl_sock} =
+        :ssl.connect(
+          {127, 0, 0, 1},
+          port,
+          [
+            :binary,
+            active: false,
+            versions: [:"tlsv1.3"],
+            verify: :verify_none,
+            supported_groups: [:secp384r1mlkem1024]
+          ],
+          5_000
+        )
+
+      try do
+        assert %{selected_group: "secp384r1mlkem1024", protocol: "tlsv1.3"} =
+                 ConnectionInfo.from_ssl_socket(ssl_sock)
+
+        request = "GET /inspect HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        :ok = :ssl.send(ssl_sock, request)
+        {200, json_body} = read_http_response!(ssl_sock, :ssl)
+        decoded = JSON.decode!(json_body)
+
+        assert decoded["remote_ip"] == "127.0.0.1"
+        assert decoded["tls"]["selected_group"] == "secp384r1mlkem1024"
+        assert decoded["tls"]["protocol"] == "tlsv1.3"
+        assert decoded["tls"]["cipher_suite"] == "TLS_AES_256_GCM_SHA384"
+      after
+        :ssl.close(ssl_sock)
+      end
+    end
+
+    test "terminates PROXY Protocol v2 + PQ TLS 1.3 from trusted CIDR peers and rejects non-PROXY or untrusted peers",
          %{certfile: certfile, keyfile: keyfile} do
       bandit_opts =
         Config.bandit_opts(
@@ -339,6 +449,7 @@ defmodule Recurse.Gateway.TlsPqIntegrationTest do
           keyfile: keyfile,
           proxy_protocol_v2?: true,
           proxy_protocol_v2_timeout: 2_000,
+          proxy_protocol_v2_trusted_peers: "127.0.0.0/8",
           alpn_preferred_protocols: ["http/1.1"],
           startup_log: false
         )
@@ -346,7 +457,7 @@ defmodule Recurse.Gateway.TlsPqIntegrationTest do
       {:ok, server_pid} = start_supervised({Bandit, bandit_opts}, id: :proxy_v2_bandit)
       {:ok, {_ip, port}} = ThousandIsland.listener_info(server_pid)
 
-      # 1. Valid PROXY v2 header followed by PQ TLS 1.3 (:secp384r1mlkem1024)
+      # 1. Valid PROXY v2 header from trusted peer (127.0.0.1 in 127.0.0.0/8)
       {:ok, tcp_sock} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 5_000)
 
       header =
@@ -398,6 +509,87 @@ defmodule Recurse.Gateway.TlsPqIntegrationTest do
                  ],
                  2_000
                )
+
+      # 3. Untrusted peer (127.0.0.1 outside trusted CIDR 10.0.0.0/8) MUST fail closed
+      untrusted_opts =
+        Config.bandit_opts(
+          plug: InspectPlug,
+          port: 0,
+          ip: {127, 0, 0, 1},
+          scheme: :https,
+          certfile: certfile,
+          keyfile: keyfile,
+          proxy_protocol_v2?: true,
+          proxy_protocol_v2_timeout: 2_000,
+          proxy_protocol_v2_trusted_peers: "10.0.0.0/8",
+          alpn_preferred_protocols: ["http/1.1"],
+          startup_log: false
+        )
+
+      {:ok, untrusted_srv} =
+        start_supervised({Bandit, untrusted_opts}, id: :proxy_v2_untrusted_bandit)
+
+      {:ok, {_ip, untrusted_port}} = ThousandIsland.listener_info(untrusted_srv)
+
+      {:ok, spoof_tcp} =
+        :gen_tcp.connect({127, 0, 0, 1}, untrusted_port, [:binary, active: false], 5_000)
+
+      _ = :gen_tcp.send(spoof_tcp, header)
+
+      assert {:error, _reason} =
+               :ssl.connect(
+                 spoof_tcp,
+                 [
+                   :binary,
+                   active: false,
+                   versions: [:"tlsv1.3"],
+                   verify: :verify_none,
+                   supported_groups: [:secp384r1mlkem1024]
+                 ],
+                 2_000
+               )
+
+      _ = :gen_tcp.close(spoof_tcp)
+
+      # 4. Empty trusted peers MUST fail closed (preventing spoofing by default)
+      empty_trusted_opts =
+        Config.bandit_opts(
+          plug: InspectPlug,
+          port: 0,
+          ip: {127, 0, 0, 1},
+          scheme: :https,
+          certfile: certfile,
+          keyfile: keyfile,
+          proxy_protocol_v2?: true,
+          proxy_protocol_v2_timeout: 2_000,
+          alpn_preferred_protocols: ["http/1.1"],
+          startup_log: false
+        )
+
+      {:ok, empty_srv} =
+        start_supervised({Bandit, empty_trusted_opts}, id: :proxy_v2_empty_bandit)
+
+      {:ok, {_ip, empty_port}} = ThousandIsland.listener_info(empty_srv)
+
+      {:ok, empty_tcp} =
+        :gen_tcp.connect({127, 0, 0, 1}, empty_port, [:binary, active: false], 5_000)
+
+      _ = :gen_tcp.send(empty_tcp, header)
+
+      assert {:error, _reason} =
+               :ssl.connect(
+                 empty_tcp,
+                 [
+                   :binary,
+                   active: false,
+                   versions: [:"tlsv1.3"],
+                   verify: :verify_none,
+                   supported_groups: [:secp384r1mlkem1024]
+                 ],
+                 2_000
+               )
+
+      _ = :gen_tcp.close(empty_tcp)
     end
 
     test "plain TCP Bandit listener yields nil ConnectionInfo cleanly" do

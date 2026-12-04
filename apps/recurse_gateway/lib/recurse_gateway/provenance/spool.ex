@@ -385,9 +385,11 @@ defmodule Recurse.Gateway.Provenance.Spool do
   end
 
   @doc """
-  How many plain bytes the file at `path` holds: read in O(1) from the
-  authenticated trailer for `R5ES2`, computed from file size for `R5ES1`,
-  `:plain` for a non-spool file, or `:error` if malformed or unreadable.
+  How many plain bytes the file at `path` claims to hold: read in O(1) from
+  the 8-byte trailer for `R5ES2` (unauthenticated until decrypted by
+  `open/2`, `open_reader/3`, or `digest_file/2`, which bind the trailer into
+  the final chunk's AEAD AAD), computed from file size for `R5ES1`, `:plain`
+  for a non-spool file, or `:error` if malformed or unreadable.
   """
   @spec plain_size_of_file(Path.t()) :: {:ok, non_neg_integer()} | :plain | :error
   def plain_size_of_file(path) do
@@ -892,17 +894,25 @@ defmodule Recurse.Gateway.Provenance.Spool do
   @doc """
   The public half of a spool identity private key: supports both pure
   FIPS 203 ML-KEM-1024 (3,168 bytes) and legacy X25519 (32 bytes).
-  """
-  @spec public_of(binary()) :: binary()
-  def public_of(private) when is_binary(private) and byte_size(private) == @mlkem_priv_bytes do
-    ek = binary_part(private, @mlkem_ek_offset, @mlkem_pub_bytes)
-    h_ek = binary_part(private, @mlkem_hek_offset, 32)
-    if :crypto.hash(:sha3_256, ek) == h_ek, do: ek, else: <<>>
-  end
 
-  def public_of(private) when is_binary(private) and byte_size(private) == 32 do
-    {public, _} = :crypto.generate_key(:ecdh, :x25519, private)
-    public
+  Never matches key bytes in its function head so invalid inputs return `<<>>`
+  without placing raw key bytes in crash reports.
+  """
+  @spec public_of(term()) :: binary()
+  def public_of(private) do
+    cond do
+      is_binary(private) and byte_size(private) == @mlkem_priv_bytes ->
+        ek = binary_part(private, @mlkem_ek_offset, @mlkem_pub_bytes)
+        h_ek = binary_part(private, @mlkem_hek_offset, 32)
+        if :crypto.hash(:sha3_256, ek) == h_ek, do: ek, else: <<>>
+
+      is_binary(private) and byte_size(private) == 32 ->
+        {public, _} = :crypto.generate_key(:ecdh, :x25519, private)
+        public
+
+      true ->
+        <<>>
+    end
   end
 
   @doc """

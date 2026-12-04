@@ -166,9 +166,9 @@ defmodule Recurse.Gateway.Provenance.Call do
               "tenant" => call_state.tenant_id,
               "principalSource" => AttestationEmitter.principal_source(call_state),
               "requestKind" => stringify(Map.get(call_state, :kind)),
-              "tlsSelectedGroup" => stringify(Map.get(call_state, :tls_selected_group)),
-              "tlsProtocol" => stringify(Map.get(call_state, :tls_protocol)),
-              "tlsCipherSuite" => stringify(Map.get(call_state, :tls_cipher_suite)),
+              "inboundTlsSelectedGroup" => stringify(Map.get(call_state, :tls_selected_group)),
+              "inboundTlsProtocol" => stringify(Map.get(call_state, :tls_protocol)),
+              "inboundTlsCipherSuite" => stringify(Map.get(call_state, :tls_cipher_suite)),
               "contentHeld" => held_flag(held?),
               "sizeKnown" => held_flag(size_known?)
             })

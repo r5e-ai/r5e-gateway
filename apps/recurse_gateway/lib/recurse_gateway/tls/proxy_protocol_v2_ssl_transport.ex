@@ -13,6 +13,11 @@ defmodule Recurse.Gateway.Tls.ProxyProtocolV2SslTransport do
       handler process, never in the acceptor loop) and enforces a strict
       header payload cap (`2,048` bytes) and timeout so slow or malformed
       clients cannot stall acceptors or exhaust memory.
+    * Only TCP peers inside the configured `proxy_protocol_v2_trusted_peers`
+      IP/CIDR allowlist are permitted to send PROXY v2 headers. Connections
+      from outside the allowlist — or when no trusted peers are configured —
+      fail closed immediately (`{:error, :untrusted_proxy_v2_peer}`) before
+      any PROXY header bytes are parsed, preventing client-IP spoofing.
     * Non-PROXY-v2 or malformed headers fail closed before TLS begins.
     * Once parsed, `:ssl.handshake/3` returns the native `:ssl.sslsocket()`
       so `ThousandIsland.Handler` receives `{:ssl, sock, data}` messages
@@ -25,6 +30,8 @@ defmodule Recurse.Gateway.Tls.ProxyProtocolV2SslTransport do
   """
 
   @behaviour ThousandIsland.Transport
+
+  alias Recurse.Gateway.Tls.Config
 
   @v2_signature <<0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A>>
   @v2_prefix_bytes 16
@@ -157,6 +164,42 @@ defmodule Recurse.Gateway.Tls.ProxyProtocolV2SslTransport do
       sport::unsigned-big-16, dport::unsigned-big-16>>
   end
 
+  @doc """
+  Return `true` when `peer_ip` falls within at least one CIDR in
+  `trusted_peers`. Fails closed (`false`) when `trusted_peers` is empty.
+  IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are matched against both
+  IPv6 CIDRs and IPv4 CIDRs.
+  """
+  @spec trusted_peer?(:inet.ip_address(), [Config.trusted_cidr()]) :: boolean()
+  def trusted_peer?(_peer_ip, []), do: false
+
+  def trusted_peer?(peer_ip, trusted_peers) when is_list(trusted_peers) do
+    Enum.any?(trusted_peers, &ip_matches_cidr?(peer_ip, &1))
+  end
+
+  defp ip_matches_cidr?({a, b, c, d}, {:v4, net_bin, prefix}) do
+    <<net::bits-size(^prefix), _::bits>> = net_bin
+    <<ip_prefix::bits-size(^prefix), _::bits>> = <<a, b, c, d>>
+    ip_prefix == net
+  end
+
+  defp ip_matches_cidr?({0, 0, 0, 0, 0, 0xFFFF, hi, lo}, {:v4, net_bin, prefix}) do
+    <<net::bits-size(^prefix), _::bits>> = net_bin
+    <<ip_prefix::bits-size(^prefix), _::bits>> = <<hi::16, lo::16>>
+    ip_prefix == net
+  end
+
+  defp ip_matches_cidr?({a, b, c, d, e, f, g, h}, {:v6, net_bin, prefix}) do
+    <<net::bits-size(^prefix), _::bits>> = net_bin
+
+    <<ip_prefix::bits-size(^prefix), _::bits>> =
+      <<a::16, b::16, c::16, d::16, e::16, f::16, g::16, h::16>>
+
+    ip_prefix == net
+  end
+
+  defp ip_matches_cidr?(_peer_ip, _cidr), do: false
+
   # -- ThousandIsland.Transport callbacks --------------------------------------
 
   @impl ThousandIsland.Transport
@@ -164,18 +207,31 @@ defmodule Recurse.Gateway.Tls.ProxyProtocolV2SslTransport do
     resolved = ThousandIsland.Transport.resolve_options(user_options)
     validate_ssl_options!(resolved)
 
-    {proxy_timeout, rest} = extract_proxy_timeout(resolved)
+    {proxy_timeout, trusted_peers, rest} = extract_proxy_options!(resolved)
     {tcp_opts, ssl_opts} = split_tcp_and_ssl_opts(rest)
 
     with {:ok, tcp_listen} <- :gen_tcp.listen(port, tcp_opts) do
-      {:ok, %{tcp_listen: tcp_listen, ssl_opts: ssl_opts, proxy_timeout: proxy_timeout}}
+      {:ok,
+       %{
+         tcp_listen: tcp_listen,
+         ssl_opts: ssl_opts,
+         proxy_timeout: proxy_timeout,
+         trusted_peers: trusted_peers
+       }}
     end
   end
 
   @impl ThousandIsland.Transport
-  def accept(%{tcp_listen: tcp_listen, ssl_opts: ssl_opts, proxy_timeout: proxy_timeout}) do
+  def accept(%{
+        tcp_listen: tcp_listen,
+        ssl_opts: ssl_opts,
+        proxy_timeout: proxy_timeout,
+        trusted_peers: trusted_peers
+      }) do
     with {:ok, tcp_sock} <- :gen_tcp.accept(tcp_listen) do
-      {:ok, {:pending_proxy_v2, tcp_sock, ssl_opts, proxy_timeout}}
+      {:ok,
+       {:pending_proxy_v2, tcp_sock,
+        %{ssl_opts: ssl_opts, proxy_timeout: proxy_timeout, trusted_peers: trusted_peers}}}
     end
   end
 
@@ -183,10 +239,16 @@ defmodule Recurse.Gateway.Tls.ProxyProtocolV2SslTransport do
   def handshake(socket), do: handshake(socket, :infinity)
 
   @impl ThousandIsland.Transport
-  def handshake({:pending_proxy_v2, tcp_sock, ssl_opts, proxy_timeout}, timeout) do
+  def handshake(
+        {:pending_proxy_v2, tcp_sock,
+         %{ssl_opts: ssl_opts, proxy_timeout: proxy_timeout, trusted_peers: trusted_peers}},
+        timeout
+      ) do
     header_timeout = effective_timeout(proxy_timeout, timeout)
 
-    with {:ok, %{src: src}} <- read_proxy_v2_from_socket(tcp_sock, header_timeout),
+    with {:ok, {peer_ip, _peer_port}} <- :inet.peername(tcp_sock),
+         true <- trusted_peer?(peer_ip, trusted_peers) || {:error, :untrusted_proxy_v2_peer},
+         {:ok, %{src: src}} <- read_proxy_v2_from_socket(tcp_sock, header_timeout),
          :ok <- maybe_store_peer(src),
          {:ok, ssl_sock} <- upgrade_to_ssl(tcp_sock, ssl_opts, timeout) do
       {:ok, ssl_sock}
@@ -214,7 +276,7 @@ defmodule Recurse.Gateway.Tls.ProxyProtocolV2SslTransport do
   end
 
   @impl ThousandIsland.Transport
-  def controlling_process({:pending_proxy_v2, tcp_sock, _ssl_opts, _timeout}, pid),
+  def controlling_process({:pending_proxy_v2, tcp_sock, _cfg}, pid),
     do: :gen_tcp.controlling_process(tcp_sock, pid)
 
   def controlling_process(ssl_sock, pid), do: :ssl.controlling_process(ssl_sock, pid)
@@ -230,56 +292,56 @@ defmodule Recurse.Gateway.Tls.ProxyProtocolV2SslTransport do
     do: ThousandIsland.Transports.SSL.sendfile(ssl_sock, filename, offset, length)
 
   @impl ThousandIsland.Transport
-  def getopts({:pending_proxy_v2, tcp_sock, _ssl_opts, _timeout}, options),
+  def getopts({:pending_proxy_v2, tcp_sock, _cfg}, options),
     do: :inet.getopts(tcp_sock, options)
 
   def getopts(ssl_sock, options), do: :ssl.getopts(ssl_sock, options)
 
   @impl ThousandIsland.Transport
-  def setopts({:pending_proxy_v2, tcp_sock, _ssl_opts, _timeout}, options),
+  def setopts({:pending_proxy_v2, tcp_sock, _cfg}, options),
     do: :inet.setopts(tcp_sock, options)
 
   def setopts(ssl_sock, options), do: :ssl.setopts(ssl_sock, options)
 
   @impl ThousandIsland.Transport
-  def shutdown({:pending_proxy_v2, tcp_sock, _ssl_opts, _timeout}, way),
+  def shutdown({:pending_proxy_v2, tcp_sock, _cfg}, way),
     do: :gen_tcp.shutdown(tcp_sock, way)
 
   def shutdown(ssl_sock, way), do: :ssl.shutdown(ssl_sock, way)
 
   @impl ThousandIsland.Transport
   def close(%{tcp_listen: tcp_listen}), do: :gen_tcp.close(tcp_listen)
-  def close({:pending_proxy_v2, tcp_sock, _ssl_opts, _timeout}), do: :gen_tcp.close(tcp_sock)
+  def close({:pending_proxy_v2, tcp_sock, _cfg}), do: :gen_tcp.close(tcp_sock)
   def close(ssl_sock), do: :ssl.close(ssl_sock)
 
   @impl ThousandIsland.Transport
   def sockname(%{tcp_listen: tcp_listen}), do: :inet.sockname(tcp_listen)
-  def sockname({:pending_proxy_v2, tcp_sock, _ssl_opts, _timeout}), do: :inet.sockname(tcp_sock)
+  def sockname({:pending_proxy_v2, tcp_sock, _cfg}), do: :inet.sockname(tcp_sock)
   def sockname(ssl_sock), do: :ssl.sockname(ssl_sock)
 
   @impl ThousandIsland.Transport
-  def peername({:pending_proxy_v2, tcp_sock, _ssl_opts, _timeout}), do: :inet.peername(tcp_sock)
+  def peername({:pending_proxy_v2, tcp_sock, _cfg}), do: :inet.peername(tcp_sock)
   def peername(ssl_sock), do: :ssl.peername(ssl_sock)
 
   @impl ThousandIsland.Transport
-  def peercert({:pending_proxy_v2, _tcp_sock, _ssl_opts, _timeout}), do: {:error, :no_peercert}
+  def peercert({:pending_proxy_v2, _tcp_sock, _cfg}), do: {:error, :no_peercert}
   def peercert(ssl_sock), do: :ssl.peercert(ssl_sock)
 
   @impl ThousandIsland.Transport
   def secure?, do: true
 
   @impl ThousandIsland.Transport
-  def getstat({:pending_proxy_v2, tcp_sock, _ssl_opts, _timeout}), do: :inet.getstat(tcp_sock)
+  def getstat({:pending_proxy_v2, tcp_sock, _cfg}), do: :inet.getstat(tcp_sock)
   def getstat(ssl_sock), do: :ssl.getstat(ssl_sock)
 
   @impl ThousandIsland.Transport
-  def negotiated_protocol({:pending_proxy_v2, _tcp_sock, _ssl_opts, _timeout}),
+  def negotiated_protocol({:pending_proxy_v2, _tcp_sock, _cfg}),
     do: {:error, :protocol_not_negotiated}
 
   def negotiated_protocol(ssl_sock), do: :ssl.negotiated_protocol(ssl_sock)
 
   @impl ThousandIsland.Transport
-  def connection_information({:pending_proxy_v2, _tcp_sock, _ssl_opts, _timeout}),
+  def connection_information({:pending_proxy_v2, _tcp_sock, _cfg}),
     do: {:error, :not_secure}
 
   def connection_information(ssl_sock) do
@@ -349,15 +411,29 @@ defmodule Recurse.Gateway.Tls.ProxyProtocolV2SslTransport do
     end)
   end
 
-  defp extract_proxy_timeout(opts) do
+  defp extract_proxy_options!(opts) do
     timeout =
       Enum.find_value(opts, @default_proxy_timeout, fn
         {:proxy_protocol_v2_timeout, ms} when is_integer(ms) and ms > 0 -> ms
         _ -> nil
       end)
 
-    rest = Enum.reject(opts, &match?({:proxy_protocol_v2_timeout, _}, &1))
-    {timeout, rest}
+    raw_trusted =
+      Enum.find_value(opts, nil, fn
+        {:proxy_protocol_v2_trusted_peers, peers} -> peers
+        _ -> nil
+      end)
+
+    trusted_peers = Config.parse_trusted_peers!(raw_trusted)
+
+    rest =
+      Enum.reject(opts, fn
+        {:proxy_protocol_v2_timeout, _} -> true
+        {:proxy_protocol_v2_trusted_peers, _} -> true
+        _ -> false
+      end)
+
+    {timeout, trusted_peers, rest}
   end
 
   defp split_tcp_and_ssl_opts(opts) do

@@ -470,23 +470,23 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
       for path <- Path.wildcard(Path.join(state.keys_dir, "identity-*.json")),
           {:ok, text} <- [File.read(path)],
           {:ok, doc} <- [JSON.decode(text)],
-          {:ok, id, identity} <- [decode_identity_doc(doc, state.deployment)],
+          {:ok, id, identity} <- [decode_identity_doc(doc, state.deployment, path)],
           into: %{} do
         {id, identity}
       end
 
-    v2_identities = Enum.filter(identities, fn {_id, i} -> i.version == 2 end)
-    candidates = if v2_identities != [], do: v2_identities, else: identities
-
-    newest =
-      candidates
+    # Legacy v1 (X25519) identities are strictly READ-ONLY. Never select a v1
+    # identity as the active sealing identity for new durable epoch wraps.
+    newest_v2 =
+      identities
+      |> Enum.filter(fn {_id, i} -> i.version == 2 end)
       |> Enum.max_by(fn {_id, i} -> i.created end, fn -> nil end)
       |> case do
         nil -> nil
         {id, _} -> id
       end
 
-    %{state | identities: identities, identity: newest}
+    %{state | identities: identities, identity: newest_v2}
   end
 
   defp decode_identity_doc(
@@ -499,7 +499,8 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
            "wrapped" => wrapped64,
            "sealedPrivate" => sealed_priv64
          } = doc,
-         deployment
+         deployment,
+         path
        ) do
     with true <- is_binary(id) and id =~ ~r/\A[0-9a-f]{32}\z/,
          {:ok, <<_::12_544>> = public} <- Base.decode64(pub64),
@@ -513,6 +514,7 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
          wrapped: wrapped,
          sealed_private: sealed_private,
          created: doc["createdAt"],
+         file: path,
          private: nil,
          verified?: false
        }}
@@ -528,7 +530,8 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
            "public" => pub64,
            "wrapped" => wrapped64
          } = doc,
-         deployment
+         deployment,
+         path
        ) do
     with true <- Map.get(doc, "v", 1) == 1,
          true <- is_binary(id) and id =~ ~r/\A[0-9a-f]{32}\z/,
@@ -542,6 +545,7 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
          wrapped: wrapped,
          sealed_private: nil,
          created: doc["createdAt"],
+         file: path,
          private: nil,
          verified?: false
        }}
@@ -550,7 +554,7 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
     end
   end
 
-  defp decode_identity_doc(_doc, _deployment), do: :error
+  defp decode_identity_doc(_doc, _deployment, _path), do: :error
 
   # Unlock the identities (to check each public key and to open what earlier
   # runs left), or make a fresh ML-KEM-1024 identity if there is none.
@@ -621,14 +625,43 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
   # Epochs whose keys are only on disk under this identity can no longer
   # be opened. Those begun in this run still have their keys in memory
   # and are sealed again to another identity by `reseal_epochs/1`.
+  # Shreds the lost identity file (including retired v1 identity files) and
+  # any waiting sealed epoch files that cannot be opened.
   defp lose_identity(state, id) do
-    state = put_in(state.identities[id], Map.put(state.identities[id], :lost?, true))
+    identity = Map.get(state.identities, id)
 
-    for {epoch, %{identity: ^id}} <- state.epochs,
-        not match?([{_, :ready, _}], :ets.lookup(@table, {:epoch, epoch})) do
-      :ets.insert(@table, {{:epoch, epoch}, :lost})
+    if is_map(identity) and is_binary(identity[:file]) do
+      shred(identity.file)
     end
 
+    identities =
+      case identity do
+        %{version: 1} ->
+          Map.delete(state.identities, id)
+
+        %{} ->
+          Map.put(state.identities, id, Map.merge(identity, %{lost?: true, file: nil}))
+
+        nil ->
+          state.identities
+      end
+
+    epochs =
+      Enum.reduce(state.epochs, state.epochs, fn
+        {epoch, %{identity: ^id} = e}, acc ->
+          if match?([{_, :ready, _}], :ets.lookup(@table, {:epoch, epoch})) do
+            acc
+          else
+            :ets.insert(@table, {{:epoch, epoch}, :lost})
+            if e.file, do: shred(e.file)
+            Map.put(acc, epoch, %{e | file: nil, doc: nil})
+          end
+
+        _other, acc ->
+          acc
+      end)
+
+    state = %{state | identities: identities, epochs: epochs}
     if state.identity == id, do: %{state | identity: nil}, else: state
   end
 
@@ -637,12 +670,13 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
     wrap_key = :crypto.strong_rand_bytes(32)
     id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
     created_at = DateTime.utc_now() |> DateTime.to_iso8601()
+    identity_path = Path.join(state.keys_dir, "identity-#{id}.json")
 
     with {:ok, sealed_private} <-
            Spool.seal_identity_private_v2(wrap_key, private, state.deployment, id, public),
          {:ok, wrapped} <- bounded(fn -> wrap_v2(state, id, public, wrap_key) end),
          :ok <-
-           write_durably(Path.join(state.keys_dir, "identity-#{id}.json"), %{
+           write_durably(identity_path, %{
              "v" => 2,
              "alg" => "ml-kem-1024",
              "deployment" => state.deployment,
@@ -665,6 +699,7 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
         wrapped: wrapped,
         sealed_private: sealed_private,
         created: created_at,
+        file: identity_path,
         private: nil,
         verified?: true
       }
@@ -678,7 +713,9 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
             "the gateway stops before the key service can be reached"
         )
 
-        state
+        # Fail closed to memory-only behavior: never leave state.identity
+        # pointing at a non-v2 identity.
+        if active_v2_identity?(state), do: state, else: %{state | identity: nil}
     end
   end
 
@@ -759,25 +796,58 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
 
   defp open_epochs_of(state, id, private) do
     Enum.reduce(state.epochs, state, fn
-      {epoch, %{identity: ^id, doc: doc}}, state ->
-        case open_epoch_doc(doc, epoch, state.deployment, private) do
-          {:ok, dek} ->
-            :ets.insert(@table, {{:epoch, epoch}, :ready, dek})
-
-          _ ->
-            Logger.error(
-              "evidence: spool epoch #{Base.encode16(epoch, case: :lower)} cannot be opened"
-            )
-
-            :ets.insert(@table, {{:epoch, epoch}, :lost})
-        end
-
-        state
+      {epoch, %{identity: ^id} = entry}, state ->
+        open_single_epoch(state, epoch, entry, private)
 
       _other, state ->
         state
     end)
   end
+
+  defp open_single_epoch(state, epoch, entry, private) do
+    {doc, state} = resolve_epoch_doc(state, epoch, entry)
+
+    case {:ets.lookup(@table, {:epoch, epoch}), doc} do
+      {[{_, :ready, _}], _} ->
+        state
+
+      {_, %{} = resolved_doc} ->
+        insert_opened_epoch(epoch, open_epoch_doc(resolved_doc, epoch, state.deployment, private))
+        state
+
+      _ ->
+        Logger.error(
+          "evidence: spool epoch #{Base.encode16(epoch, case: :lower)} cannot be opened (missing epoch document)"
+        )
+
+        :ets.insert(@table, {{:epoch, epoch}, :lost})
+        state
+    end
+  end
+
+  defp insert_opened_epoch(epoch, {:ok, dek}),
+    do: :ets.insert(@table, {{:epoch, epoch}, :ready, dek})
+
+  defp insert_opened_epoch(epoch, _error) do
+    Logger.error("evidence: spool epoch #{Base.encode16(epoch, case: :lower)} cannot be opened")
+    :ets.insert(@table, {{:epoch, epoch}, :lost})
+  end
+
+  defp resolve_epoch_doc(state, _epoch, %{doc: %{} = doc}), do: {doc, state}
+
+  defp resolve_epoch_doc(state, epoch, %{doc: nil, file: path} = entry) when is_binary(path) do
+    hex = Base.encode16(epoch, case: :lower)
+
+    with {:ok, text} <- File.read(path),
+         {:ok, %{"epoch" => ^hex, "deployment" => dep} = doc} <- JSON.decode(text),
+         true <- dep == state.deployment do
+      {doc, put_in(state.epochs[epoch], %{entry | doc: doc})}
+    else
+      _ -> {nil, state}
+    end
+  end
+
+  defp resolve_epoch_doc(state, _epoch, _entry), do: {nil, state}
 
   defp open_epoch_doc(
          %{"v" => 2, "ciphertext" => ct64, "sealed" => sealed64},
@@ -791,7 +861,7 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
     end
   end
 
-  defp open_epoch_doc(doc, epoch, deployment, private) do
+  defp open_epoch_doc(%{} = doc, epoch, deployment, private) do
     with true <- Map.get(doc, "v", 1) == 1,
          {:ok, e} <- Base.decode64(doc["ephemeral"] || ""),
          {:ok, sealed} <- Base.decode64(doc["sealed"] || "") do
@@ -805,12 +875,12 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
 
     state =
       case seal_to_identity(state, epoch, dek) do
-        {:ok, file} ->
+        {:ok, file, doc} ->
           put_in(state.epochs[epoch], %{
             since: nil,
             identity: state.identity,
             file: file,
-            doc: nil
+            doc: doc
           })
 
         :memory_only ->
@@ -839,19 +909,26 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
   defp seal_to_identity(%{identity: nil}, _epoch, _dek), do: :memory_only
 
   defp seal_to_identity(state, epoch, dek) do
-    identity = state.identities[state.identity]
-    hex = Base.encode16(epoch, case: :lower)
-    path = Path.join(state.keys_dir, "epoch-#{hex}.json")
+    # Strict v2 (ML-KEM-1024) sealing policy: never fall back to v1 X25519
+    # for new durable epoch wraps.
+    case Map.get(state.identities, state.identity) do
+      %{version: 2} = identity ->
+        hex = Base.encode16(epoch, case: :lower)
+        path = Path.join(state.keys_dir, "epoch-#{hex}.json")
 
-    with {:ok, doc} <- build_epoch_doc(identity, state, epoch, hex, dek),
-         :ok <- write_durably(path, doc) do
-      {:ok, path}
-    else
-      error ->
-        Logger.error(
-          "evidence: a spool epoch key could not be written (#{inspect(error)}); held in memory only"
-        )
+        with {:ok, doc} <- build_epoch_doc(identity, state, epoch, hex, dek),
+             :ok <- write_durably(path, doc) do
+          {:ok, path, doc}
+        else
+          error ->
+            Logger.error(
+              "evidence: a spool epoch key could not be written (#{inspect(error)}); held in memory only"
+            )
 
+            :memory_only
+        end
+
+      _ ->
         :memory_only
     end
   end
@@ -873,47 +950,45 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
     end
   end
 
-  defp build_epoch_doc(identity, state, epoch, hex, dek) do
-    with {:ok, %{ephemeral: e, sealed: sealed}} <-
-           Spool.seal_epoch(dek, epoch, state.deployment, identity.public) do
-      {:ok,
-       %{
-         "v" => 1,
-         "deployment" => state.deployment,
-         "epoch" => hex,
-         "identity" => state.identity,
-         "ephemeral" => Base.encode64(e),
-         "sealed" => Base.encode64(sealed),
-         "createdAt" => DateTime.utc_now() |> DateTime.to_iso8601()
-       }}
-    end
-  end
-
-  # An epoch whose key is in memory but sealed to no usable identity (one
+  # An epoch whose key is in memory but sealed to no usable v2 identity (one
   # begun while there was none, or sealed to an identity found not to be
-  # what it claimed) is sealed to the current identity as soon as there
+  # what it claimed) is sealed to the current v2 identity as soon as there
   # is one, and the old sealed file is removed.
   defp reseal_epochs(%{identity: nil} = state), do: state
 
   defp reseal_epochs(state) do
-    Enum.reduce(state.epochs, state, fn {epoch, e}, state ->
-      usable? = e.identity != nil and not lost?(Map.get(state.identities, e.identity, %{}))
+    if active_v2_identity?(state) do
+      Enum.reduce(state.epochs, state, &maybe_reseal_epoch/2)
+    else
+      state
+    end
+  end
 
-      case {usable?, :ets.lookup(@table, {:epoch, epoch})} do
-        {false, [{_, :ready, dek}]} ->
-          case seal_to_identity(state, epoch, dek) do
-            {:ok, file} ->
-              if e.file && e.file != file, do: shred(e.file)
-              put_in(state.epochs[epoch], %{e | identity: state.identity, file: file})
+  defp maybe_reseal_epoch({epoch, e}, state) do
+    if usable_v2_epoch_identity?(state, e.identity) do
+      state
+    else
+      reseal_ready_epoch(state, epoch, e)
+    end
+  end
 
-            :memory_only ->
-              state
-          end
+  defp usable_v2_epoch_identity?(_state, nil), do: false
 
-        _ ->
-          state
-      end
-    end)
+  defp usable_v2_epoch_identity?(state, id) do
+    case Map.get(state.identities, id) do
+      %{version: 2} = ident -> not lost?(ident)
+      _ -> false
+    end
+  end
+
+  defp reseal_ready_epoch(state, epoch, e) do
+    with [{_, :ready, dek}] <- :ets.lookup(@table, {:epoch, epoch}),
+         {:ok, file, doc} <- seal_to_identity(state, epoch, dek) do
+      if e.file && e.file != file, do: shred(e.file)
+      put_in(state.epochs[epoch], %{e | identity: state.identity, file: file, doc: doc})
+    else
+      _ -> state
+    end
   end
 
   defp rotate_now(state), do: new_epoch(state)
@@ -951,23 +1026,49 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
 
   # Only epochs that were already past their grace when the scan began are
   # retired, so a file begun under an epoch just before it stopped being
-  # current is always seen.
+  # current is always seen. Any read-only legacy v1 identity with no remaining
+  # epochs is shredded and removed once its last epoch retires.
   defp retire(state, used, scan_started) do
-    Enum.reduce(state.epochs, state, fn
-      {epoch, %{since: since} = e}, state
-      when epoch != state.current and is_integer(since) ->
-        if since + state.grace_seconds <= scan_started and not MapSet.member?(used, epoch) do
-          :ets.delete(@table, {:epoch, epoch})
-          if e.file, do: shred(e.file)
-          %{state | epochs: Map.delete(state.epochs, epoch)}
-        else
-          state
-        end
+    state =
+      Enum.reduce(state.epochs, state, fn
+        {epoch, %{since: since} = e}, state
+        when epoch != state.current and is_integer(since) ->
+          if since + state.grace_seconds <= scan_started and not MapSet.member?(used, epoch) do
+            :ets.delete(@table, {:epoch, epoch})
+            if e.file, do: shred(e.file)
+            %{state | epochs: Map.delete(state.epochs, epoch)}
+          else
+            state
+          end
 
-      _other, state ->
-        state
-    end)
+        _other, state ->
+          state
+      end)
+
+    retire_v1_identities(state)
   end
+
+  defp retire_v1_identities(state) do
+    referenced =
+      state.epochs
+      |> Map.values()
+      |> Enum.map(& &1.identity)
+      |> Enum.reject(&is_nil/1)
+      |> MapSet.new()
+
+    Enum.reduce(state.identities, state, &maybe_retire_v1_identity(&1, &2, referenced))
+  end
+
+  defp maybe_retire_v1_identity({id, %{version: 1} = identity}, acc, referenced) do
+    if MapSet.member?(referenced, id) do
+      acc
+    else
+      if is_binary(identity[:file]), do: shred(identity.file)
+      %{acc | identities: Map.delete(acc.identities, id)}
+    end
+  end
+
+  defp maybe_retire_v1_identity(_other, acc, _referenced), do: acc
 
   defp shred(path) do
     with {:ok, %{size: size}} <- File.stat(path),
