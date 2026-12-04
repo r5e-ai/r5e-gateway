@@ -93,7 +93,7 @@ defmodule Recurse.MixProject do
   # Umbrella-level dev/test tooling only. Per-app runtime deps live in apps/*/mix.exs.
   defp deps do
     [
-      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+      {:credo, "~> 1.7.19", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false},
       {:excoveralls, "~> 0.18", only: :test}
     ]

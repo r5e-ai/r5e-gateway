@@ -409,17 +409,11 @@ if config_env() == :prod do
   # encryption`. Need explicit `:ssl, true` on the Repo config to make
   # Postgrex negotiate TLS during the startup handshake.
   #
-  # `verify: :verify_none` skips CA chain validation. RDS uses Amazon root
-  # CAs; we'd need to bundle the cert chain into the release (or
-  # `:public_key.cacerts_load/0` from system trust) to flip this to
-  # `:verify_peer`. Tracked as a separate hardening pass; for now we accept
-  # transport encryption without server-identity pinning, which still beats
-  # the current "fail with no encryption" state.
-  #
-  # Hardening followup: bundle the AWS RDS root cert chain (rds-ca-rsa2048-g1)
-  # at `priv/certs/rds-ca-bundle.pem` and switch to:
-  #   ssl_opts: [verify: :verify_peer, cacertfile: "/app/lib/recurse_providers-*/priv/certs/rds-ca-bundle.pem"]
-  # See https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.SSL.html.
+  # Peer certificate verification defaults to `:verify_peer` against the OS
+  # trust store (`:public_key.cacerts_get/0`) with HTTPS wildcard hostname
+  # matching, or a custom CA file via `DATABASE_SSL_CACERTFILE` (alias
+  # `R5E_DATABASE_SSL_CACERTFILE`). Self-signed dev databases can explicitly
+  # opt out via `DATABASE_SSL_VERIFY=none` (alias `R5E_DATABASE_SSL_VERIFY=none`).
   #
   # `R5E_DATABASE_SSL=false` turns TLS off for a Postgres that does not
   # speak it — the Compose quickstart's `postgres:16-alpine` on the
@@ -427,6 +421,7 @@ if config_env() == :prod do
   # Strict: only the literals true/false; anything else raises rather
   # than failing open to no-TLS (spec 012 S1 review).
   database_ssl? = Recurse.Gateway.Config.EnvFlags.strict_bool!("R5E_DATABASE_SSL", true)
+  database_ssl_opts = Recurse.Gateway.Config.EnvFlags.database_ssl_opts!(database_ssl?)
 
   # Release log level (spec 012 S2 review). Elixir's Logger defaults to
   # :debug, and at :debug Ecto logs every INSERT with its parameters —
@@ -455,7 +450,7 @@ if config_env() == :prod do
     url: resolved_database_url,
     pool_size: String.to_integer(System.get_env("POSTGRES_POOL_SIZE", "10")),
     ssl: database_ssl?,
-    ssl_opts: if(database_ssl?, do: [verify: :verify_none], else: []),
+    ssl_opts: database_ssl_opts,
     # Some hosts publish their Postgres on an IPv6-only private network.
     # `ECTO_IPV6=true` has the database connection resolve and dial IPv6.
     socket_options: if(env_bool.("ECTO_IPV6", false), do: [:inet6], else: []),

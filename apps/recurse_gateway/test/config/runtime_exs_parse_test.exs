@@ -53,6 +53,14 @@ defmodule Recurse.Gateway.Config.RuntimeExsParseTest do
     refute source =~ ~s|env_bool.("R5E_SECURE_COOKIE"|
   end
 
+  test "Postgres TLS delegates ssl_opts to EnvFlags.database_ssl_opts!/1 and does not hardcode verify_none" do
+    source = File.read!(@runtime_exs)
+
+    assert source =~ "EnvFlags.database_ssl_opts!(database_ssl?)"
+    assert source =~ "ssl_opts: database_ssl_opts"
+    refute source =~ "ssl_opts: if(database_ssl?, do: [verify: :verify_none], else: [])"
+  end
+
   # Spec 012 S2 review — release log level defaults to :info with Ecto
   # query logging off (INSERT params carry receipt tags + session ids);
   # the unknown-Host fallback is opt-in.
