@@ -140,7 +140,10 @@ defmodule Recurse.Gateway.LlmProxy.AttestationEmitter do
           optional(:upstream_org_id) => String.t() | nil,
           optional(:upstream_response_headers) => [{String.t(), String.t()}] | nil,
           optional(:request_payload) => PayloadCapture.result() | nil,
-          optional(:response_payload) => PayloadCapture.result() | nil
+          optional(:response_payload) => PayloadCapture.result() | nil,
+          optional(:tls_selected_group) => String.t() | nil,
+          optional(:tls_protocol) => String.t() | nil,
+          optional(:tls_cipher_suite) => String.t() | nil
         }
 
   @typedoc "Which parser read the response, at which version, for which wire format."

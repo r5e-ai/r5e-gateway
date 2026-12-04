@@ -846,10 +846,16 @@ defmodule RecurseGateway.Application do
     if Application.get_env(:recurse_gateway, :start_http?, false) do
       port = Application.get_env(:recurse_gateway, :http_port, 4000)
       scheme = Application.get_env(:recurse_gateway, :http_scheme, :http)
+      tls_cfg = Application.get_env(:recurse_gateway, :http_tls, [])
+
+      bandit_opts =
+        Recurse.Gateway.Tls.Config.bandit_opts(
+          [plug: Recurse.Gateway.Router, port: port, scheme: scheme] ++ tls_cfg
+        )
 
       [
         Supervisor.child_spec(
-          {Bandit, plug: Recurse.Gateway.Router, port: port, scheme: scheme},
+          {Bandit, bandit_opts},
           id: Recurse.Gateway.Router
         )
       ]
@@ -939,19 +945,20 @@ defmodule RecurseGateway.Application do
         System.get_env("RECURSE_GATEWAY_LLM_PROXY_KEY") ||
         Path.expand("_build/dev/recurse-gateway-dev.key", File.cwd!())
 
-    [
-      certfile: cert,
-      keyfile: key,
-      # Permissive cipher list for dev — Bandit defaults are fine for
-      # production. ALPN advertised so Codex's reqwest+rustls picks
-      # http/1.1 cleanly when the proxy doesn't negotiate h2.
-      otp_app: :recurse_gateway,
-      thousand_island_options: [
-        transport_options: [
-          alpn_preferred_protocols: ["h2", "http/1.1"]
-        ]
-      ]
-    ]
+    tls_cfg = Application.get_env(:recurse_gateway, :llm_proxy_tls, [])
+
+    Recurse.Gateway.Tls.Config.bandit_opts(
+      [
+        plug: Recurse.Gateway.LlmProxy.ProxyRouter,
+        port: Application.get_env(:recurse_gateway, :llm_proxy_port, 4443),
+        scheme: :https,
+        certfile: cert,
+        keyfile: key,
+        otp_app: :recurse_gateway,
+        alpn_preferred_protocols: ["h2", "http/1.1"]
+      ] ++ tls_cfg
+    )
+    |> Keyword.drop([:plug, :port, :scheme])
   end
 
   defp llm_proxy_tls_opts(_), do: []

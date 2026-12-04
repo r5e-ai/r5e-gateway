@@ -841,3 +841,50 @@ if env_bool.("R5E_EVIDENCE_PUBLIC_CHAIN_INCLUDE_CONTENT", false) and
         "R5E_EVIDENCE_PUBLIC_CHAIN_INCLUDE_CONTENT=true cannot be enabled alongside " <>
           "R5E_PERSONAL_ENABLED=true or R5E_CUSTODY_REQUIRE_RELEASE_GRANT=true"
 end
+
+# ---------------------------------------------------------------------------
+# Gateway-terminated post-quantum TLS 1.3 + PROXY Protocol v2 (OTP 29).
+#
+# Disabled by default in dev/test when `R5E_TLS_CERTFILE` / `R5E_TLS_KEYFILE`
+# are unset. When certs are provided (or `R5E_TLS_ENABLED=true`), terminates
+# TLS 1.3 directly in Bandit preferring `SecP384r1MLKEM1024`,
+# `X25519MLKEM768`, `SecP384r1`, `X25519` and `TLS_AES_256_GCM_SHA384`.
+# Set `R5E_PROXY_PROTOCOL_V2=true` when fronted by a TCP-passthrough load
+# balancer (e.g. NLB / HAProxy `send-proxy-v2`).
+# ---------------------------------------------------------------------------
+tls_certfile = env.("R5E_TLS_CERTFILE")
+tls_keyfile = env.("R5E_TLS_KEYFILE")
+tls_cacertfile = env.("R5E_TLS_CACERTFILE")
+tls_certs_present? = is_binary(tls_certfile) and is_binary(tls_keyfile)
+tls_enabled? = env_bool.("R5E_TLS_ENABLED", tls_certs_present?)
+proxy_v2? = env_bool.("R5E_PROXY_PROTOCOL_V2", false)
+proxy_v2_timeout_ms = env_int.("R5E_PROXY_PROTOCOL_V2_TIMEOUT_MS", "5000")
+
+if tls_enabled? and not tls_certs_present? do
+  raise ArgumentError,
+        "R5E_TLS_ENABLED=true requires both R5E_TLS_CERTFILE and R5E_TLS_KEYFILE"
+end
+
+if tls_enabled? do
+  config :recurse_gateway,
+    http_scheme: :https,
+    http_tls: [
+      certfile: tls_certfile,
+      keyfile: tls_keyfile,
+      cacertfile: tls_cacertfile,
+      supported_groups: env.("R5E_TLS_SUPPORTED_GROUPS"),
+      min_version: env.("R5E_TLS_MIN_VERSION") || "tlsv1.3",
+      proxy_protocol_v2?: proxy_v2?,
+      proxy_protocol_v2_timeout: proxy_v2_timeout_ms
+    ]
+end
+
+if llm_proxy_enabled? do
+  config :recurse_gateway,
+    llm_proxy_tls: [
+      supported_groups: env.("R5E_TLS_SUPPORTED_GROUPS"),
+      min_version: env.("R5E_TLS_MIN_VERSION") || "tlsv1.3",
+      proxy_protocol_v2?: env_bool.("R5E_LLM_PROXY_PROXY_PROTOCOL_V2", proxy_v2?),
+      proxy_protocol_v2_timeout: proxy_v2_timeout_ms
+    ]
+end

@@ -125,6 +125,7 @@ if Code.ensure_loaded?(Credo.Check) do
       # HTTP server stack (Gateway)
       "Plug",
       "Bandit",
+      "ThousandIsland",
       # WebSocket adapter — bridges Plug.Conn upgrade requests to the
       # `WebSock` behaviour for Bandit (or Cowboy). Used by the evidence
       # tail. Vendor-neutral BEAM-ecosystem WebSocket plumbing,
@@ -163,6 +164,7 @@ if Code.ensure_loaded?(Credo.Check) do
       ":crypto",
       ":public_key",
       ":ssl",
+      ":gen_tcp",
       ":ets",
       ":inet",
       ":os",

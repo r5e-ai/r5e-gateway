@@ -271,7 +271,10 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
         credential: credential_fingerprint(conn.req_headers),
         # Fallback for `model` when the parser produced no summary (bypass
         # above, or no Cedar bundle so gate_context_base is empty).
-        request_model: request_params["model"]
+        request_model: request_params["model"],
+        # Inbound TLS connection info (OTP 29 selected_group/protocol/cipher),
+        # nil on plain TCP.
+        tls_info: Recurse.Gateway.Tls.ConnectionInfo.from_conn(conn)
       }
 
       start_loop(state)
@@ -1167,7 +1170,10 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
       # out unparsed) for the emitter to record as `parse.status`.
       parser: AttestationEmitter.parser_identity(state.parser_module, summary, cfg.api_format),
       parse: AttestationEmitter.parse_completeness(summary),
-      parser_failed?: state.parser_failed?
+      parser_failed?: state.parser_failed?,
+      tls_selected_group: get_in(state, [:tls_info, :selected_group]),
+      tls_protocol: get_in(state, [:tls_info, :protocol]),
+      tls_cipher_suite: get_in(state, [:tls_info, :cipher_suite])
     }
   end
 

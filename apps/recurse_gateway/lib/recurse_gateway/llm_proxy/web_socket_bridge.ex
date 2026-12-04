@@ -198,7 +198,8 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
       gate_error_kind: nil,
       # Sub-3.4 changes shape: was `[ToolUseIntent.t()]`; now
       # `[{ToolUseIntent.t(), CedarToolUseGate.decision()}]`.
-      intents_seen: []
+      intents_seen: [],
+      tls_info: Recurse.Gateway.Tls.ConnectionInfo.from_conn(conn)
     }
 
     # WebSockAdapter.upgrade/4 hands control to Bandit; on negotiation
@@ -451,7 +452,10 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
       chatgpt_account_id: principal.chatgpt_account_id,
       # Spec 012 S4 (plan §11) — recognizer identity + completeness.
       parser: AttestationEmitter.parser_identity(state.parser_module, summary, cfg.api_format),
-      parse: AttestationEmitter.parse_completeness(summary)
+      parse: AttestationEmitter.parse_completeness(summary),
+      tls_selected_group: get_in(state, [:tls_info, :selected_group]),
+      tls_protocol: get_in(state, [:tls_info, :protocol]),
+      tls_cipher_suite: get_in(state, [:tls_info, :cipher_suite])
     }
   end
 
