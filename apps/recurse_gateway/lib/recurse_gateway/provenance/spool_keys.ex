@@ -162,16 +162,72 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
     :ok
   end
 
-  @doc "Begin a new epoch now, as after a disposal. Never waits."
+  @doc "Begin a new epoch now, as after a disposal. Uses EEP-76 priority delivery; never waits."
   @spec rotate_async() :: :ok
   def rotate_async do
-    if running?(), do: GenServer.cast(__MODULE__, :rotate)
-    :ok
+    case priority_alias() do
+      {:ok, alias_ref} ->
+        :erlang.send(alias_ref, :priority_rotate, [:priority])
+        :ok
+
+      :error ->
+        if running?(), do: GenServer.cast(__MODULE__, :rotate)
+        :ok
+    end
   end
 
-  @doc "Begin a new epoch and answer when it is in use. For tests."
-  @spec rotate() :: :ok
-  def rotate, do: GenServer.call(__MODULE__, :rotate_now, 30_000)
+  @doc """
+  Begin a new epoch and answer when it is in use.
+
+  Uses an OTP 28/29 EEP-76 priority message (`:erlang.alias([:priority])`) so
+  urgent key rotation jumps ahead of queued `:watch` / `:unwatch` traffic.
+  """
+  @spec rotate(timeout()) :: :ok
+  def rotate(timeout \\ 30_000) do
+    case priority_call(:priority_rotate_sync, timeout) do
+      {:ok, :ok} -> :ok
+      {:error, :no_alias} -> GenServer.call(__MODULE__, :rotate_now, timeout)
+    end
+  end
+
+  @doc """
+  Emergency kill-switch / pause for new spool writes.
+
+  Delivered via EEP-76 priority message so it jumps ahead of any mailbox
+  backlog, immediately removing `:current` from ETS (failing closed for new
+  staged writes) while keeping existing epoch keys readable for in-flight
+  shippers.
+  """
+  @spec emergency_pause(timeout()) :: :ok
+  def emergency_pause(timeout \\ 30_000) do
+    case priority_call(:priority_pause, timeout) do
+      {:ok, :ok} -> :ok
+      {:error, :no_alias} -> GenServer.call(__MODULE__, :pause_now, timeout)
+    end
+  end
+
+  @doc """
+  Resume spool writes after `emergency_pause/1`, rotating to a fresh epoch key
+  before exposing `:current` in ETS. Delivered via EEP-76 priority message.
+  """
+  @spec resume(timeout()) :: :ok
+  def resume(timeout \\ 30_000) do
+    case priority_call(:priority_resume, timeout) do
+      {:ok, :ok} -> :ok
+      {:error, :no_alias} -> GenServer.call(__MODULE__, :resume_now, timeout)
+    end
+  end
+
+  @doc "Whether spool writes are currently halted via `emergency_pause/1`."
+  @spec paused?() :: boolean()
+  def paused? do
+    case :ets.lookup(@table, :paused) do
+      [{:paused, true}] -> true
+      _ -> false
+    end
+  rescue
+    ArgumentError -> false
+  end
 
   @doc "Retire what can be retired now and answer which epochs remain. For tests."
   @spec sweep() :: %{current: Spool.epoch_id(), held: [Spool.epoch_id()]}
@@ -180,6 +236,39 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
   @doc "Remove content files no record waits for, now. For tests."
   @spec collect() :: {:ok, non_neg_integer()} | {:error, term()}
   def collect, do: GenServer.call(__MODULE__, :collect_now, 120_000)
+
+  defp priority_alias do
+    case :ets.lookup(@table, :priority_alias) do
+      [{:priority_alias, ref}] when is_reference(ref) -> {:ok, ref}
+      _ -> :error
+    end
+  rescue
+    ArgumentError -> :error
+  end
+
+  defp priority_call(tag, timeout) do
+    with {:ok, alias_ref} <- priority_alias(),
+         pid when is_pid(pid) <- Process.whereis(__MODULE__) do
+      mon = Process.monitor(pid)
+      ref = make_ref()
+      :erlang.send(alias_ref, {tag, self(), ref}, [:priority])
+
+      receive do
+        {^ref, reply} ->
+          Process.demonitor(mon, [:flush])
+          {:ok, reply}
+
+        {:DOWN, ^mon, :process, ^pid, reason} ->
+          exit({reason, {__MODULE__, tag, []}})
+      after
+        timeout ->
+          Process.demonitor(mon, [:flush])
+          exit({:timeout, {__MODULE__, tag, []}})
+      end
+    else
+      _ -> {:error, :no_alias}
+    end
+  end
 
   # -- process -----------------------------------------------------------------
 
@@ -200,6 +289,9 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
   @impl true
   def init(opts) do
     dir = Keyword.fetch!(opts, :dir)
+    deployment = Keyword.fetch!(opts, :deployment)
+    Process.set_label({:recurse_spool_keys, deployment})
+
     keys_dir = Path.join(dir, "spool-keys")
     spool = Path.join(dir, "spool")
     content = Path.join(dir, "content")
@@ -209,11 +301,14 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
       File.chmod!(d, 0o700)
     end
 
+    priority_alias = :erlang.alias([:priority])
     table = :ets.new(@table, [:named_table, :protected, :set, read_concurrency: true])
     :ets.insert(table, {:spool_dir, spool})
+    :ets.insert(table, {:priority_alias, priority_alias})
+    :ets.insert(table, {:paused, false})
 
     state = %{
-      deployment: Keyword.fetch!(opts, :deployment),
+      deployment: deployment,
       keys: Keyword.fetch!(opts, :keys),
       keys_dir: keys_dir,
       spool_dir: spool,
@@ -234,7 +329,9 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
       current: nil,
       watched: %{},
       retry: nil,
-      retry_ms: Keyword.get(opts, :retry_ms, @retry_ms)
+      retry_ms: Keyword.get(opts, :retry_ms, @retry_ms),
+      priority_alias: priority_alias,
+      paused?: false
     }
 
     sweep_orphans_from_earlier_runs(spool)
@@ -287,6 +384,8 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
 
   @impl true
   def handle_call(:rotate_now, _from, state), do: {:reply, :ok, rotate_now(state)}
+  def handle_call(:pause_now, _from, state), do: {:reply, :ok, pause_now(state)}
+  def handle_call(:resume_now, _from, state), do: {:reply, :ok, resume_now(state)}
 
   def handle_call(:sweep_now, _from, state) do
     state = retire(state, in_use(state), System.monotonic_time(:second))
@@ -296,6 +395,26 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
   def handle_call(:collect_now, _from, state), do: {:reply, collect_now(state), state}
 
   @impl true
+  def handle_info(:priority_rotate, state), do: {:noreply, rotate_now(state)}
+
+  def handle_info({:priority_rotate_sync, caller, ref}, state) do
+    state = rotate_now(state)
+    send(caller, {ref, :ok})
+    {:noreply, state}
+  end
+
+  def handle_info({:priority_pause, caller, ref}, state) do
+    state = pause_now(state)
+    send(caller, {ref, :ok})
+    {:noreply, state}
+  end
+
+  def handle_info({:priority_resume, caller, ref}, state) do
+    state = resume_now(state)
+    send(caller, {ref, :ok})
+    {:noreply, state}
+  end
+
   def handle_info(:rotate, state) do
     schedule(:rotate, state.epoch_seconds * 1000)
     {:noreply, rotate_now(state)}
@@ -579,7 +698,10 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
 
     # Written and synced before a single byte is encrypted under it.
     :ets.insert(@table, {{:epoch, epoch}, :ready, dek})
-    :ets.insert(@table, {:current, epoch, dek})
+
+    unless Map.get(state, :paused?, false) do
+      :ets.insert(@table, {:current, epoch, dek})
+    end
 
     now = System.monotonic_time(:second)
 
@@ -651,6 +773,17 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
   end
 
   defp rotate_now(state), do: new_epoch(state)
+
+  defp pause_now(state) do
+    :ets.insert(@table, {:paused, true})
+    :ets.delete(@table, :current)
+    %{state | paused?: true}
+  end
+
+  defp resume_now(state) do
+    :ets.insert(@table, {:paused, false})
+    new_epoch(%{state | paused?: false})
+  end
 
   # -- retiring -----------------------------------------------------------------
 

@@ -45,7 +45,10 @@ defmodule Recurse.Cedar.PolicyCache do
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
     {name, opts} = Keyword.pop(opts, :name, __MODULE__)
-    gen_opts = if is_nil(name), do: [], else: [name: name]
+
+    gen_opts =
+      if is_nil(name), do: [hibernate_after: 30_000], else: [name: name, hibernate_after: 30_000]
+
     GenServer.start_link(__MODULE__, opts, gen_opts)
   end
 

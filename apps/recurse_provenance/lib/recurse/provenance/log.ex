@@ -133,6 +133,7 @@ defmodule Recurse.Provenance.Log do
     Process.flag(:trap_exit, true)
 
     dir = Keyword.fetch!(opts, :dir)
+    Process.set_label({:recurse_provenance_log, dir})
     File.mkdir_p!(dir)
     unclean = find_unclean(dir)
 

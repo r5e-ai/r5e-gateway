@@ -47,8 +47,11 @@ defmodule Recurse.Provenance.Shipper do
 
   @impl true
   def init(opts) do
+    dir = Keyword.fetch!(opts, :dir)
+    Process.set_label({:recurse_provenance_shipper, dir})
+
     state = %{
-      dir: Keyword.fetch!(opts, :dir),
+      dir: dir,
       content_dir: Keyword.fetch!(opts, :content_dir),
       staging: Keyword.get(opts, :staging) || Staging.plain(),
       index: Keyword.fetch!(opts, :index),

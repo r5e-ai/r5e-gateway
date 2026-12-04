@@ -55,6 +55,7 @@ defmodule Recurse.Gateway.EtsTables do
 
   @impl true
   def init(_opts) do
+    Process.set_label(:recurse_gateway_ets_tables)
     Enum.each(@tables, fn {name, opts} -> create_table(name, opts) end)
     {:ok, %{}, :hibernate}
   end

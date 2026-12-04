@@ -1,5 +1,5 @@
 defmodule Recurse.Gateway.Config.EnvFlagsTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true, group: :env_flags
 
   alias Recurse.Gateway.Config.EnvFlags
 

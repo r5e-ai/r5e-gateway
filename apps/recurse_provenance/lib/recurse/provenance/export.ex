@@ -125,12 +125,17 @@ defmodule Recurse.Provenance.Export do
   end
 
   defp records(envelopes) do
-    Enum.reduce_while(envelopes, {:ok, []}, fn envelope, {:ok, acc} ->
+    envelopes
+    |> Enum.reduce_while({:ok, []}, fn envelope, {:ok, acc} ->
       case Envelope.open(envelope) do
-        {:ok, %{ref: ref}} -> {:cont, {:ok, acc ++ [%{"ref" => ref, "envelope" => envelope}]}}
+        {:ok, %{ref: ref}} -> {:cont, {:ok, [%{"ref" => ref, "envelope" => envelope} | acc]}}
         {:error, reason} -> {:halt, {:error, {:unreadable_record, reason}}}
       end
     end)
+    |> case do
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      error -> error
+    end
   end
 
   # -- verifying ---------------------------------------------------------
@@ -252,13 +257,15 @@ defmodule Recurse.Provenance.Export do
       opts: opts
     }
 
-    {opened, record_findings} =
+    {opened, record_findings_rev} =
       Enum.reduce(bundle["records"], {%{}, []}, fn entry, {opened, acc} ->
         case layer1(entry, ctx) do
-          {:ok, record, fs} -> {Map.put(opened, record.ref, record), acc ++ fs}
-          {:error, fs} -> {opened, acc ++ fs}
+          {:ok, record, fs} -> {Map.put(opened, record.ref, record), Enum.reverse(fs, acc)}
+          {:error, fs} -> {opened, Enum.reverse(fs, acc)}
         end
       end)
+
+    record_findings = Enum.reverse(record_findings_rev)
 
     signature_results =
       for %{check: :signature, subject: s, result: r} <- record_findings, reduce: %{} do
@@ -284,9 +291,13 @@ defmodule Recurse.Provenance.Export do
          |> one_line(bundle, ctx)) ++
         Enum.flat_map(bundle["proofs"], &layer3_proof(&1, ctx))
 
+    body_results =
+      for %{check: :body, subject: s, result: r} <- findings, reduce: %{} do
+        acc -> Map.put_new(acc, s, r)
+      end
+
     held = fn ref ->
-      body = Enum.find(findings, &(&1.check == :body and &1.subject == ref))
-      %{body: body && body.result, signatures: Map.get(signature_results, ref, [])}
+      %{body: Map.get(body_results, ref), signatures: Map.get(signature_results, ref, [])}
     end
 
     {records, seal_cover} = for_authority(opened, findings, ctx)
@@ -523,31 +534,37 @@ defmodule Recurse.Provenance.Export do
   end
 
   defp blobs(entries) do
-    Enum.reduce(entries, {%{}, []}, fn %{"ref" => ref, "base64" => b64}, {map, fs} ->
-      case Base.decode64(b64) do
-        {:ok, bytes} ->
-          if Ref.matches?(ref, bytes),
-            do: {Map.put(map, ref, bytes), fs},
-            else:
-              {map,
-               fs ++ [finding(2, ref, :content_hash, :failed, "bytes_do_not_match_reference")]}
+    {map, fs_rev} =
+      Enum.reduce(entries, {%{}, []}, fn %{"ref" => ref, "base64" => b64}, {map, fs} ->
+        case Base.decode64(b64) do
+          {:ok, bytes} ->
+            if Ref.matches?(ref, bytes),
+              do: {Map.put(map, ref, bytes), fs},
+              else:
+                {map,
+                 [finding(2, ref, :content_hash, :failed, "bytes_do_not_match_reference") | fs]}
 
-        :error ->
-          {map, fs ++ [finding(2, ref, :content_hash, :failed, "invalid_base64")]}
-      end
-    end)
+          :error ->
+            {map, [finding(2, ref, :content_hash, :failed, "invalid_base64") | fs]}
+        end
+      end)
+
+    {map, Enum.reverse(fs_rev)}
   end
 
   defp keys(entries) do
-    Enum.reduce(entries, {%{}, []}, fn %{"keyid" => id, "algorithm" => alg, "bytes" => b64},
-                                       {map, fs} ->
-      with {:ok, bytes} <- Base.decode64(b64),
-           false <- Map.has_key?(map, id) and map[id].bytes != bytes do
-        {Map.put(map, id, %{algorithm: alg, bytes: bytes}), fs}
-      else
-        _ -> {map, fs ++ [finding(1, id, :key, :failed, "conflicting_or_unreadable_key")]}
-      end
-    end)
+    {map, fs_rev} =
+      Enum.reduce(entries, {%{}, []}, fn %{"keyid" => id, "algorithm" => alg, "bytes" => b64},
+                                         {map, fs} ->
+        with {:ok, bytes} <- Base.decode64(b64),
+             false <- Map.has_key?(map, id) and map[id].bytes != bytes do
+          {Map.put(map, id, %{algorithm: alg, bytes: bytes}), fs}
+        else
+          _ -> {map, [finding(1, id, :key, :failed, "conflicting_or_unreadable_key") | fs]}
+        end
+      end)
+
+    {map, Enum.reverse(fs_rev)}
   end
 
   # Layer 1: the record is what its reference says, and its issuer signed it.

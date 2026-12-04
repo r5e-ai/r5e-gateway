@@ -87,7 +87,7 @@ defmodule Recurse.Gateway.Config.EnvFlags do
               {:cacertfile, path}
 
             _ ->
-              cacerts_fun = Keyword.get(opts, :cacerts_fun, &:public_key.cacerts_get/0)
+              cacerts_fun = Keyword.get(opts, :cacerts_fun, &Recurse.Shared.TlsCacerts.get/0)
               {:cacerts, cacerts_fun.()}
           end
 

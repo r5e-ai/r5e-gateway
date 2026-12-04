@@ -166,7 +166,7 @@ defmodule Recurse.Gateway.Policy.BundleLoader do
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
     {name, opts} = Keyword.pop(opts, :name, __MODULE__)
-    GenServer.start_link(__MODULE__, opts, name: name)
+    GenServer.start_link(__MODULE__, opts, name: name, hibernate_after: 30_000)
   end
 
   @doc """
@@ -227,6 +227,7 @@ defmodule Recurse.Gateway.Policy.BundleLoader do
 
   @impl true
   def init(opts) do
+    Process.set_label(:recurse_policy_bundle_loader)
     bundle_path = Keyword.fetch!(opts, :bundle_path)
     entity_schema_path = Keyword.fetch!(opts, :entity_schema_path)
     trap_sighup? = Keyword.get(opts, :trap_sighup, true)

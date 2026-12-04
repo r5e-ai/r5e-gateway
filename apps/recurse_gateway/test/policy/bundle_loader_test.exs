@@ -19,7 +19,7 @@ defmodule Recurse.Gateway.Policy.BundleLoaderTest do
   serialize.
   """
 
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true, group: :policy_active
 
   alias Recurse.Gateway.Policy.Active
   alias Recurse.Gateway.Policy.BundleLoader

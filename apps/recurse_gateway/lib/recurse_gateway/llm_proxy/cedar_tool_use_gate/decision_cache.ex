@@ -176,6 +176,7 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate.DecisionCache do
   def init(opts) do
     name = Keyword.get(opts, :name, __MODULE__)
     table_name = Keyword.get(opts, :table_name, default_table_name(name))
+    Process.set_label({:recurse_cedar_decision_cache, table_name})
     ttl_ms = Keyword.get(opts, :ttl_ms, @default_ttl_ms)
     max_size = Keyword.get(opts, :max_size, @default_max_size)
 

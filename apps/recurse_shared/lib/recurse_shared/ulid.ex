@@ -1,25 +1,35 @@
 defmodule Recurse.Shared.Ulid do
   @moduledoc """
-  ULID generator + parser.
+  Lock-free monotonic ULID generator + parser.
 
   Canonical 26-character Crockford-Base32 form per
   [ulid/spec](https://github.com/ulid/spec). Used throughout Recurse for
   `session_id`, `run_id`, `step_id`, `turn_id`, `correlation_id`, `tenant_id`,
   and related identifiers (see spec.md FR-018, FR-021, FR-026, FR-036).
 
+  ## Lock-free Monotonicity (`:atomics` CAS)
+
+  Concurrency-safe monotonic generation uses a single unsigned 64-bit
+  `:atomics` slot stored in `:persistent_term` alongside a per-boot 256-bit
+  CSPRNG secret (no GenServer mailbox bottleneck):
+
+    * Packed 64-bit atomic word: `<<ts_ms::44, seq::20>>` (valid through
+      year 2527 AD, supporting up to 1,048,576 ULIDs per millisecond =
+      >1B ULIDs/sec before borrowing the next millisecond cleanly).
+    * Per-millisecond 79-bit cryptographic base:
+      `SHA-256(boot_secret || <<ts_ms::48>>)` truncated to 79 bits, plus
+      the atomically claimed 20-bit sequence `seq` (`base_79 + seq < 2^80`),
+      guaranteeing strict monotonicity within and across milliseconds, full
+      80-bit unpredictability across milliseconds/restarts, and 100%
+      uniqueness under concurrent schedulers.
+
   ## Invariants (property-tested in `test/ulid_property_test.exs`)
 
     * Length is always 26 Crockford-Base32 characters (`0-9A-HJKMNP-TV-Z`).
     * ULIDs generated within the same millisecond are monotonically
-      increasing (random component incremented, not regenerated).
+      increasing and strictly unique across concurrent callers.
     * `generate/0` → `parse!/1` is reversible: the string form round-trips
       through `parse!/1` and `to_string/1`.
-
-  ## Struct form
-
-  `%Recurse.Shared.Ulid{}` exposes the parsed 48-bit timestamp and 80-bit
-  randomness, useful for ordering / auditing. The string form is the wire
-  format and the canonical persistence form.
   """
 
   import Bitwise
@@ -32,24 +42,54 @@ defmodule Recurse.Shared.Ulid do
 
   defstruct [:timestamp_ms, :randomness, :string]
 
+  @pt_key {__MODULE__, :atomic_state}
+  @seq_bits 20
+  @seq_mask (1 <<< @seq_bits) - 1
+  @max_packed_ts (1 <<< 44) - 1
+
   # Crockford-Base32 alphabet (excludes I, L, O, U to avoid ambiguity).
   @crockford ~c"0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+  @crockford_tuple List.to_tuple(@crockford)
   @char_to_val @crockford
                |> Enum.with_index()
                |> Map.new(fn {ch, idx} -> {ch, idx} end)
 
-  # Monotonicity: if the clock hasn't advanced since the last generate, we
-  # bump the randomness by 1 rather than re-roll it. The
-  # `Recurse.Shared.Ulid.Monotonic` GenServer serializes access so concurrent
-  # callers within the same millisecond see strictly-increasing randomness.
+  @doc """
+  Initialize the lock-free `:atomics` generator state in `:persistent_term`.
+
+  Idempotent and safe to call at application boot; `generate/0` also
+  lazy-initializes if called outside the application supervision tree.
+  """
+  @spec init() :: :ok
+  def init do
+    _ = ensure_state()
+    :ok
+  end
 
   @doc """
   Generate a new ULID string (canonical 26-char Crockford-Base32 form).
   """
   @spec generate() :: String.t()
   def generate do
-    ts_ms = System.system_time(:millisecond)
-    rand = monotonic_randomness(ts_ms)
+    {atomic_ref, secret} = ensure_state()
+    now_ms = System.system_time(:millisecond)
+
+    {ts_ms, rand} =
+      if now_ms >= 0 and now_ms <= @max_packed_ts do
+        {claimed_ts, seq} = claim_slot(atomic_ref, now_ms)
+
+        <<base_79::unsigned-integer-size(79), _::1, _::binary>> =
+          :crypto.hash(
+            :sha256,
+            <<secret::binary-size(32), claimed_ts::unsigned-integer-size(48)>>
+          )
+
+        {claimed_ts, base_79 + seq}
+      else
+        <<rand80::unsigned-integer-size(80)>> = :crypto.strong_rand_bytes(10)
+        {now_ms, rand80}
+      end
+
     encode(ts_ms, rand)
   end
 
@@ -119,22 +159,78 @@ defmodule Recurse.Shared.Ulid do
 
   # ---- internals ----
 
-  @spec encode(non_neg_integer(), non_neg_integer()) :: String.t()
-  defp encode(timestamp_ms, randomness)
-       when timestamp_ms >= 0 and timestamp_ms < 1 <<< 48 and
-              randomness >= 0 and randomness < 1 <<< 80 do
-    <<value::unsigned-integer-size(128)>> =
-      <<timestamp_ms::unsigned-integer-size(48), randomness::unsigned-integer-size(80)>>
+  defp ensure_state do
+    case :persistent_term.get(@pt_key, :unset) do
+      :unset ->
+        state = {:atomics.new(1, signed: false), :crypto.strong_rand_bytes(32)}
+        :persistent_term.put(@pt_key, state)
+        :persistent_term.get(@pt_key)
 
-    encode_base32(value, 26, [])
-    |> IO.iodata_to_binary()
+      state ->
+        state
+    end
   end
 
-  defp encode_base32(_value, 0, acc), do: acc
+  defp claim_slot(atomic_ref, now_ms) do
+    claim_slot_loop(atomic_ref, now_ms, :atomics.get(atomic_ref, 1))
+  end
 
-  defp encode_base32(value, remaining, acc) do
-    char = Enum.at(@crockford, rem(value, 32))
-    encode_base32(div(value, 32), remaining - 1, [char | acc])
+  defp claim_slot_loop(atomic_ref, now_ms, prev) do
+    prev_ts = prev >>> @seq_bits
+    prev_seq = prev &&& @seq_mask
+
+    {next_ts, next_seq} =
+      cond do
+        now_ms > prev_ts ->
+          {now_ms, 0}
+
+        prev_seq < @seq_mask ->
+          {prev_ts, prev_seq + 1}
+
+        true ->
+          {prev_ts + 1, 0}
+      end
+
+    next_packed = next_ts <<< @seq_bits ||| next_seq
+
+    case :atomics.compare_exchange(atomic_ref, 1, prev, next_packed) do
+      :ok -> {next_ts, next_seq}
+      actual -> claim_slot_loop(atomic_ref, now_ms, actual)
+    end
+  end
+
+  @spec encode(non_neg_integer(), non_neg_integer()) :: String.t()
+  defp encode(ts, rand)
+       when ts >= 0 and ts < 1 <<< 48 and rand >= 0 and rand < 1 <<< 80 do
+    # 128 bits = 26 * 5 - 2 bits (top character carries top 3 bits of ts).
+    <<
+      elem(@crockford_tuple, ts >>> 45 &&& 31),
+      elem(@crockford_tuple, ts >>> 40 &&& 31),
+      elem(@crockford_tuple, ts >>> 35 &&& 31),
+      elem(@crockford_tuple, ts >>> 30 &&& 31),
+      elem(@crockford_tuple, ts >>> 25 &&& 31),
+      elem(@crockford_tuple, ts >>> 20 &&& 31),
+      elem(@crockford_tuple, ts >>> 15 &&& 31),
+      elem(@crockford_tuple, ts >>> 10 &&& 31),
+      elem(@crockford_tuple, ts >>> 5 &&& 31),
+      elem(@crockford_tuple, ts &&& 31),
+      elem(@crockford_tuple, rand >>> 75 &&& 31),
+      elem(@crockford_tuple, rand >>> 70 &&& 31),
+      elem(@crockford_tuple, rand >>> 65 &&& 31),
+      elem(@crockford_tuple, rand >>> 60 &&& 31),
+      elem(@crockford_tuple, rand >>> 55 &&& 31),
+      elem(@crockford_tuple, rand >>> 50 &&& 31),
+      elem(@crockford_tuple, rand >>> 45 &&& 31),
+      elem(@crockford_tuple, rand >>> 40 &&& 31),
+      elem(@crockford_tuple, rand >>> 35 &&& 31),
+      elem(@crockford_tuple, rand >>> 30 &&& 31),
+      elem(@crockford_tuple, rand >>> 25 &&& 31),
+      elem(@crockford_tuple, rand >>> 20 &&& 31),
+      elem(@crockford_tuple, rand >>> 15 &&& 31),
+      elem(@crockford_tuple, rand >>> 10 &&& 31),
+      elem(@crockford_tuple, rand >>> 5 &&& 31),
+      elem(@crockford_tuple, rand &&& 31)
+    >>
   end
 
   defp check_length(s) when byte_size(s) == 26, do: :ok
@@ -158,86 +254,5 @@ defmodule Recurse.Shared.Ulid do
     end
   catch
     {:invalid_char, _} -> {:error, :invalid_character}
-  end
-
-  # Concurrency-safe monotonic-randomness bump. Previous implementation used a
-  # lookup → compute → insert sequence in ETS, which raced under concurrent
-  # generators in the same millisecond: two processes could read the same
-  # `last_rand`, both add 1, both insert, and emit the same ULID. Fixed per
-  # speckit-pr-review F002.
-  #
-  # Design: route every call through the `Recurse.Shared.Ulid.Monotonic`
-  # GenServer so access is serialized. The GenServer is started under the
-  # `RecurseShared.Application` supervision tree (see application.ex). For
-  # test/tool callers that run outside the supervision tree, we lazy-start
-  # the server on first use.
-  #
-  # Concurrency contract (tested in ulid_property_test.exs):
-  #
-  #   1. Within the same millisecond, concurrent calls produce strictly
-  #      increasing (and therefore unique) randomness values.
-  #   2. When the timestamp advances, the new random is seeded from
-  #      :crypto.strong_rand_bytes/1.
-  #   3. On 80-bit overflow within a millisecond (practically impossible
-  #      but bounded), we fall back to a fresh seed rather than wrap.
-  @spec monotonic_randomness(non_neg_integer()) :: non_neg_integer()
-  defp monotonic_randomness(ts_ms) do
-    Recurse.Shared.Ulid.Monotonic.next(ts_ms)
-  end
-end
-
-defmodule Recurse.Shared.Ulid.Monotonic do
-  @moduledoc false
-  # Serializes ULID randomness generation across processes. Started by
-  # RecurseShared.Application; lazy-starts on first call for scripts/tests
-  # that run outside the supervision tree.
-
-  use GenServer
-  import Bitwise
-
-  @max_rand (1 <<< 80) - 1
-
-  def start_link(_), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
-
-  def next(ts_ms) do
-    ensure_started()
-    GenServer.call(__MODULE__, {:next, ts_ms})
-  end
-
-  defp ensure_started do
-    case Process.whereis(__MODULE__) do
-      nil ->
-        # Best-effort lazy start; ignore race where another caller wins.
-        case start_link(:ok) do
-          {:ok, _} -> :ok
-          {:error, {:already_started, _}} -> :ok
-          # Never block test code on a startup failure.
-          {:error, _} -> :ok
-        end
-
-      _pid ->
-        :ok
-    end
-  end
-
-  @impl true
-  def init(:ok), do: {:ok, %{last_ts_ms: -1, last_rand: 0}}
-
-  @impl true
-  def handle_call({:next, ts_ms}, _from, %{last_ts_ms: last_ts_ms, last_rand: last_rand} = state) do
-    {rand, state1} =
-      if ts_ms == last_ts_ms and last_rand + 1 <= @max_rand do
-        r = last_rand + 1
-        {r, %{state | last_rand: r}}
-      else
-        r = fresh_seed()
-        {r, %{last_ts_ms: ts_ms, last_rand: r}}
-      end
-
-    {:reply, rand, state1}
-  end
-
-  defp fresh_seed do
-    :crypto.strong_rand_bytes(10) |> :binary.decode_unsigned()
   end
 end

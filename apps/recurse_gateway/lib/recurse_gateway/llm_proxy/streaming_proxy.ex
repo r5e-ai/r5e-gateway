@@ -1327,7 +1327,7 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
   defp tls_opts(:https) do
     Application.get_env(:recurse_gateway, :llm_proxy_outbound_tls_opts,
       verify: :verify_peer,
-      cacerts: :public_key.cacerts_get()
+      cacerts: Recurse.Shared.TlsCacerts.get()
     )
   rescue
     _ -> [verify: :verify_peer]

@@ -147,7 +147,7 @@ defmodule Recurse.Gateway.McpRegistry.Mutator do
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
     {name, opts} = Keyword.pop(opts, :name, __MODULE__)
-    GenServer.start_link(__MODULE__, opts, name: name)
+    GenServer.start_link(__MODULE__, opts, name: name, hibernate_after: 30_000)
   end
 
   @doc """
@@ -203,6 +203,7 @@ defmodule Recurse.Gateway.McpRegistry.Mutator do
 
   @impl true
   def init(_opts) do
+    Process.set_label(:recurse_mcp_registry_mutator)
     {:ok, %{}}
   end
 

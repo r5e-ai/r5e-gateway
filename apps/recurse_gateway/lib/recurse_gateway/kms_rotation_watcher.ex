@@ -142,9 +142,9 @@ defmodule Recurse.Gateway.KmsRotationWatcher do
     {name, opts} = Keyword.pop(opts, :name, __MODULE__)
 
     if is_nil(name) do
-      GenServer.start_link(__MODULE__, opts)
+      GenServer.start_link(__MODULE__, opts, hibernate_after: 30_000)
     else
-      GenServer.start_link(__MODULE__, opts, name: name)
+      GenServer.start_link(__MODULE__, opts, name: name, hibernate_after: 30_000)
     end
   end
 
@@ -231,6 +231,8 @@ defmodule Recurse.Gateway.KmsRotationWatcher do
 
   @impl GenServer
   def init(opts) do
+    Process.set_label(:recurse_kms_rotation_watcher)
+
     with {:ok, state} <- build_state(opts),
          :ok <- verify_archive_chain(state.repo) do
       schedule_next_poll(state.poll_interval_ms)

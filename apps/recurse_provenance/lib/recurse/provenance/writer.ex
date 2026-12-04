@@ -73,10 +73,12 @@ defmodule Recurse.Provenance.Writer do
   def init(opts) do
     profile = Keyword.fetch!(opts, :profile)
     incarnation = Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+    stream = Keyword.fetch!(opts, :stream_base) <> ":" <> incarnation
+    Process.set_label({:recurse_provenance_writer, stream})
 
     {:ok,
      %{
-       stream: Keyword.fetch!(opts, :stream_base) <> ":" <> incarnation,
+       stream: stream,
        head: nil,
        signer: Keyword.fetch!(opts, :signer),
        profile: profile,

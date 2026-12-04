@@ -131,7 +131,10 @@ defmodule Recurse.Gateway.Policy.OciBundleManager do
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
     {name, opts} = Keyword.pop(opts, :name, __MODULE__)
-    gen_opts = if is_nil(name), do: [], else: [name: name]
+
+    gen_opts =
+      if is_nil(name), do: [hibernate_after: 30_000], else: [name: name, hibernate_after: 30_000]
+
     GenServer.start_link(__MODULE__, opts, gen_opts)
   end
 
@@ -235,6 +238,7 @@ defmodule Recurse.Gateway.Policy.OciBundleManager do
 
   @impl true
   def init(opts) do
+    Process.set_label(:recurse_oci_bundle_manager)
     config = Keyword.fetch!(opts, :config)
     provider_module = Keyword.get(opts, :provider_module, OciPolicyProvider)
     pubsub = Keyword.get(opts, :pubsub, Recurse.PubSub)

@@ -138,6 +138,7 @@ defmodule Recurse.Gateway.Siem.Forwarder do
 
   @impl true
   def init(opts) do
+    Process.set_label(:recurse_siem_forwarder)
     pubsub = Keyword.get(opts, :pubsub, Recurse.PubSub)
     io_device = Keyword.get(opts, :io_device, :stdio)
 
