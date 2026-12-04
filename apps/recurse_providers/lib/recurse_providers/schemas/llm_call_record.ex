@@ -275,8 +275,8 @@ defmodule Recurse.Providers.Schemas.LlmCallRecord do
     validate_change(changeset, field, fn ^field, value ->
       cond do
         is_nil(value) -> []
-        is_binary(value) and byte_size(value) == 32 -> []
-        true -> [{field, "must be 32 bytes (SHA-256)"}]
+        is_binary(value) and byte_size(value) in [32, 48] -> []
+        true -> [{field, "must be 48 bytes (SHA-384) or 32 bytes (legacy SHA-256)"}]
       end
     end)
   end

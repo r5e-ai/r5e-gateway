@@ -473,7 +473,7 @@ defmodule Recurse.Gateway.Personal.RecoveryHandler do
   defp validate_recovery_keys(_, _), do: {:error, :missing_keys}
 
   defp extract_public_key_id(%{"algorithm" => alg, "bytes" => b64})
-       when alg in ["ed25519", "es256"] and is_binary(b64) do
+       when alg in ["ml-dsa-87", "es384"] and is_binary(b64) do
     with {:ok, raw} <- Base.decode64(b64),
          {:ok, key_id} <- Key.id(alg, raw) do
       {:ok, key_id}

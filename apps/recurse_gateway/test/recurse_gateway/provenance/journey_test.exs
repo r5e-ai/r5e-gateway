@@ -67,7 +67,7 @@ defmodule Recurse.Gateway.Provenance.JourneyTest do
       signer: "observed://gateway/journey-test"
     })
 
-    signer = Key.generate("es256")
+    signer = Key.generate("ml-dsa-87")
 
     start_supervised!(
       {Runtime,

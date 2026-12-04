@@ -26,7 +26,7 @@ defmodule Recurse.Gateway.Provenance.Claim do
   require Logger
 
   alias Recurse.Gateway.Provenance.Runtime
-  alias Recurse.Provenance.{Definitions, Envelope, Evidence, Key, Pipeline, Profile, Ref}
+  alias Recurse.Provenance.{Definitions, Envelope, Evidence, Key, Pipeline, Profile, Ref, Suite}
   alias RecurseVerify.Canonical
 
   @base "provenance.r5e.io/v2"
@@ -321,8 +321,9 @@ defmodule Recurse.Gateway.Provenance.Claim do
       when is_binary(payload64) and is_binary(keyid) and is_binary(sig64) do
     info = Runtime.info()
 
-    with {:ok, payload} <- strict64(payload64),
-         ref = Evidence.ref(payload) do
+    with {:ok, payload} <- strict64(payload64) do
+      ref = Evidence.ref(payload)
+
       case records(info) do
         [first, %{ref: ^ref} = second | _later] ->
           {:ok, :already, claimed(info, first, second)}
@@ -405,6 +406,7 @@ defmodule Recurse.Gateway.Provenance.Claim do
              previous: nil,
              captured_at: DateTime.utc_now(),
              body: %{
+               "suite" => Suite.cnsa2_v1().name,
                "deployment" => info.deployment,
                "bootstrap" => signer.key_id,
                "bootstrapKey" => public_key(signer),
@@ -491,6 +493,8 @@ defmodule Recurse.Gateway.Provenance.Claim do
     threshold = Map.get(request, "threshold", 1)
     recovery = Map.get(request, "recoveryKeys")
     custodians = Map.get(request, "custodians")
+    claimant = Enum.find(roots, &(&1["key"] == claimed_by))
+    es384_roots = Enum.count(roots, &(&1["publicKey"]["algorithm"] == "es384"))
 
     cond do
       roots == [] or keys != Enum.uniq(keys) ->
@@ -499,8 +503,14 @@ defmodule Recurse.Gateway.Provenance.Claim do
       claimed_by not in keys ->
         {:error, :claimed_by_is_not_a_root}
 
-      not is_integer(threshold) or threshold < 1 or threshold > length(keys) ->
+      not is_integer(threshold) or threshold < 1 or threshold > length(keys) or threshold > 16 ->
         {:error, :threshold_exceeds_roots}
+
+      claimant["publicKey"]["algorithm"] != "ml-dsa-87" ->
+        {:error, :terms_do_not_match_the_definition}
+
+      es384_roots >= threshold ->
+        {:error, :terms_do_not_match_the_definition}
 
       is_list(recovery) and Enum.any?(recovery, &(&1 in keys)) ->
         {:error, :recovery_key_is_a_root}
@@ -532,18 +542,19 @@ defmodule Recurse.Gateway.Provenance.Claim do
 
     case {File.read(path), mode} do
       {{:ok, text}, _mode} ->
-        with {:ok, <<private::binary-32>>} <- Base.decode64(String.trim(text)) do
-          {public, _} = :crypto.generate_key(:eddsa, :ed25519, private)
-          {:ok, Key.local_signer("ed25519", public, private)}
+        with {:ok, <<private::binary-size(4896)>>} <- Base.decode64(String.trim(text)),
+             {public, _} when byte_size(public) == 2592 <-
+               :crypto.generate_key(:mldsa87, [], private) do
+          {:ok, Key.local_signer("ml-dsa-87", public, private)}
         else
           _ -> {:error, :unreadable_bootstrap_key}
         end
 
       {{:error, :enoent}, :make} ->
-        {public, private} = :crypto.generate_key(:eddsa, :ed25519)
+        {public, private} = :crypto.generate_key(:mldsa87, [])
 
         with :ok <- write_private(path, Base.encode64(private)),
-             do: {:ok, Key.local_signer("ed25519", public, private)}
+             do: {:ok, Key.local_signer("ml-dsa-87", public, private)}
 
       {{:error, reason}, _mode} ->
         {:error, reason}
@@ -615,7 +626,12 @@ defmodule Recurse.Gateway.Provenance.Claim do
            Base.url_decode64(ticket, padding: false),
          true <- expires >= System.os_time(:second) || {:error, :ticket_expired},
          true <-
-           Key.verify("ed25519", ticket_message(payload, expires), signature, signer.public_key) ||
+           Key.verify(
+             signer.algorithm,
+             ticket_message(payload, expires),
+             signature,
+             signer.public_key
+           ) ||
              {:error, :ticket_does_not_match} do
       :ok
     else
@@ -627,7 +643,7 @@ defmodule Recurse.Gateway.Provenance.Claim do
   defp check_ticket(_ticket, _payload, _signer), do: {:error, :ticket_does_not_match}
 
   defp ticket_message(payload, expires),
-    do: @ticket_context <> <<0>> <> :crypto.hash(:sha256, payload) <> <<expires::unsigned-64>>
+    do: @ticket_context <> <<0>> <> :crypto.hash(:sha384, payload) <> <<expires::unsigned-64>>
 
   # -- reading the start stream ---------------------------------------------------
 

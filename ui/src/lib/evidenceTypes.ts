@@ -56,7 +56,7 @@ export interface EvidenceEnvelopePayload {
  * optional `sealRef` only on single-record detail when sealed.
  */
 export interface EvidenceRecordEntry {
-  ref: string; // evidence:sha256:<64hex>
+  ref: string; // evidence:sha384:<96hex> (or legacy evidence:sha256:<64hex>)
   stream: string;
   seq: number;
   kind: string; // Full kind_path, e.g. "provenance.r5e.io/v2/ToolCall"
@@ -116,7 +116,11 @@ export interface ProvenanceExportV2 {
   };
   records: Array<{ ref: string; envelope: SignedEvidenceEnvelope }>;
   blobs: Array<{ ref: string; base64: string; mediaType?: string }>;
-  keys: Array<{ keyid: string; algorithm: "ed25519" | "es256" | "es384"; bytes: string }>;
+  keys: Array<{
+    keyid: string;
+    algorithm: "ml-dsa-87" | "es384" | "ed25519" | "es256";
+    bytes: string;
+  }>;
   seals: string[];
   checkpoints: string[];
   proofs: Array<{ record: string; seal: string; index: number; siblings: string[] }>;
@@ -332,7 +336,10 @@ export function policyOutcomeOf(
 
 export function contentRefOf(payload: EvidenceEnvelopePayload | null): string | null {
   const ref = payload?.body?.contentRef;
-  return typeof ref === "string" && ref.startsWith("bytes:sha256:") ? ref : null;
+  return typeof ref === "string" &&
+    (ref.startsWith("bytes:sha384:") || ref.startsWith("bytes:sha256:"))
+    ? ref
+    : null;
 }
 
 export interface EvidenceHistogramBucket {

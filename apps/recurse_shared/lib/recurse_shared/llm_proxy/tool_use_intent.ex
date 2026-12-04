@@ -12,12 +12,12 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
 
   ## Invariants
 
-    * **I-001 (Two Fingerprints + Exact Raw Bytes)** —
-      - `raw_args_hash` is the digest of the exact raw bytes preserved verbatim
-        in `raw_json`.
+    * **I-001 (Two Fingerprints + Exact Raw Bytes, SHA-384)** —
+      - `raw_args_hash` is the SHA-384 (48-byte) digest of the exact raw
+        provider wire bytes preserved verbatim in `raw_json`.
       - `tool_args_hash` ALWAYS equals `raw_args_hash` (strictly raw bytes —
         never overloaded with `decoded_args_hash` on readable wire input).
-      - `decoded_args_hash` is the separate digest of
+      - `decoded_args_hash` is the separate SHA-384 (48-byte) digest of
         `RecurseVerify.Canonical.encode(decoded_envelope)` when
         `tool_args_readable == true`, and `nil` when `tool_args_readable == false`.
       - `raw_bytes_source` explicitly distinguishes verbatim wire bytes
@@ -125,8 +125,9 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
   Build a `t:t/0` from parser output or synthetic test input.
 
   When `:raw_json` is supplied, decodes directly from raw wire bytes via
-  `Recurse.Shared.ToolArgsDecode.decode/2` before any native float conversion.
-  Unreadable wire payloads still return `{:ok, intent}` with
+  `Recurse.Shared.ToolArgsDecode.decode/2` before any native float conversion,
+  computing 48-byte SHA-384 digests (`raw_args_hash`, `decoded_args_hash`,
+  `tool_args_hash`). Unreadable wire payloads still return `{:ok, intent}` with
   `tool_args_readable: false` and a stable `:tool_args_unreadable_reason` so
   callers always evaluate Cedar and record `ToolCall` evidence.
 
@@ -144,6 +145,8 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
       "call_abc"
       iex> intent.tool_args_readable
       true
+      iex> byte_size(intent.tool_args_hash)
+      48
   """
   @spec new(new_input()) :: {:ok, t()} | {:error, term()}
   def new(input) when is_map(input) do

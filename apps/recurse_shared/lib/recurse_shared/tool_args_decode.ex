@@ -119,9 +119,9 @@ defmodule Recurse.Shared.ToolArgsDecode do
     |> String.replace("/", "~1")
   end
 
-  @doc "Hash bytes using the active digest algorithm (`:sha256`)."
+  @doc "Hash bytes using the active CNSA 2.0 digest algorithm (`:sha384`)."
   @spec hash_bytes(binary()) :: binary()
-  def hash_bytes(bytes) when is_binary(bytes), do: :crypto.hash(:sha256, bytes)
+  def hash_bytes(bytes) when is_binary(bytes), do: :crypto.hash(:sha384, bytes)
 
   @doc """
   Decode raw provider wire bytes under `r5e.args-decode/v1`.

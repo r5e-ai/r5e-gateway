@@ -46,7 +46,7 @@ defmodule Recurse.Gateway.Config.EnvProviderRegistry do
   |--------------|-------------------------------|----------------------------------|
   | `filesystem` | `R5E_CAS_ROOT`                | `/data/cas`                      |
   | `local_pem`  | `R5E_LOCAL_SIGNING_KEY_PATH`  | `/secrets/local-signing-key.pem` |
-  | `local_pem`  | `R5E_LOCAL_SIGNING_ALG`       | `es256` (or `ed25519`)           |
+  | `local_pem`  | `R5E_LOCAL_SIGNING_ALG`       | `es256` (or `ml-dsa-87`, `es384`, `ed25519`) |
 
   Both are dev/local-appliance posture: the signing key is plain on disk
   and the CAS is a directory. Neither is a production shape.

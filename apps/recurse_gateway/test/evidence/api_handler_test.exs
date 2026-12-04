@@ -88,7 +88,7 @@ defmodule Recurse.Gateway.Evidence.ApiHandlerTest do
     start_supervised!(
       {Runtime,
        deployment: deployment,
-       signer: Key.generate("ed25519"),
+       signer: Key.generate("ml-dsa-87"),
        store: store,
        retention: {:keep_for_seconds, 0},
        dir: tmp_dir,
@@ -734,7 +734,7 @@ defmodule Recurse.Gateway.Evidence.ApiHandlerTest do
       assert conn.status == 200
 
       assert %{
-               "bundleRef" => "bytes:sha256:" <> _ = bundle_ref,
+               "bundleRef" => "bytes:sha384:" <> _ = bundle_ref,
                "source" => source,
                "sourceMode" => "filesystem",
                "activatedAt" => activated_at
@@ -770,7 +770,7 @@ defmodule Recurse.Gateway.Evidence.ApiHandlerTest do
         ApiHandler.hold(post.("/v1/evidence/retention/holds", hold, role: "platform_operator"))
 
       assert placed.status == 201
-      assert %{"hold" => "evidence:sha256:" <> _ = ref, "seq" => 1} = body(placed)
+      assert %{"hold" => "evidence:sha384:" <> _ = ref, "seq" => 1} = body(placed)
 
       # The hold stands in the way of a disposal, and the answer says which.
       refused =
@@ -942,6 +942,29 @@ defmodule Recurse.Gateway.Evidence.ApiHandlerTest do
       bundle = body(export(%{"session" => ctx.session}))
       assert verify(%{"bundle" => bundle, "trustedProfiles" => ["mine"]}).status == 400
       assert verify(%{}).status == 400
+    end
+
+    test "Ruling 2: standalone trustedRoots without trustedChain is 400 under cnsa2-v1", ctx do
+      bundle = body(export(%{"session" => ctx.session}))
+      root = "key:ml-dsa-87:sha384:" <> String.duplicate("a", 96)
+      assert verify(%{"bundle" => bundle, "trustedRoots" => [root]}).status == 400
+      assert verify(%{"bundle" => bundle, "trustedRoots" => []}).status == 400
+    end
+
+    test "Founding Block 0 verifies under profile r5e-api and fails closed under default cnsa2-v1" do
+      block0 =
+        Path.expand("../../../../genesis/block-0-r5e-api.json", __DIR__)
+        |> File.read!()
+        |> JSON.decode!()
+
+      conn_legacy = verify(%{"bundle" => block0, "profile" => "r5e-api"})
+      assert conn_legacy.status == 200
+      assert %{"summary" => %{"ok" => 122, "failed" => 0, "incomplete" => 0}} = body(conn_legacy)
+
+      conn_default = verify(%{"bundle" => block0})
+      assert conn_default.status == 200
+      assert %{"summary" => %{"failed" => failed}} = body(conn_default)
+      assert failed > 0
     end
   end
 

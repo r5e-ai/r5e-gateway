@@ -54,9 +54,9 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
                parallel_index: nil
              } = intent
 
-      assert byte_size(intent.tool_args_hash) == 32
-      assert byte_size(intent.raw_args_hash) == 32
-      assert byte_size(intent.decoded_args_hash) == 32
+      assert byte_size(intent.tool_args_hash) == 48
+      assert byte_size(intent.raw_args_hash) == 48
+      assert byte_size(intent.decoded_args_hash) == 48
       assert intent.tool_args_hash == intent.raw_args_hash
       refute intent.tool_args_hash == intent.decoded_args_hash
       assert intent.raw_bytes_source == :reconstructed_from_map

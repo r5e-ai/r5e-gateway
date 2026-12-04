@@ -45,10 +45,10 @@ defmodule Recurse.Gateway.Evidence.OfflineBadgeTest do
     {:ok, keys} = LocalKeyService.open(key_file)
     store = {PostgresEvidenceStore, %{repo: Repo, keys: {LocalKeyService, keys}}}
 
-    publisher = Key.generate("ed25519")
+    publisher = Key.generate("ml-dsa-87")
     {:ok, published} = Publication.issue(publisher, name: "test-steward")
     deployment = "offline-#{System.unique_integer([:positive])}"
-    gateway_signer = Key.generate("ed25519")
+    gateway_signer = Key.generate("ml-dsa-87")
     evidence_dir = Path.join(dir, "evidence")
 
     runtime_opts = [
@@ -71,9 +71,9 @@ defmodule Recurse.Gateway.Evidence.OfflineBadgeTest do
       with %{"state" => "unclaimed"} = found <- Claim.describe(), do: found, else: (_ -> nil)
     end)
 
-    root = Key.generate("ed25519")
-    root2 = Key.generate("ed25519")
-    custodian = Key.generate("ed25519")
+    root = Key.generate("ml-dsa-87")
+    root2 = Key.generate("ml-dsa-87")
+    custodian = Key.generate("ml-dsa-87")
     chain = claim(evidence_dir, [root, root2], custodian)
 
     # The gateway's own grant, so that it can seal and open sessions.
@@ -93,8 +93,8 @@ defmodule Recurse.Gateway.Evidence.OfflineBadgeTest do
       custodian: custodian,
       gateway_grant: gateway_grant,
       chain: chain,
-      issuer: Key.generate("ed25519"),
-      helper: Key.generate("ed25519")
+      issuer: Key.generate("ml-dsa-87"),
+      helper: Key.generate("ml-dsa-87")
     }
   end
 
@@ -591,7 +591,7 @@ defmodule Recurse.Gateway.Evidence.OfflineBadgeTest do
     %{set: accepted, b_stream: taken_b_stream} = offline(ctx)
     assert {:ok, :created, _} = OfflineBadges.accept(accepted)
 
-    other_ctx = %{ctx | helper: Key.generate("ed25519")}
+    other_ctx = %{ctx | helper: Key.generate("ml-dsa-87")}
     %{set: colliding, endorsement: colliding_e} = offline(other_ctx, b_stream: taken_b_stream)
     assert {:error, :stream_fork_refused} = OfflineBadges.accept(colliding)
     assert :error = module.fetch(handle, colliding_e)
@@ -602,7 +602,7 @@ defmodule Recurse.Gateway.Evidence.OfflineBadgeTest do
     %{set: set, badge: first_badge, prefix: prefix} = offline(ctx)
     assert {:ok, :created, _} = OfflineBadges.accept(set)
 
-    other = %{ctx | helper: Key.generate("ed25519")}
+    other = %{ctx | helper: Key.generate("ml-dsa-87")}
     %{set: again} = offline(other, prefix: prefix)
     assert {:error, :stream_prefix_taken} = OfflineBadges.accept(again)
 
@@ -672,7 +672,7 @@ defmodule Recurse.Gateway.Evidence.OfflineBadgeTest do
 
     # A new badge for another workload under a new endorsement; the root
     # takes back the endorsement, which ends the badge below it.
-    other = %{ctx | helper: Key.generate("ed25519")}
+    other = %{ctx | helper: Key.generate("ml-dsa-87")}
     %{set: set2, endorsement: e2, prefix: prefix2} = offline(other)
     assert {:ok, :created, _} = OfflineBadges.accept(set2)
     {r1, batch} = record(other, prefix2, session, {1, nil})
@@ -683,7 +683,7 @@ defmodule Recurse.Gateway.Evidence.OfflineBadgeTest do
     assert {:error, :authority_ended} = Admission.submit(batch, caller)
 
     # And a further badge under the endorsement that was taken back is refused.
-    third = %{ctx | helper: Key.generate("ed25519")}
+    third = %{ctx | helper: Key.generate("ml-dsa-87")}
     [e2_record | _] = set2["records"]
     {:ok, %{evidence: e2_evidence}} = Envelope.open(e2_record["envelope"])
     endorsement = %{ref: e2, envelope: e2_record["envelope"]}
@@ -700,8 +700,8 @@ defmodule Recurse.Gateway.Evidence.OfflineBadgeTest do
     dep = ctx.deployment
     tok24 = token(12)
     prefix = "urn:r5e:stream:#{dep}:endpoint:offline-#{tok24}:"
-    delegator = Key.generate("ed25519")
-    helper = Key.generate("ed25519")
+    delegator = Key.generate("ml-dsa-87")
+    helper = Key.generate("ml-dsa-87")
 
     e0_stream = "urn:r5e:stream:#{dep}:authority:root:#{hex(ctx.root)}:grant:#{token(8)}"
     e0_prof = profile(e0_stream, ctx.root)
@@ -847,7 +847,7 @@ defmodule Recurse.Gateway.Evidence.OfflineBadgeTest do
     assert {:ok, [_]} = Grants.revoke(revocation(ctx.root, ctx.deployment, ctx.gateway_grant))
     assert Runtime.info().authority == nil
 
-    other = %{ctx | helper: Key.generate("ed25519")}
+    other = %{ctx | helper: Key.generate("ml-dsa-87")}
     %{set: set2, prefix: prefix2} = offline(other)
 
     conn =
@@ -880,7 +880,7 @@ defmodule Recurse.Gateway.Evidence.OfflineBadgeTest do
        ctx do
     caller = %{tenant: "test", principal: @dana}
     session = session(@dana)
-    stranger = Key.generate("ed25519")
+    stranger = Key.generate("ml-dsa-87")
 
     # 1. Stranger is refused; ceremony issuer K is entitled to revoke Badge.
     %{set: set1, badge: badge1, prefix: prefix1} = offline(ctx)
@@ -892,7 +892,7 @@ defmodule Recurse.Gateway.Evidence.OfflineBadgeTest do
 
     # 2. Workload W self-revokes its own Badge after a sealed record; W's session export
     # carries the revocation cleanly AND unrelated exports are not polluted by `grants.json`.
-    ctx2 = %{ctx | helper: Key.generate("ed25519")}
+    ctx2 = %{ctx | helper: Key.generate("ml-dsa-87")}
     %{set: set2, badge: badge2, prefix: prefix2} = offline(ctx2)
     assert {:ok, :created, _} = OfflineBadges.accept(set2)
 
@@ -929,7 +929,7 @@ defmodule Recurse.Gateway.Evidence.OfflineBadgeTest do
     assert [] == Enum.reject(unrelated_report.findings, &(&1.result == :ok))
 
     # 3. Future-dated Revocation (`capturedAt = now + 3600s`) immediately blocks new admissions (R10).
-    ctx3 = %{ctx | helper: Key.generate("ed25519")}
+    ctx3 = %{ctx | helper: Key.generate("ml-dsa-87")}
     %{set: set3, badge: badge3, prefix: prefix3} = offline(ctx3)
     assert {:ok, :created, _} = OfflineBadges.accept(set3)
 
@@ -1018,7 +1018,7 @@ defmodule Recurse.Gateway.Evidence.OfflineBadgeTest do
     Process.sleep(10)
 
     # Rotate roots to `[new_root]`, retiring both `ctx.root` and `ctx.root2`.
-    new_root = Key.generate("ed25519")
+    new_root = Key.generate("ml-dsa-87")
     described = Claim.describe()
     start_stream = Claim.stream(ctx.deployment)
     change_prof = profile(start_stream, ctx.root)

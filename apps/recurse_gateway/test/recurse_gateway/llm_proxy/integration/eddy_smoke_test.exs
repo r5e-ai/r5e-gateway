@@ -377,8 +377,8 @@ defmodule Recurse.Gateway.LlmProxy.Integration.EddySmokeTest do
              "toolCalls" => 1
            } = EvidenceCapture.details(answer)
 
-    assert "bytes:sha256:" <> _ = EvidenceCapture.body(call)["contentRef"]
-    assert "bytes:sha256:" <> _ = EvidenceCapture.body(answer)["contentRef"]
+    assert "bytes:sha384:" <> _ = EvidenceCapture.body(call)["contentRef"]
+    assert "bytes:sha384:" <> _ = EvidenceCapture.body(answer)["contentRef"]
     assert EvidenceCapture.body(call)["contentRef"] != EvidenceCapture.body(answer)["contentRef"]
 
     # The tool use names the exact policy that decided it.

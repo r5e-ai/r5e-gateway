@@ -82,12 +82,12 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
 
   alias Recurse.Gateway.LlmProxy.AttestationEmitter
   alias Recurse.Gateway.LlmProxy.BodyHasher
-  alias Recurse.Gateway.LlmProxy.PayloadCapture
   alias Recurse.Gateway.LlmProxy.BypassDnsResolver
   alias Recurse.Gateway.LlmProxy.CedarToolUseGate
   alias Recurse.Gateway.LlmProxy.DenialInjector
   alias Recurse.Gateway.LlmProxy.HeaderFilter
   alias Recurse.Gateway.LlmProxy.ParserDrift
+  alias Recurse.Gateway.LlmProxy.PayloadCapture
   alias Recurse.Gateway.LlmProxy.PrincipalExtractor
   alias Recurse.Gateway.LlmProxy.RequestKind
   alias Recurse.Gateway.LlmProxy.ZdrRoutes
@@ -1263,7 +1263,7 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
   defp credential_fingerprint(headers) do
     Enum.find_value(headers, fn {name, value} ->
       if String.downcase(name) in ["authorization", "x-api-key"] and value != "",
-        do: :crypto.hash(:sha256, value)
+        do: :crypto.hash(:sha384, value)
     end)
   end
 
@@ -1510,8 +1510,8 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
       model: extract_model_from_params(request_params) || "unknown",
       tenant: tenant_id,
       session_id: tenant_id <> ":" <> Recurse.Shared.Ulid.generate(),
-      prompt_hash: :crypto.hash(:sha256, body || ""),
-      response_so_far_hash: <<0::256>>,
+      prompt_hash: :crypto.hash(:sha384, body || ""),
+      response_so_far_hash: <<0::384>>,
       cedar_bundle_hash: bundle.canonical_hash,
       upstream_domain: cfg.upstream_host,
       upstream_route_id: zdr_ctx.upstream_route_id,

@@ -135,7 +135,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesTest do
       assert intent.tool_args == %{"cmd" => "ls -la /tmp"}
       # Single (non-parallel) call: parallel_index must be nil per I-004.
       assert intent.parallel_index == nil
-      assert byte_size(intent.tool_args_hash) == 32
+      assert byte_size(intent.tool_args_hash) == 48
       assert intent.tool_args_size_bytes > 0
 
       # Phase 6 byte-precise suppression: function_call events are
@@ -276,7 +276,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesTest do
       assert intent.tool_name == "shell"
       assert intent.tool_args == %{"cmd" => "rm -rf /tmp/demo"}
       assert intent.parallel_index == nil
-      assert byte_size(intent.tool_args_hash) == 32
+      assert byte_size(intent.tool_args_hash) == 48
       assert intent.tool_args_size_bytes > 0
 
       assert {:cedar_eval, "call_rm_7"} in directives
@@ -459,7 +459,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesTest do
         assert intent.tool_args_readable == false
         assert intent.tool_args_unreadable_reason == expected_reason
         assert intent.raw_json == delta
-        assert byte_size(intent.raw_args_hash) == 32
+        assert byte_size(intent.raw_args_hash) == 48
         assert summary.intent_count == 1
         assert {:cedar_eval, "c_#{tag}"} in directives
       end

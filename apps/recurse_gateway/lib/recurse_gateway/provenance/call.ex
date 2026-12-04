@@ -123,6 +123,7 @@ defmodule Recurse.Gateway.Provenance.Call do
 
   defp owner(call_state) do
     case Map.get(call_state, :credential) do
+      <<_::384>> = credential -> {actor(call_state), credential}
       <<_::256>> = credential -> {actor(call_state), credential}
       _ -> nil
     end
@@ -512,8 +513,8 @@ defmodule Recurse.Gateway.Provenance.Call do
   # written) or does not hash to what was sent. The call still happened and is
   # still recorded, but the record says in plain words that the content
   # behind this reference is not held, and the gap is counted.
-  defp content(name, <<_::256>> = hash, {:ok, bytes}) when is_binary(bytes) do
-    if :crypto.hash(:sha256, bytes) == hash,
+  defp content(name, <<_::384>> = hash, {:ok, bytes}) when is_binary(bytes) do
+    if :crypto.hash(:sha384, bytes) == hash,
       do: {"attachment:" <> name, [%{name: name, bytes: bytes}], true},
       else: not_held(name, hash, :capture_does_not_match_hash)
   end
@@ -522,19 +523,19 @@ defmodule Recurse.Gateway.Provenance.Call do
   # written, and that hash is checked against the one taken on the wire
   # here. The recorder then renames the file into place without reading
   # it; shipping checks every byte against the reference again.
-  defp content(name, <<_::256>> = hash, {:sealed_file, path, sha256, _size}) do
-    if sha256 == hash,
-      do: {"attachment:" <> name, [%{name: name, path: path, sha256: hash}], true},
+  defp content(name, <<_::384>> = hash, {:sealed_file, path, sha384, _size}) do
+    if sha384 == hash,
+      do: {"attachment:" <> name, [%{name: name, path: path, sha384: hash}], true},
       else: not_held(name, hash, :capture_does_not_match_hash)
   end
 
   # A spooled body: the recorder hashes the file as a stream, checks it
   # against the hash taken on the wire, and moves it into storage.
-  defp content(name, <<_::256>> = hash, {:file, path}) do
-    {"attachment:" <> name, [%{name: name, path: path, sha256: hash}], true}
+  defp content(name, <<_::384>> = hash, {:file, path}) do
+    {"attachment:" <> name, [%{name: name, path: path, sha384: hash}], true}
   end
 
-  defp content(name, <<_::256>> = hash, absent), do: not_held(name, hash, absent)
+  defp content(name, <<_::384>> = hash, absent), do: not_held(name, hash, absent)
 
   # How many bytes the content is: from the bytes when they are here,
   # otherwise from the count the proxy kept as they passed. A size of
@@ -558,7 +559,7 @@ defmodule Recurse.Gateway.Provenance.Call do
       reason: why
     })
 
-    {"bytes:sha256:" <> hex(hash), [], false}
+    {"bytes:sha384:" <> hex(hash), [], false}
   end
 
   # Present only when false, so an ordinary record carries no extra field.

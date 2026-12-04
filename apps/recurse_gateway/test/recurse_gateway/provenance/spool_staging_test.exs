@@ -36,7 +36,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
       fake: fake,
       handle: handle,
       dir: Path.join(tmp_dir, "evidence"),
-      signer: Key.generate("es256"),
+      signer: Key.generate("ml-dsa-87"),
       deployment: "spool-#{System.unique_integer([:positive])}"
     }
   end
@@ -127,8 +127,8 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
         transport: :https_sse,
         api_format: :anthropic_messages,
         request_path: "/v1/messages",
-        prompt_hash: :crypto.hash(:sha256, request),
-        response_hash: :crypto.hash(:sha256, response),
+        prompt_hash: :crypto.hash(:sha384, request),
+        response_hash: :crypto.hash(:sha384, response),
         request_payload: spooled(request),
         response_payload: spooled(response),
         prompt_token_count: 100,
@@ -197,7 +197,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
   test "the record states the plain size of an encrypted spooled body", ctx do
     start_runtime(ctx)
     request = body(200_001)
-    sha = :crypto.hash(:sha256, request)
+    sha = :crypto.hash(:sha384, request)
     {:sealed_file, path, ^sha, 200_001} = spooled(request)
     assert {:ok, 200_001} = SpoolStaging.plain_size(path)
     assert File.stat!(path).size < 200_001
@@ -207,7 +207,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
        ctx do
     info = start_runtime(ctx)
     request = body(80_000)
-    state = call_state(request, "r", %{prompt_hash: :crypto.hash(:sha256, "what the wire saw")})
+    state = call_state(request, "r", %{prompt_hash: :crypto.hash(:sha384, "what the wire saw")})
     {:sealed_file, spool_path, _, _} = state.request_payload
 
     assert {:ok, call_ref} = Call.record(state)
@@ -315,7 +315,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
     assert {:error, :not_shipped} = Runtime.flush()
 
     target =
-      Path.join([ctx.dir, "content", Base.encode16(:crypto.hash(:sha256, request), case: :lower)])
+      Path.join([ctx.dir, "content", Base.encode16(:crypto.hash(:sha384, request), case: :lower)])
 
     bytes = File.read!(target)
     <<head::binary-size(100), b, tail::binary>> = bytes
@@ -338,9 +338,9 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
     dek = :crypto.strong_rand_bytes(32)
     plain = :crypto.strong_rand_bytes(200_000)
     ref = Ref.bytes(plain)
-    path = Path.join(tmp_dir, Base.encode16(:crypto.hash(:sha256, plain), case: :lower))
+    path = Path.join(tmp_dir, Base.encode16(:crypto.hash(:sha384, plain), case: :lower))
     key_for = fn ^epoch -> {:ok, dek} end
-    open = fn -> Spool.open_reader(path, :crypto.hash(:sha256, plain), key_for) end
+    open = fn -> Spool.open_reader(path, :crypto.hash(:sha384, plain), key_for) end
     held? = fn -> Repo.exists?(from(b in "evidence_blobs", where: b.ref == ^ref)) end
 
     sealed = IO.iodata_to_binary(Spool.seal(plain, epoch, dek))
@@ -450,7 +450,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
 
     # An outage longer than the margin: the waiting file is as old as the
     # orphan. Not everything is shipped, so nothing is collected.
-    waiting = Path.join(content, Base.encode16(:crypto.hash(:sha256, request), case: :lower))
+    waiting = Path.join(content, Base.encode16(:crypto.hash(:sha384, request), case: :lower))
     File.touch!(waiting, old)
     assert {:error, _} = SpoolKeys.collect()
     assert File.exists?(orphan)
@@ -474,7 +474,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
     source = Path.join(SpoolKeys.spool_dir(), "a-long-call")
     {:ok, writer} = Spool.create(source, epoch, dek)
     {:ok, writer} = Spool.append(writer, "sent twenty minutes before the answer finished")
-    {:ok, %{sha256: sha}} = Spool.finish(writer)
+    {:ok, %{sha384: sha}} = Spool.finish(writer)
     File.touch!(source, System.os_time(:second) - 1200)
 
     target = Path.join([ctx.dir, "content", Base.encode16(sha, case: :lower)])
@@ -493,7 +493,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
     source = Path.join(SpoolKeys.spool_dir(), "streamed-digest")
     {:ok, writer} = Spool.create(source, epoch, dek)
     {:ok, writer} = Spool.append(writer, plain)
-    {:ok, %{sha256: expected}} = Spool.finish(writer)
+    {:ok, %{sha384: expected}} = Spool.finish(writer)
 
     assert {:ok, ^expected} =
              Recurse.Provenance.Staging.hash_file(SpoolStaging.new(ctx.dir), source, nil)

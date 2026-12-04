@@ -249,7 +249,7 @@ export default function PolicySimulator(): JSX.Element {
 
   async function handleReplay(): Promise<void> {
     if (!replayRef.trim()) {
-      setReplayError("Enter an evidence:sha256:... record ref to replay.");
+      setReplayError("Enter an evidence:sha384:... record ref to replay.");
       return;
     }
     setReplayRunning(true);
@@ -671,7 +671,7 @@ ${cedarEffect}(
             >
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-r5e-muted">
-                  Historical Record Replay (`evidence:sha256:…`)
+                  Historical Record Replay (`evidence:sha384:…`)
                 </h2>
                 <button
                   type="button"
@@ -692,7 +692,7 @@ ${cedarEffect}(
                     type="text"
                     value={replayRef}
                     onChange={(e) => setReplayRef(e.target.value)}
-                    placeholder="evidence:sha256:..."
+                    placeholder="evidence:sha384:..."
                     data-testid="replay-ref-input"
                     className="rounded border border-r5e-border bg-r5e-bg px-2.5 py-1.5 font-mono text-r5e-text"
                   />

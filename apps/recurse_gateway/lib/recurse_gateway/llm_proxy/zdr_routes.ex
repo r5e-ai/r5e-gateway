@@ -11,7 +11,7 @@ defmodule Recurse.Gateway.LlmProxy.ZdrRoutes do
 
     1. `zdrContracted: true`
     2. a non-empty `providerCredentialRef`
-    3. a content-addressed `zdrEvidenceRef` (`bytes:sha256:<64 hex>`)
+    3. a content-addressed `zdrEvidenceRef` (`bytes:sha384:<96 hex>`)
 
   When a primary route falls back to `fallbackRouteId`, ZDR pinning is
   recomputed strictly from the **selected fallback route**. If fallback lands
@@ -21,7 +21,7 @@ defmodule Recurse.Gateway.LlmProxy.ZdrRoutes do
 
   alias Recurse.Providers.Schemas.LlmProviderConfig
 
-  @evidence_ref_re ~r/\Abytes:sha256:[0-9a-f]{64}\z/
+  @evidence_ref_re ~r/\Abytes:sha384:[0-9a-f]{96}\z/
 
   @type route :: %{
           route_id: String.t(),
@@ -117,7 +117,7 @@ defmodule Recurse.Gateway.LlmProxy.ZdrRoutes do
   @doc """
   True if and only if `route` satisfies all three structured ZDR invariants:
   `zdr_contracted == true`, non-empty `provider_credential_ref`, and valid
-  `bytes:sha256:...` `zdr_evidence_ref`.
+  `bytes:sha384:...` `zdr_evidence_ref`.
   """
   @spec zdr_pinned?(route() | map() | nil) :: boolean()
   def zdr_pinned?(%{

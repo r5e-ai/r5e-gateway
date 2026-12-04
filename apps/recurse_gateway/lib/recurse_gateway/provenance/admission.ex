@@ -638,15 +638,17 @@ defmodule Recurse.Gateway.Provenance.Admission do
           {:ok, [trusted_chain: chain]}
 
         {false, _, %{records: records}} ->
-          tops =
-            for %{"envelope" => envelope} <- records,
-                {:ok, %{evidence: %{"kind" => "Endorsement", "issuer" => issuer, "body" => body}}} <-
-                  [Envelope.open(envelope)],
-                is_nil(body["parent"]),
-                uniq: true,
-                do: issuer
+          deployment_ref =
+            Enum.find_value(records, fn %{"envelope" => envelope} ->
+              case Envelope.open(envelope) do
+                {:ok, %{ref: ref, evidence: %{"kind" => "Deployment"}}} -> ref
+                _ -> nil
+              end
+            end)
 
-          {:ok, [trusted_roots: tops]}
+          if is_binary(deployment_ref),
+            do: {:ok, [trusted_chain: deployment_ref]},
+            else: {:error, :gateway_has_no_endorsement}
 
         _ ->
           {:error, :gateway_has_no_endorsement}

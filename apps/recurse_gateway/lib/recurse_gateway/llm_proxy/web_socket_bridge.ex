@@ -86,11 +86,11 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
   alias Mint.WebSocket, as: MintWs
   alias Recurse.Gateway.LlmProxy.AttestationEmitter
   alias Recurse.Gateway.LlmProxy.BodyHasher
-  alias Recurse.Gateway.LlmProxy.PayloadCapture
   alias Recurse.Gateway.LlmProxy.BypassDnsResolver
   alias Recurse.Gateway.LlmProxy.CedarToolUseGate
   alias Recurse.Gateway.LlmProxy.DenialInjector
   alias Recurse.Gateway.LlmProxy.HeaderFilter
+  alias Recurse.Gateway.LlmProxy.PayloadCapture
   alias Recurse.Gateway.LlmProxy.PrincipalExtractor
   alias Recurse.Providers.Schemas.LlmProviderConfig
   alias Recurse.Shared.CedarArgsProjection
@@ -1152,8 +1152,8 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
       model: "unknown",
       tenant: tenant_id,
       session_id: tenant_id <> ":" <> Recurse.Shared.Ulid.generate(),
-      prompt_hash: <<0::256>>,
-      response_so_far_hash: <<0::256>>,
+      prompt_hash: <<0::384>>,
+      response_so_far_hash: <<0::384>>,
       estimated_completion_tokens: 0,
       cedar_bundle_hash: bundle.canonical_hash,
       upstream_domain: cfg.upstream_host,

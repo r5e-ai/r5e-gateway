@@ -271,7 +271,7 @@ defmodule Recurse.Gateway.Provenance.Spool do
            header: header,
            aead_ctx: aead_ctx,
            zstd: zstd,
-           hash: :crypto.hash_init(:sha256)
+           hash: :crypto.hash_init(:sha384)
          }}
       else
         error ->
@@ -309,10 +309,10 @@ defmodule Recurse.Gateway.Provenance.Spool do
   @doc """
   Finish the `:zstd` stream, seal the final chunk (binding `plain_size`
   in AAD), append the 8-byte trailer, and close the file. Answers the
-  SHA-256 and size of the plain bytes written.
+  SHA-384 and size of the plain bytes written.
   """
   @spec finish(Writer.t()) ::
-          {:ok, %{sha256: <<_::256>>, size: non_neg_integer()}} | {:error, term()}
+          {:ok, %{sha384: <<_::384>>, size: non_neg_integer()}} | {:error, term()}
   def finish(%Writer{} = w) do
     result =
       try do
@@ -324,7 +324,7 @@ defmodule Recurse.Gateway.Provenance.Spool do
                  seal_v2_chunk(w.buffer, w.header, w.aead_ctx, w.index, true, w.size),
                  <<w.size::unsigned-big-64>>
                ]) do
-          {:ok, %{sha256: :crypto.hash_final(w.hash), size: w.size}}
+          {:ok, %{sha384: :crypto.hash_final(w.hash), size: w.size}}
         end
       after
         safe_zstd_close(w.zstd)
@@ -436,22 +436,30 @@ defmodule Recurse.Gateway.Provenance.Spool do
   `{:ok, source, read, close}`.
 
   `read` answers one piece of plain bytes at a time and `:eof` only after
-  the last chunk, when the SHA-256 of everything it answered equals
-  `expected`. Any failure is `{:staged_content_unreadable, why}`, apart
-  from the key lookup's own errors, which are passed on as they are.
+  the last chunk, when the SHA-384 (or legacy 32-byte SHA-256) digest of
+  everything it answered equals `expected`. Any failure is
+  `{:staged_content_unreadable, why}`, apart from the key lookup's own
+  errors, which are passed on as they are.
   """
-  @spec open_reader(Path.t(), <<_::256>>, (epoch_id() -> {:ok, key()} | {:error, term()})) ::
+  @spec open_reader(
+          Path.t(),
+          <<_::384>> | <<_::256>>,
+          (epoch_id() -> {:ok, key()} | {:error, term()})
+        ) ::
           {:ok, term(), (term() -> {:ok, binary(), term()} | :eof | {:error, term()}), (-> :ok)}
           | {:error, term()}
+  def open_reader(path, <<_::384>> = expected, key_for),
+    do: open_stream(path, expected, key_for)
+
   def open_reader(path, <<_::256>> = expected, key_for),
     do: open_stream(path, expected, key_for)
 
   @doc """
-  Stream a sealed file chunk by chunk and answer the SHA-256 of its plain
+  Stream a sealed file chunk by chunk and answer the SHA-384 of its plain
   bytes without holding the full file in memory.
   """
   @spec digest_file(Path.t(), (epoch_id() -> {:ok, key()} | {:error, term()})) ::
-          {:ok, <<_::256>>} | {:error, term()}
+          {:ok, <<_::384>>} | {:error, term()}
   def digest_file(path, key_for) do
     with {:ok, source, read, close} <- open_stream(path, :none, key_for) do
       try do
@@ -504,7 +512,7 @@ defmodule Recurse.Gateway.Provenance.Spool do
         zstd_rem: <<>>,
         chunks_done?: false,
         zstd_finished?: false,
-        hash: :crypto.hash_init(:sha256),
+        hash: :crypto.hash_init(hash_alg_for_expected(expected)),
         expected: expected
       }
 
@@ -542,7 +550,7 @@ defmodule Recurse.Gateway.Provenance.Spool do
         index: 0,
         count: count,
         last_length: size - @header_bytes - (count - 1) * @framed_v1,
-        hash: :crypto.hash_init(:sha256),
+        hash: :crypto.hash_init(hash_alg_for_expected(expected)),
         expected: expected
       }
 
@@ -561,6 +569,9 @@ defmodule Recurse.Gateway.Provenance.Spool do
       {:error, _} = error -> error
     end
   end
+
+  defp hash_alg_for_expected(<<_::256>>), do: :sha256
+  defp hash_alg_for_expected(_), do: :sha384
 
   defp read_v1(%{index: index, count: count, expected: :none} = s) when index == count,
     do: {:done, :crypto.hash_final(s.hash)}

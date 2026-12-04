@@ -60,7 +60,7 @@ defmodule Recurse.Gateway.Provenance.DisclosingTest do
       start_supervised!(
         {Runtime,
          deployment: deployment,
-         signer: Key.generate("es256"),
+         signer: Key.generate("ml-dsa-87"),
          dir: tmp_dir,
          partitions: 1,
          flush_interval_ms: 20}
@@ -378,7 +378,7 @@ defmodule Recurse.Gateway.Provenance.DisclosingTest do
          _ctx do
       ref = recorded("fine\n")
       content = Ref.bytes("fine\n")
-      missing = "evidence:sha256:" <> String.duplicate("0", 64)
+      missing = "evidence:sha384:" <> String.duplicate("0", 96)
 
       assert {:ok,
               %{
@@ -467,13 +467,13 @@ defmodule Recurse.Gateway.Provenance.DisclosingTest do
       # A record whose content was flagged is not served at all, so the
       # hash of that content is not shown either.
       assert {:error, :not_public} = Disclosing.public_bundle(secret)
-      refute text =~ String.replace_prefix(Ref.bytes(secret_text), "bytes:sha256:", "")
+      refute text =~ String.replace_prefix(Ref.bytes(secret_text), "bytes:sha384:", "")
 
       # Never disclosed, and never existed, answer the same.
       assert {:error, :not_public} = Disclosing.public_bundle(private)
 
       assert {:error, :not_public} =
-               Disclosing.public_bundle("evidence:sha256:" <> String.duplicate("0", 64))
+               Disclosing.public_bundle("evidence:sha384:" <> String.duplicate("0", 96))
     end
 
     test "what is public is found again after a restart", %{
@@ -494,7 +494,7 @@ defmodule Recurse.Gateway.Provenance.DisclosingTest do
       start_supervised!(
         {Runtime,
          deployment: deployment,
-         signer: Key.generate("es256"),
+         signer: Key.generate("ml-dsa-87"),
          dir: tmp_dir,
          partitions: 1,
          flush_interval_ms: 20}

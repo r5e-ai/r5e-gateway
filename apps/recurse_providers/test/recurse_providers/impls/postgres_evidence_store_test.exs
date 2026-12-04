@@ -18,7 +18,7 @@ defmodule Recurse.Providers.Impls.PostgresEvidenceStoreTest do
     :ok = Sandbox.checkout(Repo)
     Sandbox.mode(Repo, {:shared, self()})
 
-    signer = Key.generate("es256")
+    signer = Key.generate("ml-dsa-87")
     unique = System.unique_integer([:positive])
     prefix = "urn:r5e:stream:test#{unique}:"
 
@@ -755,7 +755,7 @@ defmodule Recurse.Providers.Impls.PostgresEvidenceStoreTest do
         records: Enum.map(entries, & &1.envelope),
         blobs: blobs,
         keys: [
-          %{key_id: ctx.signer.key_id, algorithm: "es256", public_key: ctx.signer.public_key}
+          %{key_id: ctx.signer.key_id, algorithm: "ml-dsa-87", public_key: ctx.signer.public_key}
         ],
         seals: [seal.ref]
       )
@@ -837,7 +837,7 @@ defmodule Recurse.Providers.Impls.PostgresEvidenceStoreTest do
     gw_stream = "urn:r5e:stream:#{deployment}:sessions"
     wk_stream = "urn:r5e:stream:#{deployment}:workload"
     session = "urn:r5e:session:tenant:abc1234567890def.anchor1"
-    workload_signer = Key.generate("es256")
+    workload_signer = Key.generate("ml-dsa-87")
     t0 = ~U[2026-11-24 00:00:01.000000Z]
     t1 = ~U[2026-11-24 00:00:02.000000Z]
     t2 = ~U[2026-11-24 00:00:03.000000Z]

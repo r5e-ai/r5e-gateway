@@ -24,15 +24,17 @@ defmodule Recurse.Providers.ContentCipher do
   reference a record carries is the hash of the original bytes, so what
   comes back out is checked against it like any other content.
 
-  Format: the five bytes `R5EC2`, then the zstd-compressed content cut
+  Format: the five bytes `R5EC3`, then the zstd-compressed content cut
   into chunks, each a four-byte big-endian length followed by
-  AES-256-GCM ciphertext and its 16-byte tag. The last chunk is marked
-  in its nonce. `R5EC1` is the same without compression and is still
-  read.
+  AES-256-GCM ciphertext and its 16-byte tag using an HKDF-SHA384
+  working key. The last chunk is marked in its nonce. Legacy `R5EC2`
+  (zstd + HKDF-SHA256) and `R5EC1` (uncompressed + HKDF-SHA256) blobs
+  remain readable for backward compatibility.
   """
 
   @plain_magic "R5EC1"
-  @magic "R5EC2"
+  @v2_magic "R5EC2"
+  @magic "R5EC3"
   @chunk 65_536
   @tag 16
   @level 3
@@ -42,6 +44,7 @@ defmodule Recurse.Providers.ContentCipher do
   @doc "Whether stored bytes are in this module's format."
   @spec encrypted?(binary()) :: boolean()
   def encrypted?(<<@magic, _::binary>>), do: true
+  def encrypted?(<<@v2_magic, _::binary>>), do: true
   def encrypted?(<<@plain_magic, _::binary>>), do: true
   def encrypted?(_other), do: false
 
@@ -218,16 +221,17 @@ defmodule Recurse.Providers.ContentCipher do
   or when they belong to a different reference.
   """
   @spec decrypt(binary(), key(), String.t()) :: {:ok, binary()} | {:error, :not_decryptable}
-  def decrypt(<<@magic, rest::binary>>, <<_::256>> = content_key, ref) do
+  def decrypt(<<magic::binary-size(5), rest::binary>>, <<_::256>> = content_key, ref)
+      when magic in [@magic, @v2_magic] do
     aead_ctx =
       :crypto.crypto_one_time_aead_init(
         :aes_256_gcm,
-        working_key(content_key, ref, @magic),
+        working_key(content_key, ref, magic),
         @tag,
         false
       )
 
-    with {:ok, compressed} <- open(rest, aead_ctx, aad(@magic, ref), 0, []) do
+    with {:ok, compressed} <- open(rest, aead_ctx, aad(magic, ref), 0, []) do
       {:ok, IO.iodata_to_binary(:zstd.decompress(compressed))}
     end
   rescue
@@ -299,15 +303,25 @@ defmodule Recurse.Providers.ContentCipher do
 
   def unlock(_other, _scope_key, _ref), do: {:error, :not_decryptable}
 
-  # HKDF-SHA256 with an empty salt and one output block.
-  # The format marker is part of what every chunk is bound to, and each
-  # format has its own working key, so stored bytes cannot be relabelled
-  # from one format to the other and still open. The first format bound
-  # only the reference; it is read as it was written.
-  defp aad(@magic, ref), do: [@magic, " ", ref]
+  # HKDF-SHA384 (`R5EC3`, truncated to 32 bytes for AES-256-GCM) and
+  # legacy HKDF-SHA256 (`R5EC2` / `R5EC1`) with an empty salt and one
+  # output block. The format marker is part of what every chunk is bound
+  # to, and each format has its own working key, so stored bytes cannot be
+  # relabelled from one format to another and still open. The first format
+  # bound only the reference; it is read as it was written.
+  defp aad(magic, ref) when magic in [@magic, @v2_magic], do: [magic, " ", ref]
+
+  defp working_key(content_key, ref, @magic) do
+    extracted = :crypto.mac(:hmac, :sha384, <<0::384>>, content_key)
+
+    <<key::binary-32, _::binary-16>> =
+      :crypto.mac(:hmac, :sha384, extracted, ["r5e content v3 ", ref, <<1>>])
+
+    key
+  end
 
   defp working_key(content_key, ref, magic) do
-    label = if magic == @magic, do: "r5e content v2 ", else: "r5e content v1 "
+    label = if magic == @v2_magic, do: "r5e content v2 ", else: "r5e content v1 "
     extracted = :crypto.mac(:hmac, :sha256, <<0::256>>, content_key)
     :crypto.mac(:hmac, :sha256, extracted, [label, ref, <<1>>])
   end

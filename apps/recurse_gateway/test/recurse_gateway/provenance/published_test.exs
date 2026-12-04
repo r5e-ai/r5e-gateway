@@ -19,13 +19,13 @@ defmodule Recurse.Gateway.Provenance.PublishedTest do
     Sandbox.mode(Repo, {:shared, self()})
 
     deployment = "test-#{System.unique_integer([:positive])}"
-    publisher = Key.generate("ed25519")
+    publisher = Key.generate("ml-dsa-87")
 
     start = fn ->
       start_supervised!(
         {Runtime,
          deployment: deployment,
-         signer: Key.generate("es256"),
+         signer: Key.generate("ml-dsa-87"),
          dir: tmp_dir,
          partitions: 1,
          flush_interval_ms: 20}
@@ -46,7 +46,7 @@ defmodule Recurse.Gateway.Provenance.PublishedTest do
 
   # A bundle holding one record of `kind_path` citing `schema_ref`.
   defp bundle_citing(kind_path, schema_ref) do
-    signer = Key.generate("ed25519")
+    signer = Key.generate("ml-dsa-87")
 
     evidence =
       Evidence.new(
@@ -139,7 +139,7 @@ defmodule Recurse.Gateway.Provenance.PublishedTest do
     # Anyone can send an admitted publication again. Extra keys and blobs
     # ride along and are well formed in themselves.
     junk = :crypto.strong_rand_bytes(4096)
-    stray = Key.generate("ed25519")
+    stray = Key.generate("ml-dsa-87")
 
     padded =
       set
@@ -187,7 +187,7 @@ defmodule Recurse.Gateway.Provenance.PublishedTest do
     believe(ctx.publisher.key_id <> "=notacme.example,cme.example")
     assert {:error, :publisher_not_believed} = Published.admit(set)
 
-    stranger = Key.generate("ed25519")
+    stranger = Key.generate("ml-dsa-87")
     {theirs, _} = publication(stranger, ctx.deployment)
     believe(ctx.publisher.key_id <> "=acme.example")
     assert {:error, :publisher_not_believed} = Published.admit(theirs)

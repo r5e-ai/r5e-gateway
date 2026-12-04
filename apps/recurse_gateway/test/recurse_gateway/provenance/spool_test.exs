@@ -29,8 +29,8 @@ defmodule Recurse.Gateway.Provenance.SpoolTest do
         w
       end)
 
-    {:ok, %{sha256: sha, size: size}} = Spool.finish(w)
-    assert sha == :crypto.hash(:sha256, plain)
+    {:ok, %{sha384: sha, size: size}} = Spool.finish(w)
+    assert sha == :crypto.hash(:sha384, plain)
     assert size == byte_size(plain)
     path
   end
@@ -82,7 +82,7 @@ defmodule Recurse.Gateway.Provenance.SpoolTest do
         assert {:ok, byte_size(plain[name])} == Spool.plain_size_of_file(path)
         assert Spool.plain_size(byte_size(sealed)) == byte_size(plain[name])
         assert {:ok, plain[name]} == read_all(path, :crypto.hash(:sha256, plain[name]))
-        assert {:ok, :crypto.hash(:sha256, plain[name])} == Spool.digest_file(path, key_for())
+        assert {:ok, :crypto.hash(:sha384, plain[name])} == Spool.digest_file(path, key_for())
       end
     end
 
@@ -127,7 +127,7 @@ defmodule Recurse.Gateway.Provenance.SpoolTest do
           pieces <- [1_000, 4096, 70_000] do
         plain = :crypto.strong_rand_bytes(n)
         path = write_sealed(dir, plain, pieces)
-        assert {:ok, ^plain} = read_all(path, :crypto.hash(:sha256, plain))
+        assert {:ok, ^plain} = read_all(path, :crypto.hash(:sha384, plain))
         assert {:ok, ^n} = Spool.plain_size_of_file(path)
         assert {:ok, @epoch} = Spool.epoch_of(path)
         raw = File.read!(path)
@@ -150,9 +150,9 @@ defmodule Recurse.Gateway.Provenance.SpoolTest do
       file_size = File.stat!(path).size
       assert file_size * 20 < byte_size(plain)
       assert {:ok, byte_size(plain)} == Spool.plain_size_of_file(path)
-      assert {:ok, ^plain} = read_all(path, :crypto.hash(:sha256, plain))
+      assert {:ok, ^plain} = read_all(path, :crypto.hash(:sha384, plain))
       assert {:ok, ^plain} = Spool.open(File.read!(path), key_for())
-      assert {:ok, :crypto.hash(:sha256, plain)} == Spool.digest_file(path, key_for())
+      assert {:ok, :crypto.hash(:sha384, plain)} == Spool.digest_file(path, key_for())
     end
 
     test "no plaintext reaches the disk", %{tmp_dir: dir} do
@@ -186,7 +186,7 @@ defmodule Recurse.Gateway.Provenance.SpoolTest do
     setup %{tmp_dir: dir} do
       plain = :crypto.strong_rand_bytes(3 * @chunk + 10)
       path = write_sealed(dir, plain)
-      %{plain: plain, path: path, sha: :crypto.hash(:sha256, plain), bytes: File.read!(path)}
+      %{plain: plain, path: path, sha: :crypto.hash(:sha384, plain), bytes: File.read!(path)}
     end
 
     defp rewrite(path, bytes) do
@@ -269,7 +269,7 @@ defmodule Recurse.Gateway.Provenance.SpoolTest do
 
     test "content that is not what the reference names", %{path: path} do
       assert {:error, {:staged_content_unreadable, :does_not_match_ref}} =
-               read_all(path, :crypto.hash(:sha256, "something else"))
+               read_all(path, :crypto.hash(:sha384, "something else"))
     end
 
     test "the wrong key, and passes on the key lookup's own error", %{path: path, sha: sha} do

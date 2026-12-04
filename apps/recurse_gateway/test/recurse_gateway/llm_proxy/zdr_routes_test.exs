@@ -26,8 +26,8 @@ defmodule Recurse.Gateway.LlmProxy.ZdrRoutesTest do
 
   setup :verify_on_exit!
 
-  @valid_evidence "bytes:sha256:" <> String.duplicate("a", 64)
-  @fallback_evidence "bytes:sha256:" <> String.duplicate("b", 64)
+  @valid_evidence "bytes:sha384:" <> String.duplicate("a", 96)
+  @fallback_evidence "bytes:sha384:" <> String.duplicate("b", 96)
 
   @routes_json JSON.encode!(%{
                  "failClosedOnNonZdrFallback" => true,

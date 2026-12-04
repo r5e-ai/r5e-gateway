@@ -25,7 +25,8 @@ defmodule Recurse.Gateway.Evidence.SafeguardingHoldTest do
     Pipeline,
     Profile,
     Publication,
-    Ref
+    Ref,
+    Suite
   }
 
   alias Recurse.Providers.Impls.{LocalKeyService, PostgresEvidenceStore, PostgresMerkleLedger}
@@ -72,20 +73,22 @@ defmodule Recurse.Gateway.Evidence.SafeguardingHoldTest do
     {:ok, keys} = LocalKeyService.open(key_file)
     store = {PostgresEvidenceStore, %{repo: Repo, keys: {LocalKeyService, keys}}}
 
-    publisher = Key.generate("ed25519")
+    publisher = Key.generate("ml-dsa-87")
     deployment = "safeguarding-#{System.unique_integer([:positive])}"
-    root = Key.generate("ed25519")
-    gateway = Key.generate("ed25519")
+    root = Key.generate("ml-dsa-87")
+    gateway = Key.generate("ml-dsa-87")
 
     custom_kind = Map.get(context, :custom_auto_hold_kind)
     active_kind = custom_kind || @safeguarding_kind
     publisher_ns = active_kind |> String.split("/") |> hd()
 
     endorsed = root_endorsement(root, gateway, active_kind)
+    {start_records, start_keys, start_blobs} = start_chain(root, deployment, publisher)
 
     chain = %{
-      "records" => [%{"ref" => endorsed.ref, "envelope" => endorsed.envelope}],
-      "keys" => [wire(root)]
+      "records" => start_records ++ [%{"ref" => endorsed.ref, "envelope" => endorsed.envelope}],
+      "keys" => start_keys ++ [wire(root)],
+      "blobs" => start_blobs
     }
 
     restore = [
@@ -143,7 +146,7 @@ defmodule Recurse.Gateway.Evidence.SafeguardingHoldTest do
     assert Published.admitted?(active_kind, flag_doc.ref)
 
     # Enrol a detector workload badge covering the active auto-hold kind.
-    detector = Key.generate("ed25519")
+    detector = Key.generate("ml-dsa-87")
     badge = enrol_detector(detector, active_kind)
 
     %{
@@ -307,7 +310,7 @@ defmodule Recurse.Gateway.Evidence.SafeguardingHoldTest do
     assert %{"holds" => [%{"ref" => ^hold_ref}]} = Retention.list()
 
     # Once counselor review releases the hold, disposal succeeds.
-    counselor = Key.generate("ed25519")
+    counselor = Key.generate("ml-dsa-87")
 
     released_by = %{
       "algorithm" => counselor.algorithm,
@@ -531,7 +534,7 @@ defmodule Recurse.Gateway.Evidence.SafeguardingHoldTest do
       )
 
     # Counselor completes two-step release -> disposal now succeeds.
-    counselor = Key.generate("ed25519")
+    counselor = Key.generate("ml-dsa-87")
 
     released_by = %{
       "algorithm" => counselor.algorithm,
@@ -673,7 +676,7 @@ defmodule Recurse.Gateway.Evidence.SafeguardingHoldTest do
     # Attacker is a distinct authenticated principal badged for SafeguardingFlag.
     attacker_sub = "other-student-9999"
     attacker_urn = "urn:r5e:principal:#{@tenant}:#{attacker_sub}"
-    attacker_key = Key.generate("ed25519")
+    attacker_key = Key.generate("ml-dsa-87")
     attacker_badge = enrol_detector(attacker_key, @safeguarding_kind, attacker_sub)
 
     {201, %{"session" => attacker_session}} =
@@ -803,7 +806,7 @@ defmodule Recurse.Gateway.Evidence.SafeguardingHoldTest do
             "unique" => true,
             "items" => %{
               "type" => "string",
-              "pattern" => "^(evidence|bytes|event):sha256:[0-9a-f]{64}$"
+              "pattern" => "^(evidence|bytes|event):sha384:[0-9a-f]{96}$"
             }
           },
           "session" => %{"type" => "string", "pattern" => "^urn:r5e:session:[^\\s]+$"},
@@ -816,7 +819,7 @@ defmodule Recurse.Gateway.Evidence.SafeguardingHoldTest do
           "assignedTo" => %{"type" => "string", "pattern" => "^[A-Za-z][A-Za-z0-9+.-]*:[^\\s]+$"},
           "detectorRef" => %{
             "type" => "string",
-            "pattern" => "^(evidence|bytes|event):sha256:[0-9a-f]{64}$"
+            "pattern" => "^(evidence|bytes|event):sha384:[0-9a-f]{96}$"
           }
         }
       }
@@ -1043,5 +1046,95 @@ defmodule Recurse.Gateway.Evidence.SafeguardingHoldTest do
         do: Application.put_env(:recurse_gateway, key, previous),
         else: Application.delete_env(:recurse_gateway, key)
     end
+  end
+
+  defp start_chain(root, deployment, publisher) do
+    bootstrap = Key.generate("ml-dsa-87")
+    {:ok, pub} = Publication.issue(publisher, name: "test-steward")
+    [%{"ref" => pub_ref, "envelope" => pub_env} | _] = pub["records"]
+    {:ok, %{evidence: pub_ev}} = Envelope.open(pub_env)
+    stream = "urn:r5e:stream:#{deployment}:start"
+
+    {:ok, b_profile} =
+      Profile.new(
+        bindings: [
+          %{
+            stream_prefix: stream,
+            actor_prefixes: ["urn:r5e:node:"],
+            issuer_keys: [bootstrap.key_id],
+            sealer_keys: []
+          }
+        ],
+        failure_domain: "test",
+        deployment_policy_ref: Ref.bytes("bootstrap"),
+        policy_required_kinds: []
+      )
+
+    b_bytes = Profile.encode(b_profile)
+    t0 = DateTime.add(DateTime.utc_now(), -10_000, :second)
+
+    {:ok, cs} =
+      Evidence.new(
+        kind_path: @base <> "/ChainStarted",
+        schema_ref: elem(Definitions.fetch(@base <> "/ChainStarted"), 1).ref,
+        profile_ref: Profile.ref(b_profile),
+        issuer: bootstrap.key_id,
+        actor: "urn:r5e:node:" <> deployment,
+        stream: stream,
+        seq: 1,
+        previous: nil,
+        captured_at: t0,
+        body: %{
+          "suite" => Suite.cnsa2_v1().name,
+          "deployment" => deployment,
+          "bootstrap" => bootstrap.key_id,
+          "bootstrapKey" => %{
+            "algorithm" => bootstrap.algorithm,
+            "bytes" => Base.encode64(bootstrap.public_key)
+          },
+          "publication" => pub_ref,
+          "publisher" => pub_ev["issuer"],
+          "definitions" => pub_ev["body"]["definitions"]
+        }
+      )
+      |> Envelope.sign(bootstrap)
+
+    {:ok, dep} =
+      Evidence.new(
+        kind_path: @base <> "/Deployment",
+        schema_ref: elem(Definitions.fetch(@base <> "/Deployment"), 1).ref,
+        profile_ref: Profile.ref(b_profile),
+        issuer: bootstrap.key_id,
+        actor: "urn:r5e:node:" <> deployment,
+        stream: stream,
+        seq: 2,
+        previous: cs.ref,
+        captured_at: DateTime.add(t0, 1, :second),
+        body: %{
+          "accepts" => cs.ref,
+          "bootstrap" => bootstrap.key_id,
+          "claimedBy" => root.key_id,
+          "roots" => [
+            %{
+              "key" => root.key_id,
+              "publicKey" => %{
+                "algorithm" => root.algorithm,
+                "bytes" => Base.encode64(root.public_key)
+              }
+            }
+          ],
+          "threshold" => 1
+        }
+      )
+      |> Envelope.sign([bootstrap, root])
+
+    {
+      [
+        %{"ref" => cs.ref, "envelope" => cs.envelope},
+        %{"ref" => dep.ref, "envelope" => dep.envelope}
+      ],
+      [wire(bootstrap)],
+      [%{"ref" => Ref.bytes(b_bytes), "base64" => Base.encode64(b_bytes)}]
+    }
   end
 end

@@ -27,7 +27,7 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
     :ok = Sandbox.checkout(Repo)
     Sandbox.mode(Repo, {:shared, self()})
 
-    signer = Key.generate("es256")
+    signer = Key.generate("ml-dsa-87")
     deployment = "test-#{System.unique_integer([:positive])}"
 
     start_supervised!(
@@ -81,8 +81,8 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
         transport: :https_sse,
         api_format: :anthropic_messages,
         request_path: "/v1/messages",
-        prompt_hash: :crypto.hash(:sha256, "the prompt"),
-        response_hash: :crypto.hash(:sha256, "the response"),
+        prompt_hash: :crypto.hash(:sha384, "the prompt"),
+        response_hash: :crypto.hash(:sha384, "the response"),
         request_payload: {:ok, "the prompt"},
         response_payload: {:ok, "the response"},
         prompt_token_count: 100,
@@ -123,7 +123,7 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
       suggested_alternative: nil
     }
 
-    assert {:ok, "evidence:sha256:" <> _ = call_ref} =
+    assert {:ok, "evidence:sha384:" <> _ = call_ref} =
              AttestationEmitter.emit_call_attestation(
                call_state([{allow, {:allow}}, {deny, {:deny, denial}}])
              )
@@ -620,7 +620,7 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
   end
 
   describe "a tool's output, sent back in the next request" do
-    @credential :crypto.hash(:sha256, "Bearer the-callers-token")
+    @credential :crypto.hash(:sha384, "Bearer the-callers-token")
 
     defp results do
       [
@@ -684,7 +684,7 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
         )
 
       # The same stated name and session, a different credential.
-      other = :crypto.hash(:sha256, "Bearer someone-elses-token")
+      other = :crypto.hash(:sha384, "Bearer someone-elses-token")
 
       for credential <- [other, nil] do
         {:ok, _} =
@@ -820,7 +820,7 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
       AttestationEmitter.emit_call_attestation(
         call_state([], %{
           response_payload: spooled,
-          response_hash: :crypto.hash(:sha256, response)
+          response_hash: :crypto.hash(:sha384, response)
         })
       )
 
@@ -892,7 +892,7 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
       Export.build(
         records: Enum.map(entries ++ [seal_entry], & &1.envelope),
         blobs: blobs,
-        keys: [%{key_id: signer.key_id, algorithm: "es256", public_key: signer.public_key}],
+        keys: [%{key_id: signer.key_id, algorithm: "ml-dsa-87", public_key: signer.public_key}],
         seals: [seal.ref],
         omissions: [
           %{ref: args_ref, reason: "unavailable"},
@@ -912,10 +912,10 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
   end
 
   test "a signer built from the secrets provider's key signs verifiable evidence" do
-    {public, private} = :crypto.generate_key(:ecdh, :secp256r1)
-
-    # SubjectPublicKeyInfo for a P-256 key: a fixed header, then the point.
-    der = Base.decode16!("3059301306072A8648CE3D020106082A8648CE3D030107034200") <> public
+    {public, private} = :crypto.generate_key(:mldsa87, [])
+    oid = {2, 16, 840, 1, 101, 3, 4, 3, 19}
+    spki = {:SubjectPublicKeyInfo, {:AlgorithmIdentifier, oid, :asn1_NOVALUE}, public}
+    der = :public_key.der_encode(:SubjectPublicKeyInfo, spki)
     pem = :public_key.pem_encode([{:SubjectPublicKeyInfo, der, :not_encrypted}])
 
     defmodule FakeSecrets do
@@ -923,15 +923,15 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
       def public_key(%{pem: pem}, _), do: {:ok, pem}
 
       def sign(%{private: private}, _, message),
-        do: {:ok, :crypto.sign(:ecdsa, :sha256, message, [private, :secp256r1])}
+        do: {:ok, :crypto.sign(:mldsa87, :none, message, private)}
     end
 
     assert {:ok, signer} = Signer.from_secrets(FakeSecrets, %{pem: pem, private: private})
-    assert signer.algorithm == "es256"
-    assert {:ok, signer.key_id} == Key.id("es256", public)
+    assert signer.algorithm == "ml-dsa-87"
+    assert {:ok, signer.key_id} == Key.id("ml-dsa-87", public)
 
     {:ok, signature} = signer.sign.("message")
-    assert Key.verify("es256", "message", signature, public)
+    assert Key.verify("ml-dsa-87", "message", signature, public)
     assert Envelope.payload_type() =~ "provenance-evidence"
   end
 end

@@ -301,13 +301,14 @@ defmodule Recurse.Gateway.LlmProxy.AttestationEmitter do
       not is_binary(call_state[:session_id]) or call_state[:session_id] == "" ->
         {:error, {:invariant, :session_id}}
 
-      not match?(<<_::binary-size(32)>>, call_state[:prompt_hash]) ->
+      not match?(<<_::binary-size(48)>>, call_state[:prompt_hash]) ->
         {:error, {:invariant, :prompt_hash}}
 
-      not match?(<<_::binary-size(32)>>, call_state[:response_hash]) ->
+      not match?(<<_::binary-size(48)>>, call_state[:response_hash]) ->
         {:error, {:invariant, :response_hash}}
 
-      not match?(<<_::binary-size(32)>>, call_state[:cedar_bundle_hash]) ->
+      not (is_binary(call_state[:cedar_bundle_hash]) and
+               byte_size(call_state[:cedar_bundle_hash]) in [32, 48]) ->
         {:error, {:invariant, :cedar_bundle_hash}}
 
       not is_list(call_state[:intents]) ->
