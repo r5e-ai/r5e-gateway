@@ -37,7 +37,7 @@ defmodule Recurse.Gateway.Provenance.ToolResultsTest do
                %{call_id: "toolu_2", content: json, media_type: "application/json", error?: true}
              ] = ToolResults.extract(:anthropic_messages, request)
 
-      assert Jason.decode!(json) == [%{"type" => "text", "text" => "no such file"}]
+      assert JSON.decode!(json) == [%{"type" => "text", "text" => "no such file"}]
     end
 
     test "results earlier in the history are not taken again" do

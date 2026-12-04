@@ -78,7 +78,7 @@ defmodule Mix.Tasks.Recurse.Provenance.Verify do
 
     bundle =
       with {:ok, text} <- File.read(path),
-           {:ok, bundle} when is_map(bundle) <- Jason.decode(text) do
+           {:ok, bundle} when is_map(bundle) <- JSON.decode(text) do
         bundle
       else
         _ ->

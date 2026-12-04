@@ -39,7 +39,7 @@ defmodule Recurse.Gateway.Admin.BrowserAuth.Schemas.OidcLoginNonce do
 
   @primary_key {:id, :binary_id, autogenerate: true}
   @foreign_key_type :binary_id
-  @derive {Jason.Encoder,
+  @derive {JSON.Encoder,
            only: [
              :id,
              :state,
@@ -55,7 +55,7 @@ defmodule Recurse.Gateway.Admin.BrowserAuth.Schemas.OidcLoginNonce do
   schema "oidc_login_nonces" do
     field(:state, :string)
     # `code_verifier` is sensitive (PKCE secret, 10-min TTL); deliberately NOT
-    # in the @derive Jason.Encoder allowlist above so it never accidentally
+    # in the @derive JSON.Encoder allowlist above so it never accidentally
     # serializes into a log line or response body.
     field(:code_verifier, :string)
     field(:return_to, :string)

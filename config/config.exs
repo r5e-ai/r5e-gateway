@@ -68,6 +68,9 @@ config :recurse_gateway, :console_retention,
   grace_window_days: 30,
   chat_conversation_grace_days: 90
 
+# Use Elixir stdlib JSON for Postgrex JSON/JSONB columns.
+config :postgrex, :json_library, JSON
+
 # recurse_providers owns the Postgres-Merkle LedgerProvider reference impl.
 # Declare the Repo so `mix ecto.migrate` + `mix ecto.create` find it without
 # needing `--repo Recurse.Providers.Repo` on every invocation.

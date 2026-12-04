@@ -528,8 +528,8 @@ defmodule Recurse.Gateway.DataPlane.ChatCompletionsHandler do
   # match the SHA-256 stamped into `payload_hash`. Mirrors the pipeline in
   # `EnvelopeBuilder.canonicalize_pair/2`.
   defp canonicalize_payload(request_bytes, response_bytes) do
-    with {:ok, req_term} <- Jason.decode(request_bytes),
-         {:ok, resp_term} <- Jason.decode(response_bytes) do
+    with {:ok, req_term} <- JSON.decode(request_bytes),
+         {:ok, resp_term} <- JSON.decode(response_bytes) do
       combined_term = %{"request" => req_term, "response" => resp_term}
       {:ok, Jcs.encode(combined_term)}
     else

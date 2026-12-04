@@ -366,7 +366,7 @@ defmodule Recurse.Gateway.Integration.Us4AuditAgentTest do
         nil
 
       [json | _] ->
-        case Jason.decode(json) do
+        case JSON.decode(json) do
           {:ok, decoded} -> {event_name, decoded}
           _ -> nil
         end

@@ -145,7 +145,7 @@ defmodule Recurse.Provenance.ExportTest do
 
   test "the bundle survives a JSON round trip" do
     w = setup_world()
-    bundle = w |> full_bundle() |> Jason.encode!() |> Jason.decode!()
+    bundle = w |> full_bundle() |> JSON.encode!() |> JSON.decode!()
     assert Export.sound?(Export.verify(bundle, trusted_profiles: [w.profile_ref]))
   end
 

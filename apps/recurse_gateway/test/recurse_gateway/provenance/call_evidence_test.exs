@@ -176,6 +176,28 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
     assert {:ok, "the prompt"} = Store.get_blob(Repo, Ref.bytes("the prompt"))
   end
 
+  test "preserves exact raw provider wire bytes as ToolCall content attachment", %{info: info} do
+    raw_wire = ~s({  "temperature" : 0.70 ,  "path" : "README.md"  })
+
+    {:ok, read_intent} =
+      ToolUseIntent.new(%{
+        call_id: "call-raw-wire",
+        tool_name: "Read",
+        tool_args: JSON.decode!(raw_wire),
+        raw_json: raw_wire,
+        provider_event_span: %{start_byte_offset: 0, end_byte_offset: 100, event_indices: [0]}
+      })
+
+    assert {:ok, _call_ref} =
+             AttestationEmitter.emit_call_attestation(call_state([{read_intent, {:allow}}]))
+
+    [_model_call, tool_call, _response] = stream_records(info)
+
+    assert tool_call.evidence["body"]["contentRef"] == Ref.bytes(raw_wire)
+    assert tool_call.evidence["body"]["size"] == byte_size(raw_wire)
+    assert {:ok, ^raw_wire} = Store.get_blob(Repo, Ref.bytes(raw_wire))
+  end
+
   test "details are flat named scalars: nested maps become dotted names", %{info: info} do
     {:ok, _} =
       AttestationEmitter.emit_call_attestation(
@@ -478,7 +500,7 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
       )
 
     report =
-      Export.verify(bundle |> Jason.encode!() |> Jason.decode!(),
+      Export.verify(bundle |> JSON.encode!() |> JSON.decode!(),
         trusted_profiles: [info.profile_ref]
       )
 

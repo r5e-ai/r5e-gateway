@@ -39,7 +39,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.Shared do
 
   Garbage input is reflected in the output — for example,
   `sse_buffer_push/2` returns events even for malformed `data:` lines
-  (the parser then `Jason.decode/1`s them and routes the decode failure
+  (the parser then `JSON.decode/1`s them and routes the decode failure
   per its own policy). This is by design: we preserve the upstream byte
   stream so the proxy can forward it unchanged on parser failure
   (per the contract's failure-mode table).
@@ -370,27 +370,18 @@ defmodule Recurse.Shared.LlmProxy.Parsers.Shared do
   input. Does NOT mutate the buffer; caller decides whether to reset
   it after a successful decode.
 
-  Total over byte input — wraps `Jason.decode/1` and never raises.
+  Total over byte input — uses Elixir stdlib `JSON.decode/1` (`{:unexpected_end, pos}`
+  distinguishes truncated/streaming input from structural errors) and never raises.
   """
   @spec json_buffer_try_decode(json_buffer()) ::
           {:ok, term()} | {:partial, binary()} | {:error, term()}
   def json_buffer_try_decode(%JsonBuffer{raw: ""}), do: {:partial, ""}
 
   def json_buffer_try_decode(%JsonBuffer{raw: raw}) do
-    case Jason.decode(raw) do
-      {:ok, value} ->
-        {:ok, value}
-
-      {:error, %Jason.DecodeError{} = err} ->
-        # Heuristic: classify "unexpected end of input" / unclosed-string /
-        # unclosed-object as :partial; all others as :error. We don't have
-        # a reliable typed signal from Jason for this, so we recompute by
-        # checking bracket-balance with string awareness.
-        if json_looks_partial?(raw) do
-          {:partial, raw}
-        else
-          {:error, err}
-        end
+    case JSON.decode(raw) do
+      {:ok, value} -> {:ok, value}
+      {:error, {:unexpected_end, _pos}} -> {:partial, raw}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -401,51 +392,4 @@ defmodule Recurse.Shared.LlmProxy.Parsers.Shared do
   @doc "Reset the buffer to empty."
   @spec json_buffer_reset(json_buffer()) :: json_buffer()
   def json_buffer_reset(%JsonBuffer{}), do: %JsonBuffer{}
-
-  # Cheap structural-balance check that distinguishes partial JSON from
-  # malformed JSON. Walks the bytes once tracking:
-  #   * brace/bracket depth
-  #   * inside-string state (with escape awareness)
-  # If at end-of-input we're still inside a string OR depth > 0, the input
-  # is partial — more bytes could complete it. If depth < 0 (more closers
-  # than openers), the input is genuinely malformed. If depth == 0 and
-  # not in a string, but Jason still failed to decode, it's malformed
-  # (e.g. trailing garbage, bad number literal).
-  defp json_looks_partial?(<<>>), do: true
-  defp json_looks_partial?(raw) when is_binary(raw), do: scan_json(raw, 0, false, false)
-
-  # scan_json(rest, depth, in_string?, escape?)
-  defp scan_json(<<>>, depth, in_string?, _escape?) do
-    in_string? or depth > 0
-  end
-
-  defp scan_json(<<_c, rest::binary>>, depth, true, true),
-    do: scan_json(rest, depth, true, false)
-
-  defp scan_json(<<?\\, rest::binary>>, depth, true, false),
-    do: scan_json(rest, depth, true, true)
-
-  defp scan_json(<<?", rest::binary>>, depth, true, false),
-    do: scan_json(rest, depth, false, false)
-
-  defp scan_json(<<_c, rest::binary>>, depth, true, false),
-    do: scan_json(rest, depth, true, false)
-
-  defp scan_json(<<?", rest::binary>>, depth, false, _),
-    do: scan_json(rest, depth, true, false)
-
-  defp scan_json(<<c, rest::binary>>, depth, false, _) when c in [?{, ?[],
-    do: scan_json(rest, depth + 1, false, false)
-
-  defp scan_json(<<c, rest::binary>>, depth, false, _) when c in [?}, ?]] do
-    if depth <= 0 do
-      # More closers than openers — malformed, not partial.
-      false
-    else
-      scan_json(rest, depth - 1, false, false)
-    end
-  end
-
-  defp scan_json(<<_c, rest::binary>>, depth, false, _),
-    do: scan_json(rest, depth, false, false)
 end

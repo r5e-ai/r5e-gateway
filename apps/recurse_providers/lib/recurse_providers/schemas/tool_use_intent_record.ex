@@ -45,7 +45,7 @@ defmodule Recurse.Providers.Schemas.ToolUseIntentRecord do
 
   @decision_values ["allow", "deny"]
 
-  @derive {Jason.Encoder,
+  @derive {JSON.Encoder,
            only: [
              :id,
              :tenant_id,
@@ -62,23 +62,24 @@ defmodule Recurse.Providers.Schemas.ToolUseIntentRecord do
            ]}
 
   schema "tool_use_intent_records" do
-    belongs_to :tenant, Tenant,
+    belongs_to(:tenant, Tenant,
       foreign_key: :tenant_id,
       references: :tenant_id,
       type: :string
+    )
 
-    belongs_to :llm_call_record, Recurse.Providers.Schemas.LlmCallRecord
+    belongs_to(:llm_call_record, Recurse.Providers.Schemas.LlmCallRecord)
 
-    field :tool_name, :string
-    field :tool_args_hash, :binary
-    field :tool_args_inlined, :map
-    field :decision, :string
-    field :cedar_rule_id, :string
-    field :deny_reason, :string
-    field :tool_args_size_bytes, :integer
-    field :parallel_index, :integer
-    field :call_id, :string
-    field :extracted_at, :utc_datetime_usec
+    field(:tool_name, :string)
+    field(:tool_args_hash, :binary)
+    field(:tool_args_inlined, :map)
+    field(:decision, :string)
+    field(:cedar_rule_id, :string)
+    field(:deny_reason, :string)
+    field(:tool_args_size_bytes, :integer)
+    field(:parallel_index, :integer)
+    field(:call_id, :string)
+    field(:extracted_at, :utc_datetime_usec)
 
     timestamps(type: :utc_datetime_usec, updated_at: false)
   end

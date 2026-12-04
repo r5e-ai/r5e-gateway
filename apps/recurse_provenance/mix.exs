@@ -33,7 +33,6 @@ defmodule RecurseProvenance.MixProject do
 
   defp deps do
     [
-      {:jason, "~> 1.4"},
       {:telemetry, "~> 1.4"},
       # The Core verifier (Apache-2.0), vendored at a recorded commit; see
       # vendor/recurse_verify/VENDORED.md. `R5E_CORE_VERIFIER_PATH`

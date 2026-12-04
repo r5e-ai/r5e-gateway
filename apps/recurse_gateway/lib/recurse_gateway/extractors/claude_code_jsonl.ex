@@ -84,7 +84,7 @@ defmodule Recurse.Gateway.Extractors.ClaudeCodeJsonl do
   | read          | "cat"             | file_path                              |
   | search        | "glob" / "grep"   | pattern                                |
   | webfetch      | "get" / "search"  | URL or query                           |
-  | mcp           | tool (e.g. `query_metrics`) | `Jason.encode!(input)` (compact JSON) |
+  | mcp           | tool (e.g. `query_metrics`) | `JSON.encode!(input)` (compact JSON) |
   | agent         | "dispatch"        | "subagent_type: <kind>"                |
   | todo          | "todo"            | "<count> todos"                        |
   | notebook_edit | "patch"           | notebook_path                          |
@@ -585,7 +585,7 @@ defmodule Recurse.Gateway.Extractors.ClaudeCodeJsonl do
   defp mcp_argument_body(input) when is_map(input) and map_size(input) == 0, do: nil
 
   defp mcp_argument_body(input) when is_map(input) do
-    case Jason.encode(input) do
+    case Recurse.Shared.Rfc8785.encode(input) do
       {:ok, json} -> json
       {:error, _} -> nil
     end

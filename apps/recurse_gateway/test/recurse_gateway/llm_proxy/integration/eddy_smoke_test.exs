@@ -70,8 +70,8 @@ defmodule Recurse.Gateway.LlmProxy.Integration.EddySmokeTest do
       "iat" => 1_700_000_000
     }
 
-    encoded_header = Base.url_encode64(Jason.encode!(header), padding: false)
-    encoded_payload = Base.url_encode64(Jason.encode!(payload), padding: false)
+    encoded_header = Base.url_encode64(JSON.encode!(header), padding: false)
+    encoded_payload = Base.url_encode64(JSON.encode!(payload), padding: false)
 
     encoded_header <> "." <> encoded_payload <> ".synthetic_signature_bytes"
   end
@@ -253,7 +253,7 @@ defmodule Recurse.Gateway.LlmProxy.Integration.EddySmokeTest do
   #
   # The arguments JSON is configurable so we can exercise allow vs deny.
   defp configure_upstream_for_shell_call(upstream, command_string) do
-    args_json = Jason.encode!(%{"command" => command_string})
+    args_json = JSON.encode!(%{"command" => command_string})
     chunks = chunk_string(args_json, 16)
     call_id = "call_test_#{:erlang.unique_integer([:positive])}"
 
@@ -261,7 +261,7 @@ defmodule Recurse.Gateway.LlmProxy.Integration.EddySmokeTest do
       {:text, _client_payload}, state ->
         events =
           [
-            Jason.encode!(%{
+            JSON.encode!(%{
               "type" => "response.created",
               "response" => %{
                 "id" => "resp_test_#{call_id}",
@@ -271,7 +271,7 @@ defmodule Recurse.Gateway.LlmProxy.Integration.EddySmokeTest do
                 "model" => @test_model
               }
             }),
-            Jason.encode!(%{
+            JSON.encode!(%{
               "type" => "response.output_item.added",
               "output_index" => 0,
               "item" => %{
@@ -283,7 +283,7 @@ defmodule Recurse.Gateway.LlmProxy.Integration.EddySmokeTest do
             })
           ] ++
             Enum.map(chunks, fn delta ->
-              Jason.encode!(%{
+              JSON.encode!(%{
                 "type" => "response.function_call.arguments.delta",
                 "call_id" => call_id,
                 "item_id" => call_id,
@@ -291,13 +291,13 @@ defmodule Recurse.Gateway.LlmProxy.Integration.EddySmokeTest do
               })
             end) ++
             [
-              Jason.encode!(%{
+              JSON.encode!(%{
                 "type" => "response.function_call.completed",
                 "call_id" => call_id,
                 "item_id" => call_id,
                 "arguments" => args_json
               }),
-              Jason.encode!(%{
+              JSON.encode!(%{
                 "type" => "response.completed",
                 "response" => %{
                   "id" => "resp_test_#{call_id}",
@@ -413,8 +413,8 @@ defmodule Recurse.Gateway.LlmProxy.Integration.EddySmokeTest do
       # MUST appear (the upstream's terminal event was forwarded).
       parsed =
         for t <- texts,
-            match?({:ok, _}, Jason.decode(t)),
-            {:ok, ev} = Jason.decode(t),
+            match?({:ok, _}, JSON.decode(t)),
+            {:ok, ev} = JSON.decode(t),
             do: ev
 
       assert Enum.any?(parsed, fn ev -> ev["type"] == "response.created" end),
@@ -574,8 +574,8 @@ defmodule Recurse.Gateway.LlmProxy.Integration.EddySmokeTest do
 
       parsed =
         for t <- texts,
-            match?({:ok, _}, Jason.decode(t)),
-            {:ok, ev} = Jason.decode(t),
+            match?({:ok, _}, JSON.decode(t)),
+            {:ok, ev} = JSON.decode(t),
             do: ev
 
       # Allow path: function_call.completed MUST be forwarded; no
@@ -799,7 +799,7 @@ defmodule Recurse.Gateway.LlmProxy.Integration.EddySmokeTest do
   defp terminal_seen?(frames, terminal_type) do
     Enum.any?(frames, fn
       {:text, payload} ->
-        case Jason.decode(payload) do
+        case JSON.decode(payload) do
           {:ok, %{"type" => ^terminal_type}} -> true
           _ -> false
         end

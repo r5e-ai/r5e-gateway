@@ -64,7 +64,7 @@ defmodule Recurse.Providers.Schemas.LlmProviderConfig do
     :openai_compatible
   ]
 
-  @derive {Jason.Encoder,
+  @derive {JSON.Encoder,
            only: [
              :id,
              :tenant_id,

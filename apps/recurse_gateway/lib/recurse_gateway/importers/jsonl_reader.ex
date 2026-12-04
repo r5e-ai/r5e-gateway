@@ -21,7 +21,7 @@ defmodule Recurse.Gateway.Importers.JsonlReader do
     if line == "" do
       []
     else
-      case Jason.decode(line) do
+      case JSON.decode(line) do
         {:ok, %{} = entry} ->
           [entry]
 
@@ -34,7 +34,7 @@ defmodule Recurse.Gateway.Importers.JsonlReader do
 
         {:error, error} ->
           Logger.warning(
-            "skipping malformed #{source_label} line #{line_number}: #{Exception.message(error)}"
+            "skipping malformed #{source_label} line #{line_number}: #{inspect(error)}"
           )
 
           []

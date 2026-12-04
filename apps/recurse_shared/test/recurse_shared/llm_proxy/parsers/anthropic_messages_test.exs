@@ -320,7 +320,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessagesTest do
         "usage" => %{"input_tokens" => 5, "output_tokens" => 9}
       }
 
-      body = Jason.encode!(message)
+      body = JSON.encode!(message)
 
       allowed = run(body)
       assert allowed.out == body
@@ -328,7 +328,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessagesTest do
       assert [0, 1] == Enum.map(allowed.intents, & &1.parallel_index)
 
       partial = run(body, verdicts: %{"toolu_A" => :deny})
-      decoded = Jason.decode!(partial.out)
+      decoded = JSON.decode!(partial.out)
 
       assert [
                %{"type" => "text"},
@@ -339,7 +339,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessagesTest do
       assert decoded["stop_reason"] == "tool_use"
 
       all = run(body, verdicts: %{"toolu_A" => :deny, "toolu_B" => :deny})
-      decoded = Jason.decode!(all.out)
+      decoded = JSON.decode!(all.out)
       assert Enum.all?(decoded["content"], &(&1["type"] == "text"))
       refute Enum.any?(decoded["content"], &Map.has_key?(&1, "signature"))
       assert decoded["stop_reason"] == "end_turn"
@@ -391,7 +391,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessagesTest do
         "stop_reason" => "tool_use"
       }
 
-      body = Jason.encode!(message)
+      body = JSON.encode!(message)
       state = Parser.init()
       {state, [_intent], [{:cedar_eval, "toolu_T"}]} = Parser.parse_chunk(state, body)
       {state, [], []} = with_log(fn -> Parser.parse_chunk(state, "\ntail") end) |> elem(0)
@@ -446,7 +446,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessagesTest do
 
     test "(a) JSON mode: a held body whose verdict never arrives is forwarded with the block rewritten" do
       body =
-        Jason.encode!(%{
+        JSON.encode!(%{
           "type" => "message",
           "id" => "msg_j",
           "model" => "m",
@@ -466,7 +466,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessagesTest do
       {state, [_], [{:cedar_eval, "toolu_J"}]} = Parser.parse_chunk(state, body)
       {{summary, trailing}, _log} = with_log(fn -> Parser.finalize(state) end)
       assert [{:forward, out}] = trailing
-      decoded = Jason.decode!(out)
+      decoded = JSON.decode!(out)
 
       assert [%{"type" => "text", "text" => "hi"}, %{"type" => "text", "text" => text}] =
                decoded["content"]

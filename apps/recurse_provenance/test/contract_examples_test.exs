@@ -19,10 +19,10 @@ defmodule Recurse.Provenance.ContractExamplesTest do
   @index @dir
          |> Path.join("index.json")
          |> File.read!()
-         |> Jason.decode!()
+         |> JSON.decode!()
          |> Map.fetch!("examples")
 
-  defp load(file), do: @dir |> Path.join(file) |> File.read!() |> Jason.decode!()
+  defp load(file), do: @dir |> Path.join(file) |> File.read!() |> JSON.decode!()
 
   @artifacts %{
     "ModelCall" => "inputRefs",

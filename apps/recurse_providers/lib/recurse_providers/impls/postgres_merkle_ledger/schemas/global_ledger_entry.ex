@@ -26,7 +26,7 @@ defmodule Recurse.Providers.Impls.PostgresMerkleLedger.Schemas.GlobalLedgerEntry
 
   @primary_key {:sequence, :id, autogenerate: true}
   @foreign_key_type :binary_id
-  @derive {Jason.Encoder,
+  @derive {JSON.Encoder,
            only: [
              :sequence,
              :tenant_id,

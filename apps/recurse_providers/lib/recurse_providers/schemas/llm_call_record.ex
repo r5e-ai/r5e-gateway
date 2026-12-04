@@ -52,7 +52,7 @@ defmodule Recurse.Providers.Schemas.LlmCallRecord do
     "upstream_connection_failed"
   ]
 
-  @derive {Jason.Encoder,
+  @derive {JSON.Encoder,
            only: [
              :id,
              :tenant_id,

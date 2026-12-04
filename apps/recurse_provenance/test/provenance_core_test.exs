@@ -225,7 +225,7 @@ defmodule Recurse.Provenance.CoreTest do
 
       # A definition with a rule this build cannot enforce is not used.
       for extra <- [%{"keyBytes" => true}, %{"somethingNew" => 1}] do
-        document = definition |> Jason.decode!() |> update_in(["schema"], &Map.merge(&1, extra))
+        document = definition |> JSON.decode!() |> update_in(["schema"], &Map.merge(&1, extra))
         bytes = RecurseVerify.Canonical.encode(document)
         cited = Map.put(evidence, "schemaRef", Ref.bytes(bytes))
 
@@ -467,7 +467,7 @@ defmodule Recurse.Provenance.CoreTest do
       refs = Enum.map(records, & &1.ref)
 
       {body, manifest_bytes} = Epoch.seal_body(@stream, 1, refs, nil)
-      manifest = Jason.decode!(manifest_bytes)
+      manifest = JSON.decode!(manifest_bytes)
 
       assert body["lastSeq"] == 5
       assert Ref.matches?(body["manifestRef"], manifest_bytes)
@@ -502,7 +502,7 @@ defmodule Recurse.Provenance.CoreTest do
       records = chain(signer, profile(signer), 3)
       refs = Enum.map(records, & &1.ref)
       {body, manifest_bytes} = Epoch.seal_body(@stream, 1, refs, nil)
-      manifest = Jason.decode!(manifest_bytes)
+      manifest = JSON.decode!(manifest_bytes)
 
       assert {:error, :records_do_not_match_manifest} =
                Epoch.check_complete(body, manifest, Enum.reverse(records), nil)
@@ -536,7 +536,7 @@ defmodule Recurse.Provenance.CoreTest do
       assert :ok =
                Epoch.check_complete(
                  body2,
-                 Jason.decode!(manifest_bytes),
+                 JSON.decode!(manifest_bytes),
                  second,
                  List.last(first).ref
                )

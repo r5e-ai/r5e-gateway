@@ -78,7 +78,7 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponsesTest do
   # Parses each synthetic event as JSON; returns the decoded list.
   defp decode_events(events) when is_list(events) do
     Enum.map(events, fn ev when is_binary(ev) ->
-      assert {:ok, decoded} = Jason.decode(ev), "synthetic event must be valid JSON"
+      assert {:ok, decoded} = JSON.decode(ev), "synthetic event must be valid JSON"
       decoded
     end)
   end
@@ -253,10 +253,14 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponsesTest do
       d3 = build_deny(rule_id: "edit-blocked", reason: "writes restricted")
 
       events_for_i1 =
-        DenialInjector.inject_denial(:openai_responses, i1, d1, @default_template, output_index: 0)
+        DenialInjector.inject_denial(:openai_responses, i1, d1, @default_template,
+          output_index: 0
+        )
 
       events_for_i3 =
-        DenialInjector.inject_denial(:openai_responses, i3, d3, @default_template, output_index: 2)
+        DenialInjector.inject_denial(:openai_responses, i3, d3, @default_template,
+          output_index: 2
+        )
 
       assert length(events_for_i1) == 3
       assert length(events_for_i3) == 3
@@ -282,7 +286,7 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponsesTest do
       # interleaved with allowed i2's original events should still
       # parse cleanly.
       allowed_event_for_i2 =
-        Jason.encode!(%{
+        JSON.encode!(%{
           "type" => "response.output_item.added",
           "output_index" => 1,
           "item" => %{

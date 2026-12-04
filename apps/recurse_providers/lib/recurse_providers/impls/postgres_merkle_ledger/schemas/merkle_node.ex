@@ -23,7 +23,7 @@ defmodule Recurse.Providers.Impls.PostgresMerkleLedger.Schemas.MerkleNode do
   import Ecto.Changeset
 
   @primary_key false
-  @derive {Jason.Encoder, only: [:tree_id, :level, :position, :inserted_at]}
+  @derive {JSON.Encoder, only: [:tree_id, :level, :position, :inserted_at]}
 
   schema "merkle_nodes" do
     field(:tree_id, :string, primary_key: true)

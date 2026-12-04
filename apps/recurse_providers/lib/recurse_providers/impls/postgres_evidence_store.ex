@@ -1106,7 +1106,7 @@ defmodule Recurse.Providers.Impls.PostgresEvidenceStore do
 
   defp retention(handle, profile_ref) do
     with {:ok, bytes} <- get_blob(handle, profile_ref),
-         {:ok, %{} = profile} <- Jason.decode(bytes) do
+         {:ok, %{} = profile} <- JSON.decode(bytes) do
       case profile["retention"] do
         %{"disposal" => "by-record", "keepContentForSeconds" => seconds} -> {:keep_for, seconds}
         _never_or_unsaid -> :never

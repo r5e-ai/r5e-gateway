@@ -165,7 +165,7 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxyAnthropicS4Test do
       block
       |> String.split("\n")
       |> Enum.find_value(fn
-        "data:" <> rest -> Jason.decode!(String.trim(rest))
+        "data:" <> rest -> JSON.decode!(String.trim(rest))
         _ -> nil
       end)
     end)
@@ -456,14 +456,14 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxyAnthropicS4Test do
     MockHttpUpstream.expect(upstream, fn conn ->
       conn
       |> Plug.Conn.put_resp_header("content-type", "application/json")
-      |> Plug.Conn.send_resp(200, Jason.encode!(message))
+      |> Plug.Conn.send_resp(200, JSON.encode!(message))
     end)
 
     result = proxy(request_conn(request), upstream)
     assert result.status == 200
     body = resp_body(result)
     refute body =~ "data: "
-    decoded = Jason.decode!(body)
+    decoded = JSON.decode!(body)
 
     assert [%{"type" => "text", "text" => "Cleaning up."}, %{"type" => "text", "text" => text}] =
              decoded["content"]

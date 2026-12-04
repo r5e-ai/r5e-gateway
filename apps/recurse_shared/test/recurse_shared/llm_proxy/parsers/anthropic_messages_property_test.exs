@@ -109,11 +109,11 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessagesPropertyTest do
   defp ident_gen, do: StreamData.string([?a..?z, ?_], min_length: 3, max_length: 12)
 
   defp frame(type, payload) do
-    "event: #{type}\ndata: " <> Jason.encode!(Map.put(payload, "type", type)) <> "\n\n"
+    "event: #{type}\ndata: " <> JSON.encode!(Map.put(payload, "type", type)) <> "\n\n"
   end
 
   defp tool_block_frames(index, id, name, args) do
-    json = Jason.encode!(args)
+    json = JSON.encode!(args)
     {a, b} = String.split_at(json, div(String.length(json), 2))
 
     frame("content_block_start", %{

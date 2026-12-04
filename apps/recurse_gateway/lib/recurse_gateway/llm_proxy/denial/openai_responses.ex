@@ -53,7 +53,7 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponses do
   ## Totality
 
   `inject_denial/4` is total — no raises on any input. JSON encoding
-  uses `Jason.encode!/1` only on maps we just constructed (no
+  uses `JSON.encode!/1` only on maps we just constructed (no
   reflective input), so the bang is safe.
   """
 
@@ -85,7 +85,7 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponses do
     denial_text = Keyword.get(opts, :denial_text) || Template.render(intent, deny, template, opts)
 
     [
-      Jason.encode!(%{
+      JSON.encode!(%{
         "type" => "response.output_item.added",
         "output_index" => output_index,
         "item" => %{
@@ -96,13 +96,13 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponses do
           "content" => []
         }
       }),
-      Jason.encode!(%{
+      JSON.encode!(%{
         "type" => "response.output_text.delta",
         "output_index" => output_index,
         "item_id" => msg_id,
         "delta" => denial_text
       }),
-      Jason.encode!(%{
+      JSON.encode!(%{
         "type" => "response.output_item.completed",
         "output_index" => output_index,
         "item" => %{

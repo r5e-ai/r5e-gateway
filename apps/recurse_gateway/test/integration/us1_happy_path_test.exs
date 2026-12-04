@@ -435,8 +435,8 @@ defmodule RecurseGateway.Integration.US1HappyPathTest do
         :crypto.hash(
           :sha256,
           Recurse.Shared.Jcs.encode(%{
-            "request" => Jason.decode!(Recurse.Shared.Jcs.encode(request_body)),
-            "response" => Jason.decode!(reassembled_response_bytes)
+            "request" => JSON.decode!(Recurse.Shared.Jcs.encode(request_body)),
+            "response" => JSON.decode!(reassembled_response_bytes)
           })
         )
 

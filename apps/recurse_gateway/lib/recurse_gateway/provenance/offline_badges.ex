@@ -413,7 +413,7 @@ defmodule Recurse.Gateway.Provenance.OfflineBadges do
 
   defp prefixes(info) do
     with {:ok, text} <- File.read(Path.join(info.dir, @file_name)),
-         {:ok, %{"prefixes" => %{} = prefixes}} <- Jason.decode(text) do
+         {:ok, %{"prefixes" => %{} = prefixes}} <- JSON.decode(text) do
       prefixes
     else
       _ -> %{}
@@ -423,7 +423,7 @@ defmodule Recurse.Gateway.Provenance.OfflineBadges do
   defp claim_prefix(info, prefix, subject) do
     path = Path.join(info.dir, @file_name)
     partial = path <> ".partial"
-    File.write!(partial, Jason.encode!(%{"prefixes" => Map.put(prefixes(info), prefix, subject)}))
+    File.write!(partial, JSON.encode!(%{"prefixes" => Map.put(prefixes(info), prefix, subject)}))
     File.rename!(partial, path)
   end
 

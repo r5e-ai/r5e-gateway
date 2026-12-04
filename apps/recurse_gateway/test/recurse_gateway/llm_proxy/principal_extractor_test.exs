@@ -39,7 +39,7 @@ defmodule Recurse.Gateway.LlmProxy.PrincipalExtractorTest do
 
   defp encode_segment(map) do
     map
-    |> Jason.encode!()
+    |> JSON.encode!()
     |> Base.url_encode64(padding: false)
   end
 
@@ -212,7 +212,7 @@ defmodule Recurse.Gateway.LlmProxy.PrincipalExtractorTest do
 
   describe "extract_from_request/2 (Claude Code)" do
     @account "0f2f0a2e-4b7a-4c8f-9d5e-000000000abc"
-    @user_id Jason.encode!(%{
+    @user_id JSON.encode!(%{
                "device_id" => String.duplicate("0", 64),
                "account_uuid" => "0f2f0a2e-4b7a-4c8f-9d5e-000000000abc",
                "session_id" => "ecdcbccc-ecb4-40f4-bbb1-db3ad3b16bca"
@@ -253,7 +253,7 @@ defmodule Recurse.Gateway.LlmProxy.PrincipalExtractorTest do
             "",
             42
           ] do
-        params = %{"metadata" => %{"user_id" => Jason.encode!(%{"account_uuid" => account})}}
+        params = %{"metadata" => %{"user_id" => JSON.encode!(%{"account_uuid" => account})}}
 
         assert {:error, :opaque_bearer} = PrincipalExtractor.extract_from_request(headers, params),
                "expected opaque for #{inspect(account)}"
@@ -265,7 +265,7 @@ defmodule Recurse.Gateway.LlmProxy.PrincipalExtractorTest do
     test "the account uuid is lower-cased so hex case cannot fork a principal" do
       headers = [{"authorization", "Bearer sk-ant-oat01-" <> String.duplicate("x", 100)}]
       upper = String.upcase(@account)
-      params = %{"metadata" => %{"user_id" => Jason.encode!(%{"account_uuid" => upper})}}
+      params = %{"metadata" => %{"user_id" => JSON.encode!(%{"account_uuid" => upper})}}
 
       assert {:ok, principal} = PrincipalExtractor.extract_from_request(headers, params)
       assert principal.principal_id == "claude-code:" <> @account
@@ -305,7 +305,7 @@ defmodule Recurse.Gateway.LlmProxy.PrincipalExtractorTest do
 
       assert {:error, :opaque_bearer} =
                PrincipalExtractor.extract_from_request(headers, %{
-                 "metadata" => %{"user_id" => Jason.encode!(%{"session_id" => "s"})}
+                 "metadata" => %{"user_id" => JSON.encode!(%{"session_id" => "s"})}
                })
     end
 

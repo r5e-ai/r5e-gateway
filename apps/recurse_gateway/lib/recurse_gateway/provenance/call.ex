@@ -37,6 +37,7 @@ defmodule Recurse.Gateway.Provenance.Call do
   alias Recurse.Gateway.Provenance.{Runtime, ToolResults}
   alias Recurse.Provenance.{Body, Definitions, Pipeline}
   alias Recurse.Shared.LlmProxy.ToolUseIntent
+  alias Recurse.Shared.Rfc8785
 
   @base Definitions.api_version()
 
@@ -173,7 +174,7 @@ defmodule Recurse.Gateway.Provenance.Call do
   end
 
   defp tool_call(call_state, common, call_ref, %ToolUseIntent{} = intent, decision) do
-    {args_ref, attachments, held?} = arguments(intent)
+    {args_ref, attachments, held?, args_size} = arguments(intent)
     {policy, blobs} = policy(Map.get(call_state, :policy_bundle), decision, args_ref)
 
     Map.merge(common, %{
@@ -187,7 +188,7 @@ defmodule Recurse.Gateway.Provenance.Call do
           tool: intent.tool_name,
           content_ref: args_ref,
           media_type: "application/json",
-          size: intent.tool_args_size_bytes,
+          size: args_size,
           policy: policy,
           result: denied_result(decision),
           call_id: call_id(intent.call_id),
@@ -200,20 +201,42 @@ defmodule Recurse.Gateway.Provenance.Call do
     })
   end
 
-  # The exact argument bytes the gate hashed and evaluated. They are
-  # rebuilt the same way the parser hashed them and checked against that
-  # hash, so what is held is what the reference names. Arguments too
-  # large to have been decoded are recorded by hash and marked not held.
-  defp arguments(%ToolUseIntent{tool_args: args, tool_args_hash: hash}) when is_map(args) do
-    bytes = Jason.encode!(args)
-
-    if :crypto.hash(:sha256, bytes) == hash,
-      do: {"attachment:args", [%{name: "args", bytes: bytes}], true},
-      else: not_held("tool_args", hash, :arguments_do_not_match_hash)
+  # Preserve the exact raw provider wire bytes as the stored content
+  # attachment whenever the parser captured them. When an intent was built
+  # from a decoded map without raw wire bytes (e.g. non-streaming JSON
+  # responses), encode canonical RFC 8785 bytes and verify against
+  # `tool_args_hash`. Oversized (`:too_large`) arguments are recorded by
+  # hash and marked not held.
+  defp arguments(%ToolUseIntent{tool_args: args, raw_json: raw})
+       when is_map(args) and is_binary(raw) and byte_size(raw) > 0 do
+    {"attachment:args", [%{name: "args", bytes: raw}], true, byte_size(raw)}
   end
 
-  defp arguments(%ToolUseIntent{tool_args_hash: hash}),
-    do: not_held("tool_args", hash, :too_large)
+  defp arguments(%ToolUseIntent{
+         tool_args: args,
+         tool_args_hash: hash,
+         tool_args_size_bytes: size
+       })
+       when is_map(args) do
+    case Rfc8785.encode(args) do
+      {:ok, bytes} ->
+        if :crypto.hash(:sha256, bytes) == hash do
+          {"attachment:args", [%{name: "args", bytes: bytes}], true, byte_size(bytes)}
+        else
+          {ref, atts, held?} = not_held("tool_args", hash, :arguments_do_not_match_hash)
+          {ref, atts, held?, size}
+        end
+
+      {:error, _reason} ->
+        {ref, atts, held?} = not_held("tool_args", hash, :arguments_do_not_match_hash)
+        {ref, atts, held?, size}
+    end
+  end
+
+  defp arguments(%ToolUseIntent{tool_args_hash: hash, tool_args_size_bytes: size}) do
+    {ref, atts, held?} = not_held("tool_args", hash, :too_large)
+    {ref, atts, held?, size}
+  end
 
   defp model_response(call_state, common, call_ref) do
     payload = Map.get(call_state, :response_payload)

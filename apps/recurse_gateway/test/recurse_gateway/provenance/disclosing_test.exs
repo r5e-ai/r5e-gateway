@@ -265,7 +265,7 @@ defmodule Recurse.Gateway.Provenance.DisclosingTest do
 
       Application.put_env(:recurse_gateway, :evidence_public_read?, true)
       {:ok, text} = Disclosing.public_bundle(second)
-      refute shared in Enum.map(Jason.decode!(text)["blobs"], & &1["ref"])
+      refute shared in Enum.map(JSON.decode!(text)["blobs"], & &1["ref"])
     end
 
     test "only a record's own content goes with it, unless more is named" do
@@ -451,7 +451,7 @@ defmodule Recurse.Gateway.Provenance.DisclosingTest do
       Application.put_env(:recurse_gateway, :evidence_public_read?, true)
 
       assert {:ok, text} = Disclosing.public_bundle(clean)
-      bundle = Jason.decode!(text)
+      bundle = JSON.decode!(text)
       assert clean in Enum.map(bundle["records"], & &1["ref"])
       assert Ref.bytes("total 0\n") in Enum.map(bundle["blobs"], & &1["ref"])
       # It verifies like any other bundle: nothing in it fails.
@@ -460,7 +460,7 @@ defmodule Recurse.Gateway.Provenance.DisclosingTest do
       # A record served without content the operator held back lists it
       # as withheld.
       assert {:ok, text} = Disclosing.public_bundle(held)
-      bundle = Jason.decode!(text)
+      bundle = JSON.decode!(text)
       refute Ref.bytes(held_text) in Enum.map(bundle["blobs"], & &1["ref"])
       assert %{"ref" => Ref.bytes(held_text), "reason" => "withheld"} in bundle["omissions"]
 

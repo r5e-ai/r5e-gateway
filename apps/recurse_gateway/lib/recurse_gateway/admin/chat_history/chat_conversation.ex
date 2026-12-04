@@ -30,7 +30,7 @@ defmodule Recurse.Gateway.Admin.ChatHistory.ChatConversation do
 
   @primary_key {:id, :binary_id, autogenerate: true}
   @foreign_key_type :binary_id
-  @derive {Jason.Encoder,
+  @derive {JSON.Encoder,
            only: [
              :id,
              :tenant_id,

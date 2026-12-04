@@ -326,14 +326,14 @@ defmodule Recurse.Gateway.Importers.ClaudeCodeSessionTest do
   end
 
   defp predicate(attestation) do
-    Jason.decode!(attestation.signed_predicate_bytes)
+    JSON.decode!(attestation.signed_predicate_bytes)
   end
 
   defp classified_specs(path) do
     entries =
       path
       |> File.stream!()
-      |> Enum.map(&Jason.decode!/1)
+      |> Enum.map(&JSON.decode!/1)
 
     tool_results =
       Enum.reduce(entries, %{}, fn entry, acc ->

@@ -37,7 +37,7 @@ defmodule Recurse.Gateway.Provenance.Carried do
 
       path ->
         with {:ok, text} <- File.read(path),
-             {:ok, decoded} <- Jason.decode(text),
+             {:ok, decoded} <- JSON.decode(text),
              {:ok, set} <- Publication.check(decoded) do
           [set]
         else
@@ -166,7 +166,7 @@ defmodule Recurse.Gateway.Provenance.Carried do
         Grants.file(dir())
 
     with {:ok, text} <- File.read(path),
-         {:ok, decoded} <- Jason.decode(text) do
+         {:ok, decoded} <- JSON.decode(text) do
       [Publication.readable(decoded)]
     else
       _ -> []

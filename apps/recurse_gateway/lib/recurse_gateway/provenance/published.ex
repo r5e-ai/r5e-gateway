@@ -497,7 +497,7 @@ defmodule Recurse.Gateway.Provenance.Published do
   defp held(dir) do
     with {:ok, text} <- File.read(file(dir)),
          {:ok, %{"records" => records, "keys" => keys} = set}
-         when is_list(records) and is_list(keys) <- Jason.decode(text) do
+         when is_list(records) and is_list(keys) <- JSON.decode(text) do
       Map.put(set, "blobs", List.wrap(set["blobs"]))
     else
       _ -> %{"records" => [], "keys" => [], "blobs" => []}

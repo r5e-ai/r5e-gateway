@@ -336,8 +336,8 @@ defmodule Recurse.Gateway.Admin.LocalVerifyHandlerObservedSignerTest do
 
   defp canonicalize_pair(req, resp) do
     Recurse.Shared.Jcs.encode(%{
-      "request" => Jason.decode!(req),
-      "response" => Jason.decode!(resp)
+      "request" => JSON.decode!(req),
+      "response" => JSON.decode!(resp)
     })
   end
 

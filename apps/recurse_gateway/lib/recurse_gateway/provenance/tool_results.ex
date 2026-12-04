@@ -164,5 +164,5 @@ defmodule Recurse.Gateway.Provenance.ToolResults do
   defp result(_call_id, _content, _error?), do: []
 
   defp content(text) when is_binary(text), do: {text, "text/plain"}
-  defp content(other), do: {Jason.encode!(other), "application/json"}
+  defp content(other), do: {JSON.encode!(other), "application/json"}
 end

@@ -54,7 +54,7 @@ defmodule Mix.Tasks.Recurse.Evidence.Export do
 
       {:ok, bundle} ->
         bundle = Recurse.Gateway.Provenance.Carried.carry(bundle)
-        File.write!(out, Jason.encode_to_iodata!(bundle))
+        File.write!(out, JSON.encode_to_iodata!(bundle))
 
         Mix.shell().info(
           "wrote #{out}: #{length(bundle["records"])} records, #{length(bundle["blobs"])} blobs, " <>

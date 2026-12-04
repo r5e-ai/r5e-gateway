@@ -347,7 +347,7 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
       for path <- Path.wildcard(Path.join(state.keys_dir, "identity-*.json")),
           {:ok, text} <- [File.read(path)],
           {:ok, %{"identity" => id, "public" => pub64, "wrapped" => wrapped64} = doc} <-
-            [Jason.decode(text)],
+            [JSON.decode(text)],
           doc["deployment"] == state.deployment,
           id =~ ~r/\A[0-9a-f]{32}\z/,
           {:ok, <<_::256>> = public} <- [Base.decode64(pub64)],
@@ -524,7 +524,7 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
     epochs =
       for path <- Path.wildcard(Path.join(state.keys_dir, "epoch-*.json")),
           {:ok, text} <- [File.read(path)],
-          {:ok, %{"epoch" => hex, "identity" => id} = doc} <- [Jason.decode(text)],
+          {:ok, %{"epoch" => hex, "identity" => id} = doc} <- [JSON.decode(text)],
           doc["deployment"] == state.deployment,
           hex =~ ~r/\A[0-9a-f]{32}\z/,
           into: %{} do
@@ -761,7 +761,7 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
 
     with {:ok, device} <- :file.open(partial, [:raw, :binary, :write, :exclusive]),
          :ok <- :file.change_mode(partial, 0o600),
-         :ok <- :file.write(device, Jason.encode!(doc)),
+         :ok <- :file.write(device, JSON.encode!(doc)),
          :ok <- :file.sync(device),
          :ok <- :file.close(device),
          :ok <- :file.rename(partial, path) do

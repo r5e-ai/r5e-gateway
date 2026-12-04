@@ -76,10 +76,6 @@ defmodule RecurseBroker.MixProject do
       # this is a no-op addition in practice — listed explicitly so the
       # broker can name its own pool without relying on Req's default.
       {:finch, "~> 0.25"},
-      # JSON encoding. Elixir 1.19 ships a built-in `JSON` module; Jason
-      # retained for now until the JCS / JOSE / Plug stack all converge on
-      # the built-in. Revisit in a dedicated cleanup pass.
-      {:jason, "~> 1.4"},
       # YAML parser for `broker-role-mapping.yaml` (see
       # `RecurseBroker.RoleMapper` + `contracts/recurse_broker_api.md`
       # "broker-role-mapping.yaml schema"). yaml_elixir is the active

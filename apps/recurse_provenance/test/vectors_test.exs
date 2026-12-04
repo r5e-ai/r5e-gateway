@@ -14,7 +14,7 @@ defmodule Recurse.Provenance.VectorsTest do
   for name <- @cases do
     test "#{name}" do
       dir = Path.join(@dir, unquote(name))
-      read = fn file -> dir |> Path.join(file) |> File.read!() |> Jason.decode!() end
+      read = fn file -> dir |> Path.join(file) |> File.read!() |> JSON.decode!() end
 
       settings = read.("case.json")
 
@@ -37,7 +37,7 @@ defmodule Recurse.Provenance.VectorsTest do
           finding <-
             (Path.join([@dir, name, "expected-report.json"])
              |> File.read!()
-             |> Jason.decode!())["findings"],
+             |> JSON.decode!())["findings"],
           into: MapSet.new(),
           do: {finding["check"], finding["result"], finding["code"]}
 
@@ -77,7 +77,7 @@ defmodule Recurse.Provenance.VectorsTest do
 
   test "each definition document hashes to the reference the index gives it" do
     dir = Path.expand("vectors/definitions", __DIR__)
-    index = dir |> Path.join("index.json") |> File.read!() |> Jason.decode!()
+    index = dir |> Path.join("index.json") |> File.read!() |> JSON.decode!()
 
     assert map_size(index) == 28
     assert index |> Map.values() |> Enum.uniq() |> length() == 28
@@ -85,7 +85,7 @@ defmodule Recurse.Provenance.VectorsTest do
     for {path, ref} <- index do
       bytes = File.read!(Path.join(dir, path <> ".json"))
       assert Recurse.Provenance.Ref.bytes(bytes) == ref
-      assert %{"format" => "r5e.kind-definition/v1", "kind" => ^path} = Jason.decode!(bytes)
+      assert %{"format" => "r5e.kind-definition/v1", "kind" => ^path} = JSON.decode!(bytes)
     end
   end
 end

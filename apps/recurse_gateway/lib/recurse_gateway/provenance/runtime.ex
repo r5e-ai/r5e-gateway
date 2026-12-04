@@ -293,7 +293,7 @@ defmodule Recurse.Gateway.Provenance.Runtime do
 
   defp grants_file(dir) do
     with {:ok, text} <- File.read(Recurse.Gateway.Provenance.Grants.file(dir)),
-         {:ok, %{} = chain} <- Jason.decode(text) do
+         {:ok, %{} = chain} <- JSON.decode(text) do
       chain
     else
       _ -> nil
@@ -304,7 +304,7 @@ defmodule Recurse.Gateway.Provenance.Runtime do
 
   defp authority_file(path) do
     with {:ok, text} <- File.read(path),
-         {:ok, %{} = chain} <- Jason.decode(text) do
+         {:ok, %{} = chain} <- JSON.decode(text) do
       chain
     else
       _ ->

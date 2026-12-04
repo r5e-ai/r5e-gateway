@@ -69,7 +69,7 @@ defmodule Recurse.Provenance.Definitions do
 
   @sources Map.new(@files, fn file ->
              name = file <> ".schema.json"
-             {name, @dir |> Path.join(name) |> File.read!() |> Jason.decode!()}
+             {name, @dir |> Path.join(name) |> File.read!() |> JSON.decode!()}
            end)
 
   bundle! = fn entry ->

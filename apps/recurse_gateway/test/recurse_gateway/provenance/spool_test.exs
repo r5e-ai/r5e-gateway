@@ -13,7 +13,7 @@ defmodule Recurse.Gateway.Provenance.SpoolTest do
   defp key_for(epoch \\ @epoch, dek \\ @dek), do: fn ^epoch -> {:ok, dek} end
 
   defp vectors,
-    do: "test/fixtures/spool/vectors.json" |> File.read!() |> Jason.decode!()
+    do: "test/fixtures/spool/vectors.json" |> File.read!() |> JSON.decode!()
 
   defp pattern(n, k), do: :binary.list_to_bin(for i <- 0..(n - 1)//1, do: rem(i * k, 251))
 

@@ -147,7 +147,7 @@ defmodule Recurse.Provenance.Exporter do
 
   defp manifest(module, handle, ref) do
     with {:ok, bytes} <- module.get_blob(handle, ref),
-         {:ok, %{"events" => events}} <- Jason.decode(bytes) do
+         {:ok, %{"events" => events}} <- JSON.decode(bytes) do
       {:ok, events}
     else
       _ -> :error

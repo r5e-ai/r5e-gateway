@@ -587,7 +587,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
   end
 
   defp decode_event(payload) when is_binary(payload) do
-    case Jason.decode(String.trim(payload)) do
+    case JSON.decode(String.trim(payload)) do
       {:ok, value} when is_map(value) -> {:ok, value}
       _ -> :error
     end
@@ -770,7 +770,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
 
     initial_input =
       case Map.get(content_block, "input") do
-        input when is_map(input) and map_size(input) > 0 -> Jason.encode!(input)
+        input when is_map(input) and map_size(input) > 0 -> JSON.encode!(input)
         _ -> ""
       end
 
@@ -868,7 +868,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
 
     {tool_args, raw_json} =
       case Shared.json_buffer_try_decode(block.json_buffer) do
-        {:ok, args} when is_map(args) -> {args, nil}
+        {:ok, args} when is_map(args) -> {args, raw}
         _ when raw == "" -> {%{}, nil}
         _ -> {:too_large, raw}
       end
@@ -1016,7 +1016,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
   defp maybe_rewrite_message_delta(state, raw, event) do
     if all_denied?(state) and get_in(event, ["delta", "stop_reason"]) == "tool_use" do
       rewritten = put_in(event, ["delta", "stop_reason"], "end_turn")
-      "event: message_delta\ndata: " <> Jason.encode!(rewritten) <> "\n\n"
+      "event: message_delta\ndata: " <> JSON.encode!(rewritten) <> "\n\n"
     else
       raw
     end
@@ -1212,7 +1212,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
         do: Map.put(message, "stop_reason", "end_turn"),
         else: message
 
-    Jason.encode!(message)
+    JSON.encode!(message)
   end
 
   # ---------------------------------------------------------------------------

@@ -632,7 +632,7 @@ defmodule Recurse.Gateway.Provenance.Grants do
 
   defp held(dir) do
     with {:ok, text} <- File.read(file(dir)),
-         {:ok, %{"records" => _, "keys" => _} = set} <- Jason.decode(text) do
+         {:ok, %{"records" => _, "keys" => _} = set} <- JSON.decode(text) do
       set
     else
       _ -> %{"records" => [], "keys" => [], "blobs" => []}

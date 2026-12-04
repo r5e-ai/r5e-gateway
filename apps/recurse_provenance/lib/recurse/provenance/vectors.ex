@@ -123,16 +123,19 @@ defmodule Recurse.Provenance.Vectors do
     end
   end
 
-  defp pretty(value),
-    do: Jason.encode_to_iodata!(Jason.OrderedObject.new(sorted(value)), pretty: true)
+  defp pretty(value) do
+    :json.format(value, &format_sorted/3, %{indent: 2})
+  end
 
   # Keys in a fixed order so regenerated files differ only where content does.
-  defp sorted(map) when is_map(map),
-    do: map |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(fn {k, v} -> {k, sort_value(v)} end)
+  defp format_sorted(nil, encoder, state), do: :json.format_value(:null, encoder, state)
 
-  defp sort_value(map) when is_map(map), do: Jason.OrderedObject.new(sorted(map))
-  defp sort_value(list) when is_list(list), do: Enum.map(list, &sort_value/1)
-  defp sort_value(other), do: other
+  defp format_sorted(map, encoder, state) when is_map(map) do
+    entries = Enum.sort_by(map, &elem(&1, 0))
+    :json.format_key_value_list(entries, encoder, state)
+  end
+
+  defp format_sorted(other, encoder, state), do: :json.format_value(other, encoder, state)
 
   @doc "Every case."
   @spec all() :: [vector()]

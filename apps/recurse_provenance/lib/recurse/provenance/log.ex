@@ -98,7 +98,7 @@ defmodule Recurse.Provenance.Log do
   @spec frame(entry()) :: iodata()
   def frame(entry) do
     json =
-      Jason.encode_to_iodata!(%{
+      JSON.encode_to_iodata!(%{
         "stream" => entry.stream,
         "seq" => entry.seq,
         "ref" => entry.ref,
@@ -118,7 +118,7 @@ defmodule Recurse.Provenance.Log do
   def decode(bytes), do: decode(bytes, [], 0)
 
   defp decode(<<size::unsigned-big-32, json::binary-size(size), rest::binary>>, acc, used) do
-    case Jason.decode(json) do
+    case JSON.decode(json) do
       {:ok, entry} -> decode(rest, [entry | acc], used + 4 + size)
       {:error, _} -> {Enum.reverse(acc), used}
     end
@@ -269,7 +269,7 @@ defmodule Recurse.Provenance.Log do
       frame =
         with {offset, length} <- last,
              {:ok, json} <- :file.pread(device, offset + 4, length),
-             {:ok, entry} <- Jason.decode(json) do
+             {:ok, entry} <- JSON.decode(json) do
           entry
         else
           _ -> nil

@@ -37,7 +37,7 @@ defmodule Recurse.Gateway.Test.StubStorageProvider do
           Recurse.Gateway.Test.StubStorageProvider.puts(tenant_id)
 
         assert uri =~ "s3://test-bucket/"
-        assert Jason.decode!(bytes)["request"]["model"] == "gpt-4o-mini"
+        assert JSON.decode!(bytes)["request"]["model"] == "gpt-4o-mini"
       end
 
   ## Cross-references

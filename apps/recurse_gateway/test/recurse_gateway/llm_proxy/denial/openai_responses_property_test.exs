@@ -23,7 +23,7 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponsesPropertyTest do
     * **PT-003** — synthetic events always syntactically valid JSON
       conforming to the Responses-API event schema. We generate random
       rule_id, reason, suggested_alternative (including unicode),
-      and assert: each event Jason.decode/1's; required fields present;
+      and assert: each event JSON.decode/1's; required fields present;
       type values valid; nested content schema correct.
 
   ## Generators
@@ -92,15 +92,17 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponsesPropertyTest do
   end
 
   defp intent_gen do
-    ExUnitProperties.gen all call_id <- call_id_gen(),
-                             tool_name <- tool_name_gen(),
-                             tool_args <-
-                               StreamData.map_of(
-                                 StreamData.string(:alphanumeric, min_length: 1, max_length: 8),
-                                 StreamData.string(:alphanumeric, max_length: 32),
-                                 max_length: 4
-                               ),
-                             event_indices <- event_index_list_gen() do
+    ExUnitProperties.gen all(
+                           call_id <- call_id_gen(),
+                           tool_name <- tool_name_gen(),
+                           tool_args <-
+                             StreamData.map_of(
+                               StreamData.string(:alphanumeric, min_length: 1, max_length: 8),
+                               StreamData.string(:alphanumeric, max_length: 32),
+                               max_length: 4
+                             ),
+                           event_indices <- event_index_list_gen()
+                         ) do
       [start_idx | _] = event_indices
       end_idx = List.last(event_indices)
 
@@ -121,9 +123,11 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponsesPropertyTest do
   end
 
   defp deny_gen do
-    ExUnitProperties.gen all rule_id <- rule_id_gen(),
-                             reason <- reason_gen(),
-                             alt <- alt_gen() do
+    ExUnitProperties.gen all(
+                           rule_id <- rule_id_gen(),
+                           reason <- reason_gen(),
+                           alt <- alt_gen()
+                         ) do
       %{rule_id: rule_id, reason: reason, suggested_alternative: alt}
     end
   end
@@ -131,19 +135,25 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponsesPropertyTest do
   # A "stream" of N intents, each tagged allow|deny. The "stream" is
   # what we'd see if Cedar had evaluated each intent in turn.
   defp tagged_stream_gen do
-    ExUnitProperties.gen all intents <- StreamData.list_of(intent_gen(), min_length: 1, max_length: 6),
-                             tags <-
-                               StreamData.list_of(
-                                 StreamData.member_of([:allow, :deny]),
-                                 length: length(intents)
-                               ) do
+    ExUnitProperties.gen all(
+                           intents <-
+                             StreamData.list_of(intent_gen(), min_length: 1, max_length: 6),
+                           tags <-
+                             StreamData.list_of(
+                               StreamData.member_of([:allow, :deny]),
+                               length: length(intents)
+                             )
+                         ) do
       Enum.zip(intents, tags)
     end
   end
 
   # Build a fully-allow stream (deterministic, used by PT-002).
   defp allow_stream_gen do
-    ExUnitProperties.gen all intents <- StreamData.list_of(intent_gen(), min_length: 1, max_length: 6) do
+    ExUnitProperties.gen all(
+                           intents <-
+                             StreamData.list_of(intent_gen(), min_length: 1, max_length: 6)
+                         ) do
       Enum.map(intents, fn i -> {i, :allow} end)
     end
   end
@@ -154,13 +164,15 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponsesPropertyTest do
 
   describe "PT-001 — denied tool_use never reaches client" do
     property "synthetic events for a denied intent contain no function_call item" do
-      check all intent <- intent_gen(),
-                deny <- deny_gen(),
-                max_runs: 200 do
+      check all(
+              intent <- intent_gen(),
+              deny <- deny_gen(),
+              max_runs: 200
+            ) do
         events = DenialInjector.inject_denial(:openai_responses, intent, deny, @default_template)
 
         for ev <- events do
-          {:ok, decoded} = Jason.decode(ev)
+          {:ok, decoded} = JSON.decode(ev)
 
           # No event references the denied call_id (Codex won't route
           # this back to a function-call handler).
@@ -177,9 +189,11 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponsesPropertyTest do
     end
 
     property "across a stream of mixed allow/deny tagged intents, denied call_ids never appear in synthetic event set" do
-      check all stream <- tagged_stream_gen(),
-                deny <- deny_gen(),
-                max_runs: 100 do
+      check all(
+              stream <- tagged_stream_gen(),
+              deny <- deny_gen(),
+              max_runs: 100
+            ) do
         # For every denied intent in the stream, run the injector and
         # collect the synthetic events. No event in the synthetic set
         # may reference any denied call_id.
@@ -196,7 +210,7 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponsesPropertyTest do
         denied_call_ids = MapSet.new(denied_intents, & &1.call_id)
 
         for ev_json <- synthetic_events do
-          {:ok, decoded} = Jason.decode(ev_json)
+          {:ok, decoded} = JSON.decode(ev_json)
 
           # The synthetic message id is `msg_synthetic_<uuid>`. Collect
           # any string-shaped values in the JSON tree and assert none
@@ -214,8 +228,10 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponsesPropertyTest do
 
   describe "PT-002 — allowed tool_use byte-identical under all-allow" do
     property "all-allow stream: injector is never called; allowed events would be forwarded byte-identical" do
-      check all stream <- allow_stream_gen(),
-                max_runs: 100 do
+      check all(
+              stream <- allow_stream_gen(),
+              max_runs: 100
+            ) do
         # Under all-allow, no injector invocation happens. Simulate
         # what the proxy would emit: the upstream raw events are
         # forwarded byte-identical. Build the upstream raw events for
@@ -224,7 +240,7 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponsesPropertyTest do
         # "client output" (== upstream events under all-allow) matches.
         upstream_events =
           Enum.map(stream, fn {intent, :allow} ->
-            Jason.encode!(%{
+            JSON.encode!(%{
               "type" => "response.function_call.completed",
               "item_id" => "fc_" <> intent.call_id,
               "call_id" => intent.call_id
@@ -243,17 +259,19 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponsesPropertyTest do
 
   describe "PT-003 — synthetic events always syntactically valid JSON" do
     property "across random rule_id + reason + alternative (including unicode), each event decodes + matches schema" do
-      check all intent <- intent_gen(),
-                deny <- deny_gen(),
-                max_runs: 200 do
+      check all(
+              intent <- intent_gen(),
+              deny <- deny_gen(),
+              max_runs: 200
+            ) do
         events = DenialInjector.inject_denial(:openai_responses, intent, deny, @default_template)
 
         assert length(events) == 3
         [added_raw, delta_raw, completed_raw] = events
 
-        assert {:ok, added} = Jason.decode(added_raw)
-        assert {:ok, delta} = Jason.decode(delta_raw)
-        assert {:ok, completed} = Jason.decode(completed_raw)
+        assert {:ok, added} = JSON.decode(added_raw)
+        assert {:ok, delta} = JSON.decode(delta_raw)
+        assert {:ok, completed} = JSON.decode(completed_raw)
 
         # added schema: response.output_item.added of message
         assert added["type"] == "response.output_item.added"
@@ -286,11 +304,13 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.OpenaiResponsesPropertyTest do
     end
 
     property "renderer never raises on random template + bindings (totality)" do
-      check all rule_id <- rule_id_gen(),
-                reason <- reason_gen(),
-                alt <- alt_gen(),
-                tool_name <- tool_name_gen(),
-                max_runs: 100 do
+      check all(
+              rule_id <- rule_id_gen(),
+              reason <- reason_gen(),
+              alt <- alt_gen(),
+              tool_name <- tool_name_gen(),
+              max_runs: 100
+            ) do
         bindings = %{
           tool_name: tool_name,
           rule_id: rule_id,

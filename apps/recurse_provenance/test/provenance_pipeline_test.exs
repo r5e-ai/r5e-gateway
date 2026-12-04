@@ -248,7 +248,7 @@ defmodule Recurse.Provenance.PipelineTest do
     {:ok, entry} = Memory.fetch(ctx.store, ref)
     args_ref = Ref.bytes(@args)
     assert entry.evidence["body"]["contentRef"] == args_ref
-    refute Jason.encode!(entry.evidence) =~ "attachment:"
+    refute JSON.encode!(entry.evidence) =~ "attachment:"
     assert {:ok, @args} = Memory.get_blob(ctx.store, args_ref)
 
     # Nothing is left waiting locally once it has been shipped.
@@ -583,7 +583,7 @@ defmodule Recurse.Provenance.PipelineTest do
       )
 
     report =
-      Export.verify(bundle |> Jason.encode!() |> Jason.decode!(),
+      Export.verify(bundle |> JSON.encode!() |> JSON.decode!(),
         trusted_profiles: [Pipeline.profile_ref(ctx.pipeline)]
       )
 

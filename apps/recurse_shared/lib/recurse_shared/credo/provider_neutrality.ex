@@ -211,13 +211,8 @@ if Code.ensure_loaded?(Credo.Check) do
       "Regex",
       "Access",
       "OptionParser",
-      # Elixir 1.18+ built-in JSON module. Elixir stdlib, not a vendor
-      # SDK; project migrating away from Jason per user memory.
+      # Elixir 1.18+ built-in JSON module (stdlib, not a vendor SDK).
       "JSON",
-      # Legacy JSON codec still used by Gateway modules until the
-      # repository-wide stdlib `JSON` migration is complete. JSON encoding is
-      # structural serialization here, not a vendor transport SDK.
-      "Jason",
       # Elixir stdlib runtime primitives.
       "Atom",
       "Exception",

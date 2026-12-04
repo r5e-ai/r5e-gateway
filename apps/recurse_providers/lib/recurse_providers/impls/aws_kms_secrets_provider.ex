@@ -181,7 +181,7 @@ defmodule Recurse.Providers.Impls.AwsKmsSecretsProvider do
 
     # AWS KMS Sign wants the `Message` field as a base64-STRING on the JSON
     # wire. `ex_aws_kms` does NOT do the encoding for us — it ships the
-    # string verbatim. Raw-byte payloads would explode `Jason.encode!/2`
+    # string verbatim. Raw-byte payloads would explode `JSON.encode!/2`
     # on any non-UTF8 byte, so we encode here. The `message_type: "RAW"`
     # hint tells KMS to hash the decoded bytes itself (vs treating them
     # as a pre-computed digest).

@@ -17,7 +17,7 @@ defmodule Mix.Tasks.Recurse.Provenance.VerifyTest do
     [@cases, name, "case.json"]
     |> Path.join()
     |> File.read!()
-    |> Jason.decode!()
+    |> JSON.decode!()
     |> then(fn settings ->
       Enum.flat_map(settings["trustedProfiles"], &["--trust", &1]) ++
         Enum.flat_map(settings["trustedPublishers"], &["--publisher", &1])
@@ -35,7 +35,7 @@ defmodule Mix.Tasks.Recurse.Provenance.VerifyTest do
     assert output =~ "0 failed, 0 could not be checked"
 
     expected = [@cases, name, "expected-report.json"] |> Path.join() |> File.read!()
-    assert Jason.decode!(File.read!(report)) == Jason.decode!(expected)
+    assert JSON.decode!(File.read!(report)) == JSON.decode!(expected)
   end
 
   test "a bundle with a failed check exits 1 and names the check" do

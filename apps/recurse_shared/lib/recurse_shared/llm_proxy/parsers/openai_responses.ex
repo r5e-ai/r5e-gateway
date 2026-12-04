@@ -479,7 +479,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponses do
   end
 
   defp decode_event(payload) when is_binary(payload) do
-    case Jason.decode(payload) do
+    case JSON.decode(payload) do
       {:ok, value} when is_map(value) -> {:ok, value}
       _ -> :error
     end
@@ -1066,7 +1066,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponses do
 
     case Shared.json_buffer_try_decode(json_buffer) do
       {:ok, value} when is_map(value) ->
-        {value, nil}
+        {value, raw}
 
       _ ->
         undecodable_args(raw, args_key)

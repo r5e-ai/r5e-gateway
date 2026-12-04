@@ -204,7 +204,7 @@ defmodule Recurse.Gateway.Attestation.EnvelopeBuilder do
   # Canonicalization — the load-bearing hash rule.
   #
   # Both request and response bytes arrive as raw JSON. We decode each with
-  # Jason, then JCS-encode for byte-stability, then nest them under
+  # JSON, then JCS-encode for byte-stability, then nest them under
   # `{"request", "response"}`, JCS-encode the outer object, and SHA-256 the
   # result. Each step returns `{:error, {step, reason}}` on parse failure
   # so the caller can distinguish malformed-request from malformed-response.
@@ -229,7 +229,7 @@ defmodule Recurse.Gateway.Attestation.EnvelopeBuilder do
   end
 
   defp decode_json(bytes, step) do
-    case Jason.decode(bytes) do
+    case JSON.decode(bytes) do
       {:ok, term} -> {:ok, term}
       {:error, reason} -> {:error, {step, {:invalid_json, reason}}}
     end

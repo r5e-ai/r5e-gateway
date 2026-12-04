@@ -20,7 +20,7 @@ defmodule Recurse.Providers.Impls.PostgresMerkleLedger.Schemas.Tenant do
 
   @primary_key {:tenant_id, :string, autogenerate: false}
   @foreign_key_type :string
-  @derive {Jason.Encoder, only: [:tenant_id, :display_name, :tier, :created_at]}
+  @derive {JSON.Encoder, only: [:tenant_id, :display_name, :tier, :created_at]}
 
   schema "tenants" do
     field(:display_name, :string)

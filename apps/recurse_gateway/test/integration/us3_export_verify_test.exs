@@ -388,8 +388,8 @@ defmodule RecurseGateway.Integration.US3ExportVerifyTest do
   end
 
   defp canonicalize_pair(request_bytes, response_bytes) do
-    req_term = Jason.decode!(request_bytes)
-    resp_term = Jason.decode!(response_bytes)
+    req_term = JSON.decode!(request_bytes)
+    resp_term = JSON.decode!(response_bytes)
 
     Recurse.Shared.Jcs.encode(%{"request" => req_term, "response" => resp_term})
   end

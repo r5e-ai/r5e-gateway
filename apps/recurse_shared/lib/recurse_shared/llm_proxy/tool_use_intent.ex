@@ -13,12 +13,16 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
 
   ## Invariants (from contract)
 
-    * **I-001** — `tool_args_hash` is `:crypto.hash(:sha256, ...)` over either
-      `Jason.encode!(tool_args)` (when `tool_args` is a decoded map) or the
-      original raw JSON bytes (when `tool_args` is the `:too_large` sentinel).
-      The sentinel atom is NEVER itself fed through `Jason.encode!/1` — that
-      would hash the literal string `"too_large"`, which would collide
-      across every oversize argument blob and silently destroy auditability.
+    * **I-001** — `tool_args_hash` is `:crypto.hash(:sha256, ...)` over the
+      RFC 8785 (JCS) canonical JSON representation of the arguments (via
+      `Recurse.Shared.Rfc8785`) when the payload is valid, duplicate-key-free,
+      bounded JSON, with a non-raising fallback to the exact raw wire bytes
+      (`:raw_json`) for `:too_large`, malformed/non-JSON, duplicate-key,
+      oversized, or otherwise uncanonicalizable payloads. The `:too_large`
+      sentinel atom is NEVER itself JSON-encoded — that would collide across
+      every oversize argument blob and silently destroy auditability.
+      When `:raw_json` is supplied, the exact raw provider wire bytes are
+      preserved verbatim in `:raw_json` for content attachment storage.
     * **I-002** — `provider_event_span` precisely identifies the byte range +
       raw event indices that constitute the intent in the upstream wire
       stream. The denial injector reads this span to know what to suppress.
@@ -37,6 +41,8 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
   defaults `extracted_at` to `DateTime.utc_now/1` when not supplied.
   """
 
+  alias Recurse.Shared.Rfc8785
+
   @typedoc """
   Byte/event span that identifies which raw upstream events constituted this
   intent. Used by the denial injector to know exactly what to splice out
@@ -54,6 +60,7 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
           tool_args: map() | :too_large,
           tool_args_hash: binary(),
           tool_args_size_bytes: pos_integer(),
+          raw_json: binary() | nil,
           parallel_index: non_neg_integer() | nil,
           provider_event_span: provider_span(),
           extracted_at: DateTime.t()
@@ -75,6 +82,7 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
     :tool_args,
     :tool_args_hash,
     :tool_args_size_bytes,
+    :raw_json,
     :parallel_index,
     :provider_event_span,
     :extracted_at
@@ -83,9 +91,11 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
   @typedoc """
   Constructor input. `tool_args` is either:
 
-    * a decoded map (the parser successfully `Jason.decode/1`d the
-      arguments JSON), in which case `tool_args_hash` is computed over
-      `Jason.encode!(tool_args)`; OR
+    * a decoded map (the parser decoded the arguments JSON), optionally
+      accompanied by `:raw_json` carrying the exact raw provider wire bytes;
+      `tool_args_hash` is computed over RFC 8785 canonical bytes (with a
+      non-raising fallback to `:raw_json` on duplicate keys, oversized, or
+      uncanonicalizable payloads); OR
     * the `:too_large` sentinel atom, in which case the caller MUST also
       supply `:raw_json` carrying the original argument bytes — the hash
       is computed over those raw bytes per I-001.
@@ -97,7 +107,8 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
           required(:provider_event_span) => provider_span(),
           optional(:parallel_index) => non_neg_integer() | nil,
           optional(:extracted_at) => DateTime.t(),
-          optional(:raw_json) => binary()
+          optional(:raw_json) => binary(),
+          optional(:max_canonicalize_bytes) => pos_integer()
         }
 
   @doc """
@@ -128,15 +139,14 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
       iex> byte_size(intent.tool_args_hash)
       32
   """
-  @spec new(new_input()) :: {:ok, t()} | {:error, atom()}
+  @spec new(new_input()) :: {:ok, t()} | {:error, term()}
   def new(input) when is_map(input) do
     with {:ok, call_id} <- fetch_required(input, :call_id, &is_binary/1),
          {:ok, tool_name} <- fetch_required(input, :tool_name, &is_binary/1),
          {:ok, span} <- fetch_required(input, :provider_event_span, &valid_span?/1),
-         {:ok, canonical_bytes} <- canonicalize_args(input) do
+         {:ok, hash_input, size, raw_json} <- canonicalize_args(input) do
       args = Map.fetch!(input, :tool_args)
-      hash = :crypto.hash(:sha256, canonical_bytes)
-      size = byte_size(canonical_bytes)
+      hash = :crypto.hash(:sha256, hash_input)
       parallel_index = Map.get(input, :parallel_index)
       extracted_at = Map.get_lazy(input, :extracted_at, fn -> DateTime.utc_now() end)
 
@@ -147,6 +157,7 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
          tool_args: args,
          tool_args_hash: hash,
          tool_args_size_bytes: size,
+         raw_json: raw_json,
          parallel_index: parallel_index,
          provider_event_span: span,
          extracted_at: extracted_at
@@ -175,17 +186,45 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
 
   defp valid_span?(_), do: false
 
-  # I-001: when tool_args is a decoded map, hash Jason.encode!(map).
-  # When :too_large, hash the original raw JSON bytes (NOT Jason.encode!(:too_large)).
+  # I-001:
+  #   * When `:too_large`, hash the exact raw wire bytes verbatim (never encode
+  #     the sentinel atom).
+  #   * When `tool_args` is a decoded map and `:raw_json` is present, preserve
+  #     the exact raw wire bytes in `:raw_json` and canonicalize them via strict
+  #     RFC 8785 (JCS); on duplicate keys, non-JSON, oversized, or otherwise
+  #     uncanonicalizable payloads, fall back without raising to hashing the
+  #     exact raw wire bytes.
+  #   * When `tool_args` is a decoded map without `:raw_json`, encode via
+  #     RFC 8785 without raising.
   defp canonicalize_args(%{tool_args: :too_large} = input) do
     case Map.fetch(input, :raw_json) do
-      {:ok, raw} when is_binary(raw) and byte_size(raw) > 0 -> {:ok, raw}
-      _ -> {:error, {:missing, :raw_json}}
+      {:ok, raw} when is_binary(raw) and byte_size(raw) > 0 ->
+        {:ok, raw, byte_size(raw), raw}
+
+      _ ->
+        {:error, {:missing, :raw_json}}
+    end
+  end
+
+  defp canonicalize_args(%{tool_args: args, raw_json: raw} = input)
+       when is_map(args) and is_binary(raw) and byte_size(raw) > 0 do
+    opts =
+      case Map.get(input, :max_canonicalize_bytes) do
+        n when is_integer(n) and n > 0 -> [max_bytes: n]
+        _ -> []
+      end
+
+    case Rfc8785.canonicalize_json(raw, opts) do
+      {:ok, canonical_bytes} -> {:ok, canonical_bytes, byte_size(raw), raw}
+      {:error, _reason} -> {:ok, raw, byte_size(raw), raw}
     end
   end
 
   defp canonicalize_args(%{tool_args: args}) when is_map(args) do
-    {:ok, Jason.encode!(args)}
+    case Rfc8785.encode(args) do
+      {:ok, canonical_bytes} -> {:ok, canonical_bytes, byte_size(canonical_bytes), nil}
+      {:error, _reason} -> {:error, {:invalid, :tool_args}}
+    end
   end
 
   defp canonicalize_args(_), do: {:error, {:invalid, :tool_args}}

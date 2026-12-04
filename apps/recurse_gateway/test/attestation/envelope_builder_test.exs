@@ -222,7 +222,7 @@ defmodule Recurse.Gateway.Attestation.EnvelopeBuilderTest do
       assert {:ok, %{payload: predicate_bytes}} = Dsse.decode(dsse)
 
       # The payload bytes round-trip to the signed predicate map.
-      assert {:ok, predicate_map} = Jason.decode(predicate_bytes)
+      assert {:ok, predicate_map} = JSON.decode(predicate_bytes)
 
       assert predicate_map["envelope_version"] == "1.0"
       assert predicate_map["event_kind"] == "llm_call"
@@ -435,12 +435,12 @@ defmodule Recurse.Gateway.Attestation.EnvelopeBuilderTest do
   # -------------------------------------------------------------------------
 
   defp expected_payload_hash(request_bytes, response_bytes) do
-    {:ok, req_term} = Jason.decode(request_bytes)
-    {:ok, resp_term} = Jason.decode(response_bytes)
+    {:ok, req_term} = JSON.decode(request_bytes)
+    {:ok, resp_term} = JSON.decode(response_bytes)
     canon_req_bytes = Jcs.encode(req_term)
     canon_resp_bytes = Jcs.encode(resp_term)
-    {:ok, canon_req_term} = Jason.decode(canon_req_bytes)
-    {:ok, canon_resp_term} = Jason.decode(canon_resp_bytes)
+    {:ok, canon_req_term} = JSON.decode(canon_req_bytes)
+    {:ok, canon_resp_term} = JSON.decode(canon_resp_bytes)
     combined = Jcs.encode(%{"request" => canon_req_term, "response" => canon_resp_term})
     :crypto.hash(:sha256, combined)
   end
