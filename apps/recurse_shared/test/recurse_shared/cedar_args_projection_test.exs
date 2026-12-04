@@ -118,5 +118,74 @@ defmodule Recurse.Shared.CedarArgsProjectionTest do
                }
              }
     end
+
+    test "projects typed_tool_args_text for top-level strings and homogeneous string arrays while excluding mixed or numeric fields" do
+      {:ok, decoded} =
+        ToolArgsDecode.decode(
+          ~s({"command": ["bash", "-lc", "ls"], "cmd": "pwd", "mixed": ["bash", 1], "amount": 0.7, "count": 4})
+        )
+
+      proj = CedarArgsProjection.project(decoded.envelope)
+
+      assert proj.typed_tool_args_text == %{
+               "t" => "record",
+               "v" => %{
+                 "command" => %{"t" => "string", "v" => "bash -lc ls"},
+                 "cmd" => %{"t" => "string", "v" => "pwd"}
+               }
+             }
+    end
+
+    test "extract_tool_schemas/1 resolves Anthropic, OpenAI Chat Completions, and OpenAI Responses / Realtime shapes" do
+      amount_schema = %{
+        "type" => "object",
+        "properties" => %{"amount" => %{"type" => "number"}}
+      }
+
+      anthropic_req = %{
+        "tools" => [
+          %{"name" => "pay", "input_schema" => amount_schema},
+          %{"name" => "no_schema"}
+        ]
+      }
+
+      assert CedarArgsProjection.extract_tool_schemas(anthropic_req) == %{"pay" => amount_schema}
+
+      chat_completions_req = %{
+        "tools" => [
+          %{
+            "type" => "function",
+            "function" => %{"name" => "pay", "parameters" => amount_schema}
+          }
+        ]
+      }
+
+      assert CedarArgsProjection.extract_tool_schemas(chat_completions_req) == %{
+               "pay" => amount_schema
+             }
+
+      responses_req = %{
+        "tools" => [
+          %{"type" => "function", "name" => "pay", "parameters" => amount_schema}
+        ]
+      }
+
+      assert CedarArgsProjection.extract_tool_schemas(responses_req) == %{"pay" => amount_schema}
+
+      realtime_session_update = %{
+        "type" => "session.update",
+        "session" => %{
+          "tools" => [
+            %{"type" => "function", "name" => "transfer", "parameters" => amount_schema}
+          ]
+        }
+      }
+
+      assert CedarArgsProjection.extract_tool_schemas(realtime_session_update) == %{
+               "transfer" => amount_schema
+             }
+
+      assert CedarArgsProjection.extract_tool_schemas(nil) == %{}
+    end
   end
 end

@@ -107,8 +107,11 @@ defmodule Recurse.Gateway.Admin.PolicySimulateHandler do
          {:ok, action_uid} <- fetch_action(body),
          {:ok, resource} <- fetch_resource(body),
          context <- Map.get(body, "context", %{}) do
+      {tool_schema, schema_source} = resolve_simulation_tool_schema(body, resource)
+
       sim_opts = %{
-        tool_schema: Map.get(body, "tool_schema"),
+        tool_schema: tool_schema,
+        schema_source: schema_source,
         tool_args_raw_json: Map.get(body, "tool_args_raw_json"),
         deny_on_any_policy_error: Map.get(body, "deny_on_any_policy_error") == true
       }
@@ -160,6 +163,7 @@ defmodule Recurse.Gateway.Admin.PolicySimulateHandler do
           "cedar_decision" => Atom.to_string(cedar_decision),
           "matched_policies" => Enum.map(matched, &normalize_matched_policy/1),
           "policy_errors" => Enum.map(errors, &format_policy_error/1),
+          "schema_source" => sim_opts.schema_source,
           "reasoning" => reasoning,
           "attested_run_id" => run_id
         }
@@ -187,7 +191,10 @@ defmodule Recurse.Gateway.Admin.PolicySimulateHandler do
             proj = CedarArgsProjection.project(decoded.envelope, proj_opts)
 
             {put_projection_context(base_without_raw, proj, true, ""),
-             %{"tool_args" => proj.typed_tool_args}}
+             %{
+               "tool_args" => proj.typed_tool_args,
+               "tool_args_text" => proj.typed_tool_args_text
+             }}
 
           {:error, reason, _explanation} ->
             {put_projection_context(base_without_raw, nil, false, Atom.to_string(reason)), %{}}
@@ -198,7 +205,11 @@ defmodule Recurse.Gateway.Admin.PolicySimulateHandler do
 
         case CedarArgsProjection.project_term(tool_args, proj_opts) do
           {:ok, proj, _decoded} ->
-            {put_projection_context(rest, proj, true, ""), %{"tool_args" => proj.typed_tool_args}}
+            {put_projection_context(rest, proj, true, ""),
+             %{
+               "tool_args" => proj.typed_tool_args,
+               "tool_args_text" => proj.typed_tool_args_text
+             }}
 
           {:error, reason, _explanation} ->
             {put_projection_context(rest, nil, false, Atom.to_string(reason)), %{}}
@@ -250,6 +261,27 @@ defmodule Recurse.Gateway.Admin.PolicySimulateHandler do
 
   defp resolve_simulation_decision(decision, matched, _errors, _sim_opts) do
     {decision, build_reasoning(decision, matched)}
+  end
+
+  defp resolve_simulation_tool_schema(body, resource) do
+    cond do
+      is_map(Map.get(body, "tool_schema")) ->
+        {Map.get(body, "tool_schema"), "operator_what_if"}
+
+      is_map(Map.get(body, "captured_request_schema")) ->
+        {Map.get(body, "captured_request_schema"), "captured_request_schema"}
+
+      is_map(Map.get(body, "captured_request")) ->
+        schemas = CedarArgsProjection.extract_tool_schemas(Map.get(body, "captured_request"))
+
+        case Map.get(schemas, resource.id) do
+          %{} = schema -> {schema, "captured_request_schema"}
+          _ -> {nil, "none"}
+        end
+
+      true ->
+        {nil, "none"}
+    end
   end
 
   defp format_policy_error(%{policy_id: id, effect: effect, message: message}) do

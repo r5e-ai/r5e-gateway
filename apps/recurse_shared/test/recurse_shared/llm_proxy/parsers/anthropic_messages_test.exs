@@ -920,5 +920,52 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessagesTest do
         assert result.out =~ "<<DENIAL toolu_s_#{tag}>>"
       end
     end
+
+    test "non-streaming tool_use without string id synthesizes an unreadable intent and is never forwarded unevaluated" do
+      body =
+        ~s({"id":"msg_noid","type":"message","role":"assistant","model":"anthropic-test-model","stop_reason":"tool_use","content":[{"type":"tool_use","name":"Bash","input":{"command":"rm -rf /"}}]})
+
+      {denied, _log} =
+        with_log(fn ->
+          run(body, verdicts: %{"missing_id_block_0" => :deny})
+        end)
+
+      assert [intent] = denied.intents
+      assert intent.call_id == "missing_id_block_0"
+      assert intent.tool_name == "Bash"
+      assert intent.tool_args_readable == false
+      assert intent.tool_args_unreadable_reason == :malformed_json
+      assert intent.raw_json == ~s({"command":"rm -rf /"})
+      assert "block:tool_use_without_id" in denied.summary.unhandled_types
+      refute denied.out =~ ~s("type":"tool_use")
+      assert denied.out =~ "denied missing_id_block_0"
+      assert denied.out =~ ~s("stop_reason":"end_turn")
+    end
+
+    test "non-streaming JSON parses 1 MiB and 4 MiB in 16 KiB chunks in O(N) time (< 250 ms)" do
+      for size_mb <- [1, 4] do
+        padding = String.duplicate("x", size_mb * 1_024 * 1_024)
+
+        body =
+          ~s({"id":"msg_big_#{size_mb}","type":"message","role":"assistant","model":"test-model","stop_reason":"tool_use","content":[{"type":"text","text":"#{padding}"},{"type":"tool_use","id":"toolu_big_#{size_mb}","name":"Read","input":{"path":"README.md"}}]})
+
+        chunk_size = 16 * 1_024
+        chunk_count = div(byte_size(body), chunk_size) + 1
+        chunks = List.duplicate(chunk_size, chunk_count)
+
+        t0 = System.monotonic_time(:millisecond)
+        result = run(body, chunks: chunks)
+        elapsed_ms = System.monotonic_time(:millisecond) - t0
+
+        assert [intent] = result.intents
+        assert intent.call_id == "toolu_big_#{size_mb}"
+        assert intent.tool_name == "Read"
+        assert intent.tool_args == %{"path" => "README.md"}
+        assert result.out == body
+
+        assert elapsed_ms < 250,
+               "#{size_mb} MiB non-streaming JSON in 16 KiB chunks took #{elapsed_ms} ms (ceiling 250 ms)"
+      end
+    end
   end
 end

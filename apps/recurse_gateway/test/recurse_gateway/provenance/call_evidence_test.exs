@@ -11,6 +11,8 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
 
   alias Ecto.Adapters.SQL.Sandbox
   alias Recurse.Gateway.LlmProxy.AttestationEmitter
+  alias Recurse.Gateway.LlmProxy.CedarToolUseGate
+  alias Recurse.Gateway.LlmProxy.CedarToolUseGate.DecisionCache
   alias Recurse.Gateway.PolicyBundleRef
   alias Recurse.Gateway.Provenance.{Runtime, Signer}
   alias Recurse.Provenance.{Envelope, Export, Key, Ref}
@@ -176,9 +178,9 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
     assert {:ok, "the prompt"} = Store.get_blob(Repo, Ref.bytes("the prompt"))
   end
 
-  test "preserves exact raw wire bytes and decoded r5e.args-decode/v1 envelope with honest inputRefs",
+  test "preserves exact raw wire bytes and decoded r5e.args-decode/v1 envelope with honest inputRefs for :cedar, :cache, and :error paths",
        %{info: info} do
-    raw_wire = ~s({  "temperature" : 0.70 ,  "path" : "README.md"  })
+    raw_wire = ~s({  "temperature" : 0.70 ,  "path" : "README.md" , "note" : null })
 
     {:ok, read_intent} =
       ToolUseIntent.new(%{
@@ -188,35 +190,127 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
         provider_event_span: %{start_byte_offset: 0, end_byte_offset: 100, event_indices: [0]}
       })
 
-    assert {:ok, _call_ref} =
-             AttestationEmitter.emit_call_attestation(call_state([{read_intent, {:allow}}]))
+    cache_name = :"CallEvidenceCache_#{System.unique_integer([:positive])}"
+    cache_table = DecisionCache.default_table_name(cache_name)
+    start_supervised!({DecisionCache, name: cache_name, table_name: cache_table})
+    cache_opts = [name: cache_name, table_name: cache_table]
 
-    [_model_call, tool_call, _response] = stream_records(info)
-    body = tool_call.evidence["body"]
-    details = body["details"]
+    b = bundle()
+
+    gate_ctx = %{
+      principal: %{
+        id: "alice@example.test",
+        kind: :obo_human,
+        chatgpt_account_id: nil,
+        claims: %{}
+      },
+      model: "anthropic-test-model",
+      tenant: "01TENANT",
+      session_id: "session-1",
+      prompt_hash: :crypto.hash(:sha256, "the prompt"),
+      response_so_far_hash: <<0::256>>,
+      estimated_completion_tokens: 20,
+      cedar_bundle_hash: b.canonical_hash,
+      upstream_domain: "api.anthropic.com",
+      transport: :https_sse,
+      started_at: ~U[2026-11-09 12:00:00.000000Z],
+      bundle: b,
+      cache: cache_opts
+    }
+
+    # 1. Live :cedar evaluation
+    {cedar_decision, cedar_meta} = CedarToolUseGate.evaluate_with_meta(read_intent, gate_ctx)
+    assert cedar_decision == {:allow}
+    assert cedar_meta.evaluation_source == :cedar
+    assert cedar_meta.args_inlined == true
+
+    # Wait for cache cast, then 2. :cache evaluation
+    Process.sleep(20)
+    {cache_decision, cache_meta} = CedarToolUseGate.evaluate_with_meta(read_intent, gate_ctx)
+    assert cache_decision == {:allow}
+    assert cache_meta.evaluation_source == :cache
+    assert cache_meta.cache_hit == true
+    assert cache_meta.args_inlined == true
+    cache_meta = Map.put(cache_meta, :cached_from_decision_ref, "evidence:sha256:orig")
+
+    # 3. Pre-Cedar :error evaluation (small readable args, but Cedar never evaluated them!)
+    error_meta = %{
+      evaluation_source: :error,
+      args_inlined: false,
+      args_readable: true,
+      cache_hit: false,
+      cedar_decision: nil,
+      effective_disposition: :error,
+      errored_forbid_policies: [],
+      args_uncomparable_paths: [],
+      args_null_paths: []
+    }
+
+    error_payload = %{
+      rule_id: "policy_evaluation_error",
+      reason: "policy evaluation error: :cedar_eval_error",
+      suggested_alternative: nil
+    }
+
+    assert {:ok, _call_ref} =
+             AttestationEmitter.emit_call_attestation(
+               call_state([
+                 {read_intent, cedar_decision, cedar_meta},
+                 {read_intent, cache_decision, cache_meta},
+                 {read_intent, {:deny, error_payload}, error_meta}
+               ])
+             )
+
+    [_model_call, tc_cedar, tc_cache, tc_error, _response] = stream_records(info)
 
     raw_ref = Ref.bytes(raw_wire)
     decoded_ref = Ref.bytes(read_intent.decoded_canonical_bytes)
 
-    assert body["contentRef"] == raw_ref
-    assert body["size"] == byte_size(raw_wire)
-    assert details["argsDecodeProfile"] == "r5e.args-decode/v1"
-    assert details["argsReadable"] == true
-    assert details["argsInlined"] == true
-    assert details["decodedArgsRef"] == decoded_ref
-    refute Map.has_key?(details, "argsUnreadableReason")
-
-    assert body["policy"]["inputRefs"] == [raw_ref, decoded_ref]
+    # :cedar path
+    cedar_body = tc_cedar.evidence["body"]
+    cedar_details = cedar_body["details"]
+    assert cedar_body["contentRef"] == raw_ref
+    assert cedar_body["size"] == byte_size(raw_wire)
+    assert cedar_details["argsDecodeProfile"] == "r5e.args-decode/v1"
+    assert cedar_details["argsReadable"] == true
+    assert cedar_details["argsInlined"] == true
+    assert cedar_details["rawBytesSource"] == "wire_bytes"
+    assert cedar_details["policyEvaluationSource"] == "cedar"
+    assert cedar_details["argsNullPaths"] == "/note"
+    assert cedar_details["decodedArgsRef"] == decoded_ref
+    refute Map.has_key?(cedar_details, "argsUnreadableReason")
+    refute Map.has_key?(cedar_details, "argsUncomparablePaths")
+    assert cedar_body["policy"]["inputRefs"] == [raw_ref, decoded_ref]
     assert {:ok, ^raw_wire} = Store.get_blob(Repo, raw_ref)
     assert {:ok, decoded_blob} = Store.get_blob(Repo, decoded_ref)
     assert decoded_blob == read_intent.decoded_canonical_bytes
+
+    # :cache path
+    cache_body = tc_cache.evidence["body"]
+    cache_details = cache_body["details"]
+    assert cache_details["policyEvaluationSource"] == "cache"
+    assert cache_details["cacheHit"] == true
+    assert cache_details["cachedFromDecisionRef"] == "evidence:sha256:orig"
+    assert cache_details["argsInlined"] == true
+    assert cache_body["policy"]["inputRefs"] == [raw_ref, decoded_ref]
+
+    # :error path: MUST NOT include decodedArgsRef in policy.inputRefs,
+    # yet MUST still hold attachment:args_decoded for inspection!
+    error_body = tc_error.evidence["body"]
+    error_details = error_body["details"]
+    assert error_body["policy"]["outcome"] == "error"
+    assert error_details["policyEvaluationSource"] == "error"
+    assert error_details["argsInlined"] == false
+    assert error_details["decodedArgsRef"] == decoded_ref
+    assert error_body["policy"]["inputRefs"] == [raw_ref]
+    assert {:ok, ^decoded_blob} = Store.get_blob(Repo, decoded_ref)
   end
 
-  test "above inline threshold: records decodedArgsRef in details without overstating policy.inputRefs",
+  test "above inline threshold: records decodedArgsRef in details without overstating policy.inputRefs, and surfaces reconstructed_from_map and argsUncomparablePaths",
        %{info: info} do
     raw_wire = ~s({"path":"README.md","note":"#{String.duplicate("a", 128)}"})
 
-    {:ok, intent} =
+    {:ok, large_intent} =
       ToolUseIntent.new(%{
         call_id: "call-above-threshold",
         tool_name: "Read",
@@ -224,23 +318,72 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
         provider_event_span: %{start_byte_offset: 0, end_byte_offset: 200, event_indices: [0]}
       })
 
+    {:ok, reconstructed_intent} =
+      ToolUseIntent.new(%{
+        call_id: "call-reconstructed",
+        tool_name: "pay",
+        tool_args: %{"amount" => 500.00001},
+        provider_event_span: %{start_byte_offset: 0, end_byte_offset: 50, event_indices: [1]}
+      })
+
+    b = bundle()
+
+    base_ctx = %{
+      principal: %{
+        id: "alice@example.test",
+        kind: :obo_human,
+        chatgpt_account_id: nil,
+        claims: %{}
+      },
+      model: "anthropic-test-model",
+      tenant: "01TENANT",
+      session_id: "session-1",
+      prompt_hash: :crypto.hash(:sha256, "the prompt"),
+      response_so_far_hash: <<0::256>>,
+      estimated_completion_tokens: 20,
+      cedar_bundle_hash: b.canonical_hash,
+      upstream_domain: "api.anthropic.com",
+      transport: :https_sse,
+      started_at: ~U[2026-11-09 12:00:00.000000Z],
+      bundle: b
+    }
+
+    {d1, meta1} =
+      CedarToolUseGate.evaluate_with_meta(
+        large_intent,
+        Map.put(base_ctx, :args_inline_threshold_bytes, 32)
+      )
+
+    {d2, meta2} = CedarToolUseGate.evaluate_with_meta(reconstructed_intent, base_ctx)
+
     assert {:ok, _call_ref} =
              AttestationEmitter.emit_call_attestation(
-               call_state([{intent, {:allow}}], %{args_inline_threshold_bytes: 32})
+               call_state([
+                 {large_intent, d1, meta1},
+                 {reconstructed_intent, d2, meta2}
+               ])
              )
 
-    [_model_call, tool_call, _response] = stream_records(info)
-    body = tool_call.evidence["body"]
+    [_model_call, tc_large, tc_reconstructed, _response] = stream_records(info)
+    body = tc_large.evidence["body"]
     details = body["details"]
 
     raw_ref = Ref.bytes(raw_wire)
-    decoded_ref = Ref.bytes(intent.decoded_canonical_bytes)
+    decoded_ref = Ref.bytes(large_intent.decoded_canonical_bytes)
 
     assert details["argsReadable"] == true
     assert details["argsInlined"] == false
+    assert details["policyEvaluationSource"] == "cedar"
+    assert details["rawBytesSource"] == "wire_bytes"
     assert details["decodedArgsRef"] == decoded_ref
     # Decoded args were NOT supplied to the evaluator, so inputRefs MUST NOT claim decodedArgsRef!
     assert body["policy"]["inputRefs"] == [raw_ref]
+
+    rec_details = tc_reconstructed.evidence["body"]["details"]
+    assert rec_details["rawBytesSource"] == "reconstructed_from_map"
+    assert rec_details["argsUncomparablePaths"] == "/amount"
+    assert rec_details["policyEvaluationSource"] == "cedar"
+    assert rec_details["argsInlined"] == true
   end
 
   test "unreadable tool args and errored-forbid withholding record full provenance details", %{

@@ -6,13 +6,15 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
   (`Recurse.Shared.ToolArgsDecode`):
 
     * I-001 — Two fingerprints + exact raw bytes:
-      - `raw_args_hash` is the digest of the exact raw provider wire bytes
-        preserved verbatim in `raw_json`.
-      - `decoded_args_hash` is the digest of
+      - `raw_args_hash` is the digest of the exact raw bytes preserved verbatim
+        in `raw_json`.
+      - `tool_args_hash` ALWAYS equals `raw_args_hash` (strictly raw bytes —
+        never overloaded with `decoded_args_hash`).
+      - `decoded_args_hash` is the separate digest of
         `RecurseVerify.Canonical.encode(decoded_envelope)` when
         `tool_args_readable == true`, and `nil` when `tool_args_readable == false`.
-      - `tool_args_hash` equals `decoded_args_hash` when readable and
-        `raw_args_hash` when unreadable or `:too_large`.
+      - `raw_bytes_source` explicitly distinguishes `:wire_bytes`,
+        `:reconstructed_from_map`, and `:synthetic_wrapper`.
       - Unreadable wire inputs ALWAYS construct a `ToolUseIntent` with
         `tool_args_readable: false`, a stable `tool_args_unreadable_reason`, and
         a plain-language `tool_args_unreadable_explanation`.
@@ -54,7 +56,10 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
 
       assert byte_size(intent.tool_args_hash) == 32
       assert byte_size(intent.raw_args_hash) == 32
-      assert intent.decoded_args_hash == intent.tool_args_hash
+      assert byte_size(intent.decoded_args_hash) == 32
+      assert intent.tool_args_hash == intent.raw_args_hash
+      refute intent.tool_args_hash == intent.decoded_args_hash
+      assert intent.raw_bytes_source == :reconstructed_from_map
       assert intent.decoded_envelope["profile"] == "r5e.args-decode/v1"
       assert intent.tool_args_size_bytes > 0
       assert %DateTime{} = intent.extracted_at
@@ -105,7 +110,9 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
       {:ok, expected} = ToolArgsDecode.decode_term(args)
       assert intent.tool_args_readable == true
       assert intent.decoded_args_hash == expected.decoded_hash
-      assert intent.tool_args_hash == expected.decoded_hash
+      assert intent.tool_args_hash == intent.raw_args_hash
+      refute intent.tool_args_hash == intent.decoded_args_hash
+      assert intent.raw_bytes_source == :reconstructed_from_map
       assert intent.decoded_canonical_bytes == expected.canonical_bytes
       assert is_binary(intent.raw_json)
       assert intent.raw_args_hash == ToolArgsDecode.hash_bytes(intent.raw_json)
@@ -198,7 +205,12 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
         assert from_asc.decoded_args_hash == from_desc.decoded_args_hash, "drifted for n=#{n}"
         assert from_asc.raw_json == raw_asc
         assert from_desc.raw_json == raw_desc
+        assert from_asc.tool_args_hash == from_asc.raw_args_hash
+        assert from_desc.tool_args_hash == from_desc.raw_args_hash
+        assert from_asc.raw_bytes_source == :wire_bytes
+        assert from_map.raw_bytes_source == :reconstructed_from_map
         refute from_asc.raw_args_hash == from_desc.raw_args_hash
+        refute from_asc.tool_args_hash == from_desc.tool_args_hash
       end
     end
 
@@ -227,8 +239,13 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
       assert i1.decoded_args_hash == i2.decoded_args_hash
       assert i1.raw_json == raw_compact
       assert i2.raw_json == raw_pretty
+      assert i1.raw_bytes_source == :wire_bytes
+      assert i2.raw_bytes_source == :wire_bytes
+      assert i1.tool_args_hash == i1.raw_args_hash
+      assert i2.tool_args_hash == i2.raw_args_hash
       assert i2.tool_args_size_bytes == byte_size(raw_pretty)
       refute i1.raw_args_hash == i2.raw_args_hash
+      refute i1.tool_args_hash == i2.tool_args_hash
     end
 
     test "normalizes equivalent decimals and distinguishes numeric 0.7 from string \"7e-1\"" do

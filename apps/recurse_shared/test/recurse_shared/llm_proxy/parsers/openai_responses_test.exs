@@ -346,6 +346,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesTest do
       assert intent.call_id == "call_9"
       assert intent.tool_name == "shell"
       assert intent.tool_args == %{"input" => "rm -rf /etc"}
+      assert intent.raw_bytes_source == :synthetic_wrapper
     end
   end
 

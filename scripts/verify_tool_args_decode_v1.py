@@ -344,16 +344,6 @@ class _Parser:
         if lexeme_len > self.max_number_chars:
             raise DecodeError("number_out_of_bounds", "number exceeds max_number_chars")
 
-        if has_exp:
-            exp_trimmed = exp_digits.lstrip("0") or "0"
-            if len(exp_trimmed) > 5:
-                raise DecodeError("number_out_of_bounds", "exponent out of bounds")
-            raw_exp = int(exp_trimmed)
-            if exp_neg:
-                raw_exp = -raw_exp
-            if raw_exp < MIN_EXPONENT or raw_exp > MAX_EXPONENT:
-                raise DecodeError("number_out_of_bounds", "exponent out of bounds")
-
         all_digits = int_digits + frac_digits
         stripped_leading = all_digits.lstrip("0")
         if not stripped_leading:
@@ -363,6 +353,14 @@ class _Parser:
         trailing_zeros = len(stripped_leading) - len(sig_digits)
         if len(sig_digits) > self.max_significant_digits:
             raise DecodeError("number_out_of_bounds", "significant digits exceed limit")
+
+        if has_exp:
+            exp_trimmed = exp_digits.lstrip("0") or "0"
+            if len(exp_trimmed) > 5:
+                raise DecodeError("number_out_of_bounds", "exponent out of bounds")
+            raw_exp = int(exp_trimmed)
+            if exp_neg:
+                raw_exp = -raw_exp
 
         norm_exp = raw_exp - len(frac_digits) + trailing_zeros
         if norm_exp < MIN_EXPONENT or norm_exp > MAX_EXPONENT:

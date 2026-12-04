@@ -1067,7 +1067,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponses do
         %{raw_json: raw}
 
       true ->
-        %{tool_args: %{"input" => raw}}
+        %{tool_args: %{"input" => raw}, raw_bytes_source: :synthetic_wrapper}
     end
   end
 

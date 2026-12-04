@@ -32,7 +32,9 @@ defmodule Recurse.Gateway.LlmProxy.AttestationEmitter do
   Mirrors the `intents_seen` accumulator on `StreamingProxy` /
   `WebSocketBridge` state.
   """
-  @type intent_decision :: {ToolUseIntent.t(), gate_decision()}
+  @type intent_decision ::
+          {ToolUseIntent.t(), gate_decision()}
+          | {ToolUseIntent.t(), gate_decision(), map()}
 
   @typedoc """
   Cedar gate decisions per `Recurse.Gateway.LlmProxy.CedarToolUseGate`.

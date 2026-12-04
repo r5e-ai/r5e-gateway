@@ -223,6 +223,10 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxyAnthropicS4Test do
     tool_body = EvidenceCapture.body(tool)
     assert tool_body["callId"] == @bash_call_id
     assert tool_body["policy"]["policyRef"] == policy_ref()
+    assert tool_body["details"]["policyEvaluationSource"] == "cedar"
+    assert tool_body["details"]["argsInlined"] == true
+    assert tool_body["details"]["rawBytesSource"] == "wire_bytes"
+    assert tool_body["details"]["decodedArgsRef"] in tool_body["policy"]["inputRefs"]
     refute Map.has_key?(tool_body, "result")
 
     {:ok, arguments} =
@@ -377,6 +381,11 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxyAnthropicS4Test do
     tool_body = EvidenceCapture.body(tool)
     assert tool_body["callId"] == @bash_call_id
     assert tool_body["result"]["outcome"] == "denied"
+    assert tool_body["policy"]["outcome"] == "error"
+    assert tool_body["details"]["policyEvaluationSource"] == "error"
+    assert tool_body["details"]["argsInlined"] == false
+    assert is_binary(tool_body["details"]["decodedArgsRef"])
+    assert tool_body["policy"]["inputRefs"] == [tool_body["contentRef"]]
   end
 
   test "parallel: deny the Read (index 1), allow the Bash (index 2) — indices stay contiguous",
@@ -528,5 +537,85 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxyAnthropicS4Test do
     assert row.sample_redacted == "keys=latency_ms,secret,type"
     refute row.sample_redacted =~ "S\""
     assert ParserDrift.new_since_boot() == 1
+  end
+
+  test "resolves declared Anthropic tools[*].input_schema on live calls so integer amount 500 projects as Cedar Decimal",
+       %{upstream: upstream, capture: capture} do
+    decimal_bundle = ~S"""
+    permit (
+      principal,
+      action == Action::"invoke_tool",
+      resource == ToolUse::"pay"
+    ) when {
+      context has tool_args
+      && context.tool_args has amount
+      && context.tool_args.amount.lessThanOrEqual(decimal("500.5"))
+    };
+    """
+
+    hash = Recurse.Cedar.canonical_hash(decimal_bundle)
+
+    Active.update(%Active{
+      source: :filesystem,
+      source_ref: "s4-schema-decimal",
+      loaded_at: DateTime.utc_now(),
+      bundle: %PolicyBundleRef{
+        bundle_id: Base.encode16(hash, case: :lower),
+        canonical_hash: hash,
+        loaded_at: DateTime.utc_now(),
+        evaluator_handle: decimal_bundle,
+        bundle_bytes: decimal_bundle
+      }
+    })
+
+    request =
+      JSON.encode!(%{
+        "model" => "anthropic-test-model",
+        "max_tokens" => 64,
+        "tools" => [
+          %{
+            "name" => "pay",
+            "description" => "Initiate payment",
+            "input_schema" => %{
+              "type" => "object",
+              "properties" => %{"amount" => %{"type" => "number"}}
+            }
+          }
+        ],
+        "messages" => [%{"role" => "user", "content" => "pay 500"}]
+      })
+
+    response =
+      JSON.encode!(%{
+        "id" => "msg_pay_500",
+        "type" => "message",
+        "role" => "assistant",
+        "model" => "anthropic-test-model",
+        "stop_reason" => "tool_use",
+        "usage" => %{"input_tokens" => 10, "output_tokens" => 15},
+        "content" => [
+          %{
+            "type" => "tool_use",
+            "id" => "toolu_pay_500",
+            "name" => "pay",
+            "input" => %{"amount" => 500}
+          }
+        ]
+      })
+
+    MockHttpUpstream.expect(upstream, fn conn ->
+      conn
+      |> Plug.Conn.put_resp_header("content-type", "application/json")
+      |> Plug.Conn.send_resp(200, response)
+    end)
+
+    result = proxy(request_conn(request), upstream)
+    assert result.status == 200
+    assert resp_body(result) == response
+
+    %{tools: [{"pay", "allow", tool}]} = recorded(capture)
+    tool_body = EvidenceCapture.body(tool)
+    assert tool_body["details"]["policyEvaluationSource"] == "cedar"
+    assert tool_body["details"]["argsInlined"] == true
   end
 end

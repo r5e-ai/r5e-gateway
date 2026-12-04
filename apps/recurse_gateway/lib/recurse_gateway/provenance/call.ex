@@ -32,7 +32,6 @@ defmodule Recurse.Gateway.Provenance.Call do
   """
 
   alias Recurse.Gateway.LlmProxy.AttestationEmitter
-  alias Recurse.Gateway.LlmProxy.CedarToolUseGate
   alias Recurse.Gateway.LlmProxy.PayloadCapture
   alias Recurse.Gateway.PolicyBundleRef
   alias Recurse.Gateway.Provenance.{Runtime, ToolResults}
@@ -69,8 +68,13 @@ defmodule Recurse.Gateway.Provenance.Call do
   end
 
   defp tool_calls(pipeline, call_state, common, call_ref) do
-    Enum.reduce_while(call_state.intents, :ok, fn {intent, decision}, :ok ->
-      case Pipeline.capture(pipeline, tool_call(call_state, common, call_ref, intent, decision)) do
+    Enum.reduce_while(call_state.intents, :ok, fn entry, :ok ->
+      {intent, decision, gate_meta} = unpack_intent_entry(entry)
+
+      case Pipeline.capture(
+             pipeline,
+             tool_call(call_state, common, call_ref, intent, decision, gate_meta)
+           ) do
         {:ok, receipt} ->
           # So the result, when the client sends it back, can name this
           # record. A call the gate denied was never run and has none.
@@ -84,6 +88,12 @@ defmodule Recurse.Gateway.Provenance.Call do
       end
     end)
   end
+
+  defp unpack_intent_entry({intent, decision, gate_meta}) when is_map(gate_meta),
+    do: {intent, decision, gate_meta}
+
+  defp unpack_intent_entry({intent, decision}),
+    do: {intent, decision, nil}
 
   # A result is recorded only when the call it answers was recorded here
   # for the same caller presenting the same credential, and only from a
@@ -177,20 +187,18 @@ defmodule Recurse.Gateway.Provenance.Call do
     })
   end
 
-  defp tool_call(call_state, common, call_ref, %ToolUseIntent{} = intent, decision) do
-    threshold =
-      Map.get(
-        call_state,
-        :args_inline_threshold_bytes,
-        CedarToolUseGate.default_args_inline_threshold_bytes()
-      )
-
-    args_inlined? = CedarToolUseGate.should_inline_args?(intent, threshold)
+  defp tool_call(call_state, common, call_ref, %ToolUseIntent{} = intent, decision, gate_meta) do
+    evaluation_source = resolve_evaluation_source(gate_meta, decision)
+    args_inlined? = resolve_args_inlined(gate_meta, evaluation_source)
+    args_readable? = resolve_args_readable(gate_meta, intent)
     {args_ref, decoded_ref, attachments, held?, args_size} = arguments(intent)
 
+    # Record decodedArgsRef in `policy.inputRefs` ONLY when Cedar (live or
+    # cached) actually evaluated inlined decoded args — never on pre-Cedar
+    # errors or non-inlined calls — while still storing `attachment:args_decoded`
+    # under the same session content key for inspection regardless.
     input_refs =
-      if args_inlined? and is_binary(decoded_ref) and
-           intent.raw_args_hash != intent.decoded_args_hash do
+      if args_inlined? and evaluation_source in [:cedar, :cache] and is_binary(decoded_ref) do
         [args_ref, decoded_ref]
       else
         [args_ref]
@@ -218,13 +226,20 @@ defmodule Recurse.Gateway.Provenance.Call do
               "ruleId" => rule_id(decision),
               "contentHeld" => held_flag(held?),
               "argsDecodeProfile" => ToolArgsDecode.profile(),
-              "argsReadable" => intent.tool_args_readable == true,
+              "argsReadable" => args_readable?,
+              "rawBytesSource" => raw_bytes_source_detail(intent),
               "decodedArgsRef" => decoded_ref,
               "argsUnreadableReason" => unreadable_reason(intent),
               "argsInlined" => args_inlined?,
-              "cedarDecision" => cedar_decision_detail(decision),
-              "cedarErroredForbidPolicies" => errored_forbid_detail(decision),
-              "gatewayDisposition" => gateway_disposition_detail(decision)
+              "argsUncomparablePaths" =>
+                format_paths_detail(gate_meta_list(gate_meta, :args_uncomparable_paths)),
+              "argsNullPaths" => format_paths_detail(gate_meta_list(gate_meta, :args_null_paths)),
+              "policyEvaluationSource" => evaluation_source_detail(evaluation_source),
+              "cacheHit" => cache_hit_detail(gate_meta),
+              "cachedFromDecisionRef" => cached_from_decision_ref_detail(gate_meta),
+              "cedarDecision" => cedar_decision_detail(decision, gate_meta),
+              "cedarErroredForbidPolicies" => errored_forbid_detail(decision, gate_meta),
+              "gatewayDisposition" => gateway_disposition_detail(decision, gate_meta)
             })
         )
     })
@@ -291,16 +306,113 @@ defmodule Recurse.Gateway.Provenance.Call do
 
   defp unreadable_reason(_intent), do: nil
 
-  defp cedar_decision_detail({:deny, %{cedar_decision: :allow}}), do: "allow"
-  defp cedar_decision_detail(_), do: nil
+  defp resolve_evaluation_source(%{evaluation_source: src}, _decision)
+       when src in [:cedar, :cache, :error],
+       do: src
 
-  defp errored_forbid_detail({:deny, %{errored_forbid_policies: [_ | _] = ids}}), do: ids
-  defp errored_forbid_detail(_), do: nil
+  defp resolve_evaluation_source(%{evaluation_source: nil}, _decision), do: nil
 
-  defp gateway_disposition_detail({:deny, %{cedar_decision: :allow, gateway_disposition: :deny}}),
-    do: "deny"
+  defp resolve_evaluation_source(_no_meta, {:error, _}), do: :error
 
-  defp gateway_disposition_detail(_), do: nil
+  defp resolve_evaluation_source(_no_meta, {:deny, %{rule_id: "policy_evaluation_error"}}),
+    do: :error
+
+  defp resolve_evaluation_source(_no_meta, {:deny, %{rule_id: "gateway.invalid_tool_name"}}),
+    do: :error
+
+  defp resolve_evaluation_source(_no_meta, _decision), do: nil
+
+  defp resolve_args_inlined(%{args_inlined: true}, eval_source)
+       when eval_source in [:cedar, :cache],
+       do: true
+
+  defp resolve_args_inlined(_meta, _eval_source), do: false
+
+  defp resolve_args_readable(%{args_readable: readable}, _intent) when is_boolean(readable),
+    do: readable
+
+  defp resolve_args_readable(_meta, %ToolUseIntent{tool_args_readable: readable}),
+    do: readable == true
+
+  defp evaluation_source_detail(:cedar), do: "cedar"
+  defp evaluation_source_detail(:cache), do: "cache"
+  defp evaluation_source_detail(:error), do: "error"
+  defp evaluation_source_detail(_), do: nil
+
+  defp raw_bytes_source_detail(%ToolUseIntent{raw_bytes_source: :reconstructed_from_map}),
+    do: "reconstructed_from_map"
+
+  defp raw_bytes_source_detail(%ToolUseIntent{raw_bytes_source: :synthetic_wrapper}),
+    do: "synthetic_wrapper"
+
+  defp raw_bytes_source_detail(%ToolUseIntent{raw_bytes_source: :wire_bytes}),
+    do: "wire_bytes"
+
+  defp raw_bytes_source_detail(_), do: "wire_bytes"
+
+  defp cache_hit_detail(%{cache_hit: true}), do: true
+  defp cache_hit_detail(_), do: nil
+
+  defp cached_from_decision_ref_detail(%{cached_from_decision_ref: ref})
+       when is_binary(ref) and ref != "",
+       do: ref
+
+  defp cached_from_decision_ref_detail(_), do: nil
+
+  defp gate_meta_list(%{} = meta, key) do
+    case Map.get(meta, key) do
+      list when is_list(list) -> list
+      _ -> []
+    end
+  end
+
+  defp gate_meta_list(_meta, _key), do: []
+
+  @paths_detail_max_bytes 1024
+
+  defp format_paths_detail([]), do: nil
+
+  defp format_paths_detail(paths) when is_list(paths) do
+    joined = Enum.map_join(paths, ",", &to_string/1)
+
+    if byte_size(joined) <= @paths_detail_max_bytes do
+      joined
+    else
+      joined
+      |> binary_part(0, @paths_detail_max_bytes - 3)
+      |> trim_utf8_prefix()
+      |> Kernel.<>("...")
+    end
+  end
+
+  defp trim_utf8_prefix(""), do: ""
+
+  defp trim_utf8_prefix(bin) do
+    if String.valid?(bin),
+      do: bin,
+      else: bin |> binary_part(0, byte_size(bin) - 1) |> trim_utf8_prefix()
+  end
+
+  defp cedar_decision_detail(_decision, %{cedar_decision: :allow}), do: "allow"
+  defp cedar_decision_detail(_decision, %{cedar_decision: :deny}), do: "deny"
+  defp cedar_decision_detail({:deny, %{cedar_decision: :allow}}, _meta), do: "allow"
+  defp cedar_decision_detail(_, _meta), do: nil
+
+  defp errored_forbid_detail(_decision, %{errored_forbid_policies: [_ | _] = ids}), do: ids
+  defp errored_forbid_detail({:deny, %{errored_forbid_policies: [_ | _] = ids}}, _meta), do: ids
+  defp errored_forbid_detail(_, _meta), do: nil
+
+  defp gateway_disposition_detail(_decision, %{effective_disposition: disp})
+       when disp in [:allow, :deny, :error],
+       do: Atom.to_string(disp)
+
+  defp gateway_disposition_detail(
+         {:deny, %{cedar_decision: :allow, gateway_disposition: :deny}},
+         _meta
+       ),
+       do: "deny"
+
+  defp gateway_disposition_detail(_, _meta), do: nil
 
   defp model_response(call_state, common, call_ref) do
     payload = Map.get(call_state, :response_payload)

@@ -444,19 +444,38 @@ defmodule Recurse.Shared.ToolArgsDecode do
     end
   end
 
-  # -- Strict RFC 8259 string parser (with surrogate validation) ---------------
+  # -- Strict RFC 8259 string parser (with surrogate validation & binary slicing) -
 
-  defp parse_string(<<"\"", rest::binary>>, acc),
-    do: {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary(), rest}
+  defp parse_string(bin, acc), do: scan_string(bin, bin, 0, acc)
 
-  defp parse_string(<<"\\", rest::binary>>, acc), do: parse_escape(rest, acc)
-  defp parse_string(<<c, _::binary>>, _acc) when c < 0x20, do: {:error, :malformed_json}
+  defp scan_string(<<"\"", rest::binary>>, start, len, []),
+    do: {:ok, binary_part(start, 0, len), rest}
 
-  defp parse_string(<<c::utf8, rest::binary>>, acc),
-    do: parse_string(rest, [<<c::utf8>> | acc])
+  defp scan_string(<<"\"", rest::binary>>, start, len, acc) do
+    tail = if len > 0, do: [binary_part(start, 0, len) | acc], else: acc
+    {:ok, tail |> Enum.reverse() |> IO.iodata_to_binary(), rest}
+  end
 
-  defp parse_string(<<>>, _acc), do: {:error, :malformed_json}
-  defp parse_string(_other, _acc), do: {:error, :invalid_utf8_or_surrogate}
+  defp scan_string(<<"\\", rest::binary>>, start, len, acc) do
+    acc = if len > 0, do: [binary_part(start, 0, len) | acc], else: acc
+    parse_escape(rest, acc)
+  end
+
+  defp scan_string(<<c, _::binary>>, _start, _len, _acc) when c < 0x20,
+    do: {:error, :malformed_json}
+
+  defp scan_string(<<c, rest::binary>>, start, len, acc) when c < 0x80,
+    do: scan_string(rest, start, len + 1, acc)
+
+  defp scan_string(<<c::utf8, rest::binary>>, start, len, acc),
+    do: scan_string(rest, start, len + utf8_byte_size(c), acc)
+
+  defp scan_string(<<>>, _start, _len, _acc), do: {:error, :malformed_json}
+  defp scan_string(_other, _start, _len, _acc), do: {:error, :invalid_utf8_or_surrogate}
+
+  defp utf8_byte_size(c) when c <= 0x7FF, do: 2
+  defp utf8_byte_size(c) when c <= 0xFFFF, do: 3
+  defp utf8_byte_size(_c), do: 4
 
   defp parse_escape(<<"\"", rest::binary>>, acc), do: parse_string(rest, [?" | acc])
   defp parse_escape(<<"\\", rest::binary>>, acc), do: parse_string(rest, [?\\ | acc])
@@ -519,9 +538,8 @@ defmodule Recurse.Shared.ToolArgsDecode do
       lexeme_len = start_size - byte_size(rest)
 
       with :ok <- check_number_len(lexeme_len, cfg.max_number_chars),
-           {:ok, raw_exp} <- resolve_raw_exp(exp_info),
            {:ok, val, new_paths} <-
-             normalize_decimal(neg?, int_digits, frac_digits, raw_exp, ptr, paths, cfg) do
+             normalize_decimal(neg?, int_digits, frac_digits, exp_info, ptr, paths, cfg) do
         {:ok, val, rest, new_paths}
       end
     end
@@ -587,43 +605,52 @@ defmodule Recurse.Shared.ToolArgsDecode do
       trimmed == "" ->
         {:ok, 0}
 
+      # Raw lexeme is already capped at 128 chars, so frac_digits/trailing_zeros
+      # can shift raw_exp by at most ±127. Any raw exponent >= 100_000 cannot
+      # normalize back into [-1000, +1000].
       byte_size(trimmed) > 5 ->
         {:error, :number_out_of_bounds}
 
       true ->
         val = String.to_integer(trimmed)
         signed = if exp_neg?, do: -val, else: val
-
-        if signed >= @min_exponent and signed <= @max_exponent do
-          {:ok, signed}
-        else
-          {:error, :number_out_of_bounds}
-        end
+        {:ok, signed}
     end
   end
 
-  defp normalize_decimal(neg?, int_digits, frac_digits, raw_exp, ptr, paths, cfg) do
+  defp normalize_decimal(neg?, int_digits, frac_digits, exp_info, ptr, paths, cfg) do
     stripped_leading = strip_leading_zeros(int_digits <> frac_digits)
 
     if stripped_leading == "" do
+      # Zero folds before exponent normalization so e.g. `0e5000` (within the
+      # 128-char lexeme cap) normalizes consistently to bare integer `0`.
       {:ok, 0, paths}
     else
-      sig = strip_trailing_zeros(stripped_leading)
-      trailing_zeros = byte_size(stripped_leading) - byte_size(sig)
-      norm_exp = raw_exp - byte_size(frac_digits) + trailing_zeros
-
-      cond do
-        byte_size(sig) > cfg.max_significant_digits ->
-          {:error, :number_out_of_bounds}
-
-        norm_exp < @min_exponent or norm_exp > @max_exponent ->
-          {:error, :number_out_of_bounds}
-
-        true ->
-          emit_normalized_number(neg?, sig, norm_exp, ptr, paths)
-      end
+      normalize_nonzero_decimal(neg?, stripped_leading, frac_digits, exp_info, ptr, paths, cfg)
     end
   end
+
+  defp normalize_nonzero_decimal(neg?, stripped_leading, frac_digits, exp_info, ptr, paths, cfg) do
+    sig = strip_trailing_zeros(stripped_leading)
+    trailing_zeros = byte_size(stripped_leading) - byte_size(sig)
+
+    with :ok <- check_sig_digits(sig, cfg.max_significant_digits),
+         {:ok, raw_exp} <- resolve_raw_exp(exp_info),
+         norm_exp = raw_exp - byte_size(frac_digits) + trailing_zeros,
+         :ok <- check_norm_exp(norm_exp) do
+      emit_normalized_number(neg?, sig, norm_exp, ptr, paths)
+    end
+  end
+
+  defp check_norm_exp(norm_exp) when norm_exp < @min_exponent or norm_exp > @max_exponent,
+    do: {:error, :number_out_of_bounds}
+
+  defp check_norm_exp(_norm_exp), do: :ok
+
+  defp check_sig_digits(sig, max_sig) when byte_size(sig) > max_sig,
+    do: {:error, :number_out_of_bounds}
+
+  defp check_sig_digits(_sig, _max_sig), do: :ok
 
   defp emit_normalized_number(neg?, sig, norm_exp, ptr, paths) do
     case maybe_safe_integer(neg?, sig, norm_exp) do
@@ -899,18 +926,32 @@ defmodule Recurse.Shared.ToolArgsDecode do
     end
   end
 
-  defp parse_lenient_string(<<>>, _acc), do: :partial
+  defp parse_lenient_string(bin, acc), do: scan_lenient_string(bin, bin, 0, acc)
 
-  defp parse_lenient_string(<<"\"", rest::binary>>, acc),
-    do: {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary(), rest}
+  defp scan_lenient_string(<<>>, _start, _len, _acc), do: :partial
 
-  defp parse_lenient_string(<<"\\", rest::binary>>, acc), do: parse_lenient_escape(rest, acc)
-  defp parse_lenient_string(<<c, _::binary>>, _acc) when c < 0x20, do: :error
+  defp scan_lenient_string(<<"\"", rest::binary>>, start, len, []),
+    do: {:ok, binary_part(start, 0, len), rest}
 
-  defp parse_lenient_string(<<c::utf8, rest::binary>>, acc),
-    do: parse_lenient_string(rest, [<<c::utf8>> | acc])
+  defp scan_lenient_string(<<"\"", rest::binary>>, start, len, acc) do
+    tail = if len > 0, do: [binary_part(start, 0, len) | acc], else: acc
+    {:ok, tail |> Enum.reverse() |> IO.iodata_to_binary(), rest}
+  end
 
-  defp parse_lenient_string(_other, _acc), do: :error
+  defp scan_lenient_string(<<"\\", rest::binary>>, start, len, acc) do
+    acc = if len > 0, do: [binary_part(start, 0, len) | acc], else: acc
+    parse_lenient_escape(rest, acc)
+  end
+
+  defp scan_lenient_string(<<c, _::binary>>, _start, _len, _acc) when c < 0x20, do: :error
+
+  defp scan_lenient_string(<<c, rest::binary>>, start, len, acc) when c < 0x80,
+    do: scan_lenient_string(rest, start, len + 1, acc)
+
+  defp scan_lenient_string(<<c::utf8, rest::binary>>, start, len, acc),
+    do: scan_lenient_string(rest, start, len + utf8_byte_size(c), acc)
+
+  defp scan_lenient_string(_other, _start, _len, _acc), do: :error
 
   defp parse_lenient_escape(<<>>, _acc), do: :partial
 
@@ -1046,6 +1087,7 @@ defmodule Recurse.Shared.ToolArgsDecode do
   defp skip_raw_string(<<"\"", rest::binary>>), do: {:ok, rest}
   defp skip_raw_string(<<"\\", rest::binary>>), do: skip_raw_escape(rest)
   defp skip_raw_string(<<c, _::binary>>) when c < 0x20, do: :error
+  defp skip_raw_string(<<c, rest::binary>>) when c < 0x80, do: skip_raw_string(rest)
   defp skip_raw_string(<<_c::utf8, rest::binary>>), do: skip_raw_string(rest)
   defp skip_raw_string(_other), do: :error
 

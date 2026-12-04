@@ -5,11 +5,13 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate.DecisionCache do
 
   ## Cache shape
 
-    * **Key**: `{tenant, model, session_id, principal_groups, principal_id,
-      tool_name, args_readable, args_unreadable_reason, args_inlined,
-      args_fingerprint, cedar_bundle_hash, deny_on_any_policy_error, tool_schema}`
-    * **Value**: the `evaluate/2` return value — `{:allow}` |
-      `{:deny, %{...}}` | `{:error, atom()}`
+    * **Key**: `{principal_id, principal_kind, chatgpt_account_id,
+      principal_groups, tenant, model, session_id, tool_name, upstream_domain,
+      upstream_route_id, upstream_zdr_pinned, transport, args_readable,
+      args_unreadable_reason, args_inlined, tool_args_size_bytes,
+      raw_args_hash, decoded_args_hash, tool_schema_hash,
+      deny_on_any_policy_error, cedar_bundle_hash}`
+    * **Value**: opaque cached evaluation entry owned by `CedarToolUseGate`
 
   ## Iron-Law check (`elixir:otp-thinking`)
 
@@ -57,11 +59,15 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate.DecisionCache do
   `CedarToolUseGate.cache_key/3`.
   """
   @type key ::
-          {tenant :: String.t(), model :: String.t(), session_id :: String.t(),
-           principal_groups :: [String.t()], principal_id :: String.t(), tool_name :: String.t(),
+          {principal_id :: String.t(), principal_kind :: atom(), chatgpt_account_id :: String.t(),
+           principal_groups :: [String.t()], tenant :: String.t(), model :: String.t(),
+           session_id :: String.t(), tool_name :: String.t(), upstream_domain :: String.t(),
+           upstream_route_id :: String.t(), upstream_zdr_pinned :: boolean(), transport :: atom(),
            args_readable :: boolean(), args_unreadable_reason :: atom() | nil,
-           args_inlined :: boolean(), args_fingerprint :: binary(), cedar_bundle_hash :: binary(),
-           deny_on_any_policy_error :: boolean(), tool_schema :: map() | nil}
+           args_inlined :: boolean(), tool_args_size_bytes :: non_neg_integer(),
+           raw_args_hash :: binary(), decoded_args_hash :: binary() | nil,
+           tool_schema_hash :: binary() | nil, deny_on_any_policy_error :: boolean(),
+           cedar_bundle_hash :: binary()}
 
   @typedoc """
   Cached value — opaque to the cache; the gate consumes its own union.

@@ -178,6 +178,8 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
   defstruct mode: :undetected,
             sse_buffer: nil,
             json_body: "",
+            json_chunks: [],
+            json_scan: nil,
             format: @format_name,
             betas_requested: [],
             blocks: %{},
@@ -284,10 +286,12 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
     {build_summary(state), directives ++ tail}
   end
 
-  def finalize(%__MODULE__{mode: :json, json_body: body} = state) do
+  def finalize(%__MODULE__{mode: :json} = state) do
     # Held tool_use blocks (verdict never applied) are suppressed and the
     # rewritten body forwarded; a body that never decoded (truncated /
     # malformed) is forwarded raw and counted as unparsed.
+    body = materialized_json_body(state)
+    state = %{state | json_body: body, json_chunks: [], json_scan: nil}
     {state, tail} = suppress_unevaluated(state)
 
     if state.summary[:json_forwarded?] == true do
@@ -407,7 +411,15 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
         {%{state | json_body: state.json_body <> chunk}, [], []}
 
       :json ->
-        consume_chunk(%{state | mode: :json}, chunk)
+        initial_prefix = state.json_body
+
+        init_chunks = if initial_prefix == "", do: [], else: [initial_prefix]
+        init_scan = scan_json_chunk(new_json_scan(), initial_prefix)
+
+        consume_chunk(
+          %{state | mode: :json, json_body: "", json_chunks: init_chunks, json_scan: init_scan},
+          chunk
+        )
 
       :sse ->
         consume_chunk(%{state | mode: :sse}, chunk)
@@ -446,20 +458,115 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
         {%{state | post_buffer: [{:raw, chunk} | state.post_buffer]}, [], []}
 
       true ->
-        body = state.json_body <> chunk
-
-        case ToolArgsDecode.parse_anthropic_json_message(body) do
-          {:ok, message, raw_tool_inputs} when is_map(message) ->
-            handle_json_message(%{state | json_body: body}, message, raw_tool_inputs)
-
-          :partial ->
-            {%{state | json_body: body}, [], []}
-
-          :error ->
-            state = record_unhandled(state, "stream:unparsed", %{})
-            {%{state | mode: :passthrough, json_body: ""}, [], forward_if_nonempty(body)}
-        end
+        consume_json_body_chunk(state, chunk)
     end
+  end
+
+  defp consume_json_body_chunk(state, chunk) do
+    chunks = [chunk | state.json_chunks]
+    scan = scan_json_chunk(state.json_scan || new_json_scan(), chunk)
+
+    cond do
+      scan.error? ->
+        passthrough_unparsed_json(state, chunks)
+
+      scan.complete? ->
+        parse_complete_json_body(state, chunks, scan)
+
+      true ->
+        {%{state | json_chunks: chunks, json_scan: scan}, [], []}
+    end
+  end
+
+  defp parse_complete_json_body(state, chunks, scan) do
+    body = IO.iodata_to_binary(Enum.reverse(chunks))
+
+    case ToolArgsDecode.parse_anthropic_json_message(body) do
+      {:ok, message, raw_tool_inputs} when is_map(message) ->
+        handle_json_message(
+          %{state | json_body: body, json_chunks: [], json_scan: nil},
+          message,
+          raw_tool_inputs
+        )
+
+      :partial ->
+        {%{state | json_chunks: [body], json_scan: %{scan | complete?: false}}, [], []}
+
+      :error ->
+        passthrough_unparsed_json(state, [body])
+    end
+  end
+
+  defp passthrough_unparsed_json(state, chunks) do
+    body = IO.iodata_to_binary(Enum.reverse(chunks))
+    state = record_unhandled(state, "stream:unparsed", %{})
+
+    {%{state | mode: :passthrough, json_body: "", json_chunks: [], json_scan: nil}, [],
+     forward_if_nonempty(body)}
+  end
+
+  defp new_json_scan do
+    %{
+      depth: 0,
+      in_string?: false,
+      escaped?: false,
+      started?: false,
+      complete?: false,
+      error?: false
+    }
+  end
+
+  defp scan_json_chunk(%{error?: true} = scan, _chunk), do: scan
+  defp scan_json_chunk(scan, <<>>), do: scan
+
+  defp scan_json_chunk(%{in_string?: true, escaped?: true} = scan, <<_byte, rest::binary>>) do
+    scan_json_chunk(%{scan | escaped?: false}, rest)
+  end
+
+  defp scan_json_chunk(%{in_string?: true} = scan, <<"\\", rest::binary>>) do
+    scan_json_chunk(%{scan | escaped?: true}, rest)
+  end
+
+  defp scan_json_chunk(%{in_string?: true} = scan, <<"\"", rest::binary>>) do
+    scan_json_chunk(%{scan | in_string?: false}, rest)
+  end
+
+  defp scan_json_chunk(%{in_string?: true} = scan, <<_byte, rest::binary>>) do
+    scan_json_chunk(scan, rest)
+  end
+
+  defp scan_json_chunk(scan, <<"\"", rest::binary>>) do
+    scan_json_chunk(%{scan | in_string?: true}, rest)
+  end
+
+  defp scan_json_chunk(scan, <<"{", rest::binary>>) do
+    scan_json_chunk(%{scan | depth: scan.depth + 1, started?: true, complete?: false}, rest)
+  end
+
+  defp scan_json_chunk(%{depth: 0} = scan, <<"}", _rest::binary>>) do
+    %{scan | error?: true}
+  end
+
+  defp scan_json_chunk(%{depth: 1, started?: true} = scan, <<"}", rest::binary>>) do
+    scan_json_chunk(%{scan | depth: 0, complete?: true}, rest)
+  end
+
+  defp scan_json_chunk(scan, <<"}", rest::binary>>) do
+    scan_json_chunk(%{scan | depth: scan.depth - 1}, rest)
+  end
+
+  defp scan_json_chunk(scan, <<_byte, rest::binary>>) do
+    scan_json_chunk(scan, rest)
+  end
+
+  defp materialized_json_body(%__MODULE__{json_chunks: [], json_body: body}), do: body
+
+  defp materialized_json_body(%__MODULE__{json_chunks: chunks, json_body: ""}) do
+    IO.iodata_to_binary(Enum.reverse(chunks))
+  end
+
+  defp materialized_json_body(%__MODULE__{json_chunks: chunks, json_body: body}) do
+    IO.iodata_to_binary([body | Enum.reverse(chunks)])
   end
 
   # Parser bug (a raise inside `consume_chunk/2`): the rest of the stream
@@ -478,8 +585,14 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
       {state, drained} = suppress_unevaluated(state)
       {state, prefix} = unforwarded_prefix(state)
 
-      {%{state | mode: :passthrough, json_body: "", sse_buffer: Shared.sse_buffer_new()}, [],
-       drained ++ forward_if_nonempty(prefix <> chunk)}
+      {%{
+         state
+         | mode: :passthrough,
+           json_body: "",
+           json_chunks: [],
+           json_scan: nil,
+           sse_buffer: Shared.sse_buffer_new()
+       }, [], drained ++ forward_if_nonempty(prefix <> chunk)}
     rescue
       # The state itself is corrupt: the count stands, the chunk goes out.
       _ -> {%{state | mode: :passthrough}, [], [{:forward, chunk}]}
@@ -492,7 +605,9 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
   end
 
   defp unforwarded_prefix(%{mode: :json} = state) do
-    if state.summary[:json_forwarded?] == true, do: {state, ""}, else: {state, state.json_body}
+    if state.summary[:json_forwarded?] == true,
+      do: {state, ""},
+      else: {state, materialized_json_body(state)}
   end
 
   defp unforwarded_prefix(%{mode: :undetected} = state), do: {state, state.json_body}
@@ -1124,8 +1239,8 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
          raw_tool_inputs,
          acc
        ) do
-    call_id = string_or_nil(Map.get(block, "id"))
-    tool_name = string_or_nil(Map.get(block, "name"))
+    raw_call_id = string_or_nil(Map.get(block, "id"))
+    raw_tool_name = string_or_nil(Map.get(block, "name"))
 
     raw_input =
       case Map.get(raw_tool_inputs, index, :missing) do
@@ -1135,44 +1250,19 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
 
     parallel_index = if tool_use_count > 1, do: state.tool_use_opened, else: nil
 
-    intent_input = %{
-      call_id: call_id,
-      tool_name: tool_name,
-      raw_json: raw_input,
-      parallel_index: parallel_index,
-      provider_event_span: %{
-        start_byte_offset: 0,
-        end_byte_offset: byte_size(state.json_body),
-        event_indices: [index + 1],
-        block_index: index
-      }
-    }
+    {state, call_id, tool_name, intent_input} =
+      build_json_tool_use_intent_input(
+        state,
+        raw_call_id,
+        raw_tool_name,
+        raw_input,
+        index,
+        parallel_index
+      )
 
     case ToolUseIntent.new(intent_input) do
       {:ok, intent} ->
-        entry = %{
-          index: index,
-          type: @client_tool_block,
-          call_id: call_id,
-          tool_name: tool_name,
-          json_buffer: nil,
-          frames: [],
-          verdict: :pending,
-          registration_index: state.tool_use_opened,
-          start_byte_offset: 0,
-          event_indices: [index + 1]
-        }
-
-        state = %{
-          state
-          | blocks: Map.put(state.blocks, index, entry),
-            call_index: Map.put(state.call_index, call_id, index),
-            tool_use_opened: state.tool_use_opened + 1,
-            intent_count: state.intent_count + 1,
-            pending: state.pending ++ [call_id]
-        }
-
-        {state, acc ++ [intent]}
+        {register_json_tool_use_block(state, index, call_id, tool_name), acc ++ [intent]}
 
       {:error, _} ->
         {record_unhandled(state, "block:tool_use_without_id", %{}), acc}
@@ -1205,6 +1295,87 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
 
   defp classify_json_block(state, _block, _index, _count, _raw_inputs, acc),
     do: {record_unhandled(state, "block:untyped", %{}), acc}
+
+  defp build_json_tool_use_intent_input(
+         state,
+         raw_call_id,
+         raw_tool_name,
+         raw_input,
+         index,
+         parallel_index
+       )
+       when is_binary(raw_call_id) and is_binary(raw_tool_name) do
+    {state, raw_call_id, raw_tool_name,
+     %{
+       call_id: raw_call_id,
+       tool_name: raw_tool_name,
+       raw_json: raw_input,
+       parallel_index: parallel_index,
+       provider_event_span: json_block_span(state, index)
+     }}
+  end
+
+  defp build_json_tool_use_intent_input(
+         state,
+         raw_call_id,
+         raw_tool_name,
+         raw_input,
+         index,
+         parallel_index
+       ) do
+    # Never forward a non-streaming `tool_use` block missing a valid string
+    # `id` or `name` unevaluated: record the drift discriminator AND
+    # synthesize an unreadable intent so Cedar always evaluates and records it.
+    state = record_unhandled(state, "block:tool_use_without_id", %{})
+    synthetic_id = raw_call_id || "missing_id_block_#{index}"
+    synthetic_name = raw_tool_name || ""
+
+    {state, synthetic_id, synthetic_name,
+     %{
+       call_id: synthetic_id,
+       tool_name: synthetic_name,
+       tool_args: :unreadable,
+       unreadable_reason: :malformed_json,
+       unreadable_explanation:
+         "Tool call block was missing a valid string id or name and could not be safely read.",
+       raw_json: raw_input,
+       parallel_index: parallel_index,
+       provider_event_span: json_block_span(state, index)
+     }}
+  end
+
+  defp json_block_span(state, index) do
+    %{
+      start_byte_offset: 0,
+      end_byte_offset: byte_size(state.json_body),
+      event_indices: [index + 1],
+      block_index: index
+    }
+  end
+
+  defp register_json_tool_use_block(state, index, call_id, tool_name) do
+    entry = %{
+      index: index,
+      type: @client_tool_block,
+      call_id: call_id,
+      tool_name: tool_name,
+      json_buffer: nil,
+      frames: [],
+      verdict: :pending,
+      registration_index: state.tool_use_opened,
+      start_byte_offset: 0,
+      event_indices: [index + 1]
+    }
+
+    %{
+      state
+      | blocks: Map.put(state.blocks, index, entry),
+        call_index: Map.put(state.call_index, call_id, index),
+        tool_use_opened: state.tool_use_opened + 1,
+        intent_count: state.intent_count + 1,
+        pending: state.pending ++ [call_id]
+    }
+  end
 
   # Rewrite the decoded message: denied tool_use blocks become text
   # blocks carrying the denial; all denied → stop_reason end_turn. No

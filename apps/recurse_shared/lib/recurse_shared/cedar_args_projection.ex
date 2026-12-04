@@ -40,12 +40,67 @@ defmodule Recurse.Shared.CedarArgsProjection do
 
   @type projection :: %{
           typed_tool_args: typed_value(),
+          typed_tool_args_text: typed_value(),
           uncomparable_paths: [String.t()],
           null_paths: [String.t()]
         }
 
   @doc """
+  Extract declared tool JSON Schemas keyed by tool name from an outbound LLM
+  request payload or WebSocket session/response configuration map.
+
+  Supports:
+    * Anthropic Messages: `tools[*].input_schema` keyed by `name`
+    * OpenAI Chat Completions: `tools[*].function.parameters` keyed by `function.name`
+    * OpenAI Responses / Realtime: `tools[*].parameters` keyed by `name`
+      (at top-level `"tools"`, `"session.tools"`, or `"response.tools"`)
+  """
+  @spec extract_tool_schemas(map() | nil) :: %{optional(String.t()) => map()}
+  def extract_tool_schemas(payload) when is_map(payload) do
+    [
+      Map.get(payload, "tools"),
+      nested_tools(payload, "session"),
+      nested_tools(payload, "response")
+    ]
+    |> Enum.filter(&is_list/1)
+    |> List.flatten()
+    |> Enum.reduce(%{}, fn entry, acc ->
+      case extract_single_tool_schema(entry) do
+        {name, schema} -> Map.put(acc, name, schema)
+        nil -> acc
+      end
+    end)
+  end
+
+  def extract_tool_schemas(_), do: %{}
+
+  defp nested_tools(payload, key) do
+    case Map.get(payload, key) do
+      %{"tools" => tools} when is_list(tools) -> tools
+      _ -> nil
+    end
+  end
+
+  defp extract_single_tool_schema(%{"name" => name, "input_schema" => %{} = schema})
+       when is_binary(name) and name != "",
+       do: {name, schema}
+
+  defp extract_single_tool_schema(%{
+         "function" => %{"name" => name, "parameters" => %{} = schema}
+       })
+       when is_binary(name) and name != "",
+       do: {name, schema}
+
+  defp extract_single_tool_schema(%{"name" => name, "parameters" => %{} = schema})
+       when is_binary(name) and name != "",
+       do: {name, schema}
+
+  defp extract_single_tool_schema(_), do: nil
+
+  @doc """
   Project a decoded `r5e.args-decode/v1` envelope into typed Cedar value IR +
+  `typed_tool_args_text` (top-level string / argv-list-of-strings flattened to
+  Cedar `String` for safe pattern matching without Set/String type errors) +
   `uncomparable_paths` + `null_paths`.
 
   Options:
@@ -60,12 +115,55 @@ defmodule Recurse.Shared.CedarArgsProjection do
     {projected, acc} =
       project_object(value, "", tool_schema, number_paths, %{uncomparable: [], nulls: []})
 
+    text_fields = project_text_fields(value, number_paths)
+
     %{
       typed_tool_args: %{"t" => "record", "v" => projected},
+      typed_tool_args_text: %{"t" => "record", "v" => text_fields},
       uncomparable_paths: acc.uncomparable |> Enum.uniq() |> Enum.sort(),
       null_paths: acc.nulls |> Enum.uniq() |> Enum.sort()
     }
   end
+
+  # Top-level string attributes and homogeneous arrays of JSON strings (such as
+  # shell argv arrays `["bash", "-lc", "ls"]`) project to plain Cedar Strings
+  # under `context.tool_args_text` so `like` rules work uniformly on both string
+  # and argv-list commands without raising Cedar Set/String type errors.
+  # Numbers normalized as strings (`numberPaths`) are excluded.
+  defp project_text_fields(value, number_paths) when is_map(value) do
+    Enum.reduce(value, %{}, fn {k, v}, acc ->
+      child_ptr = "/" <> ToolArgsDecode.escape_json_pointer(k)
+
+      case text_projection_for(v, child_ptr, number_paths) do
+        {:ok, str} -> Map.put(acc, k, %{"t" => "string", "v" => str})
+        :skip -> acc
+      end
+    end)
+  end
+
+  defp text_projection_for(s, ptr, number_paths) when is_binary(s) do
+    if MapSet.member?(number_paths, ptr), do: :skip, else: {:ok, s}
+  end
+
+  defp text_projection_for(list, ptr, number_paths) when is_list(list) do
+    list
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, []}, fn {item, idx}, {:ok, acc} ->
+      item_ptr = ptr <> "/" <> Integer.to_string(idx)
+
+      if is_binary(item) and not MapSet.member?(number_paths, item_ptr) do
+        {:cont, {:ok, [item | acc]}}
+      else
+        {:halt, :skip}
+      end
+    end)
+    |> case do
+      {:ok, rev} -> {:ok, rev |> Enum.reverse() |> Enum.join(" ")}
+      :skip -> :skip
+    end
+  end
+
+  defp text_projection_for(_other, _ptr, _number_paths), do: :skip
 
   @doc """
   Decode a raw Elixir map (such as `context["tool_args"]` in the Policy

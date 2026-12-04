@@ -1023,6 +1023,234 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGateTest do
       refute CedarToolUseGate.cache_key(dup_intent, base_ctx, bundle) ==
                CedarToolUseGate.cache_key(malformed_intent, base_ctx, bundle)
     end
+
+    test "complete DecisionCache key produces a cache MISS when ANY policy-visible input changes" do
+      bundle =
+        bundle_ref_for(~S"""
+        permit (principal, action == Action::"invoke_tool", resource);
+        """)
+
+      cache = start_cache!("complete-cache-axes")
+
+      {:ok, intent_a} =
+        ToolUseIntent.new(%{
+          call_id: "c-a",
+          tool_name: "pay",
+          raw_json: ~s({"amount":1.0}),
+          provider_event_span: %{start_byte_offset: 0, end_byte_offset: 14, event_indices: [0]}
+        })
+
+      # Same decoded_args_hash AND same tool_args_size_bytes (14 bytes), DIFFERENT raw_args_hash!
+      {:ok, intent_same_size_diff_raw} =
+        ToolUseIntent.new(%{
+          call_id: "c-b",
+          tool_name: "pay",
+          raw_json: ~s({"amount":1e0}),
+          provider_event_span: %{start_byte_offset: 0, end_byte_offset: 14, event_indices: [0]}
+        })
+
+      # Same decoded_args_hash, DIFFERENT tool_args_size_bytes and raw_args_hash!
+      {:ok, intent_diff_size} =
+        ToolUseIntent.new(%{
+          call_id: "c-c",
+          tool_name: "pay",
+          raw_json: ~s({  "amount" : 1.0  }),
+          provider_event_span: %{start_byte_offset: 0, end_byte_offset: 20, event_indices: [0]}
+        })
+
+      assert intent_a.decoded_args_hash == intent_same_size_diff_raw.decoded_args_hash
+      assert intent_a.tool_args_size_bytes == intent_same_size_diff_raw.tool_args_size_bytes
+      refute intent_a.raw_args_hash == intent_same_size_diff_raw.raw_args_hash
+      assert intent_a.tool_args_hash == intent_a.raw_args_hash
+
+      base_ctx =
+        bundle
+        |> gate_context(cache: cache)
+        |> Map.merge(%{
+          upstream_route_id: "route-zdr-1",
+          upstream_zdr_pinned: true,
+          deny_on_any_policy_error: false,
+          tool_schema: %{
+            "type" => "object",
+            "properties" => %{"amount" => %{"type" => "integer"}}
+          }
+        })
+
+      # Warm cache with base_ctx + intent_a
+      assert {{:allow}, %{evaluation_source: :cedar, cache_hit: false, args_inlined: true}} =
+               CedarToolUseGate.evaluate_with_meta(intent_a, base_ctx)
+
+      :ok = wait_for_cache_entry(cache, base_ctx, intent_a, bundle, 100)
+
+      assert {{:allow}, %{evaluation_source: :cache, cache_hit: true, args_inlined: true}} =
+               CedarToolUseGate.evaluate_with_meta(intent_a, base_ctx)
+
+      # Mutating EVERY single axis must produce a cache MISS (evaluation_source: :cedar, cache_hit: false)!
+      mutations = [
+        {"upstream_route_id", intent_a, %{base_ctx | upstream_route_id: "route-zdr-2"}},
+        {"upstream_zdr_pinned", intent_a, %{base_ctx | upstream_zdr_pinned: false}},
+        {"transport", intent_a, %{base_ctx | transport: :https_sse}},
+        {"upstream_domain", intent_a, %{base_ctx | upstream_domain: "api.anthropic.com"}},
+        {"principal.kind", intent_a, put_in(base_ctx, [:principal, :kind], :service_account)},
+        {"chatgpt_account_id", intent_a,
+         put_in(base_ctx, [:principal, :chatgpt_account_id], "acct-99")},
+        {"tool_args_size_bytes", intent_diff_size, base_ctx},
+        {"raw_args_hash", intent_same_size_diff_raw, base_ctx},
+        {"tool_schema", intent_a,
+         %{
+           base_ctx
+           | tool_schema: %{
+               "type" => "object",
+               "properties" => %{"amount" => %{"type" => "number"}}
+             }
+         }},
+        {"deny_on_any_policy_error", intent_a, %{base_ctx | deny_on_any_policy_error: true}}
+      ]
+
+      for {label, mut_intent, mut_ctx} <- mutations do
+        assert {{:allow}, %{evaluation_source: :cedar, cache_hit: false}} =
+                 CedarToolUseGate.evaluate_with_meta(mut_intent, mut_ctx),
+               "expected cache MISS when mutating #{label}"
+      end
+    end
+
+    test "Cedar context exposes strict raw tool_args_hash alongside separate decoded_args_hash and never sets tool_args_inlined when tool_args is omitted" do
+      bundle = bundle_ref_for(@permissive_bundle)
+      raw_wire = ~s({  "amount" : 500  })
+
+      {:ok, intent} =
+        ToolUseIntent.new(%{
+          call_id: "c-hashes",
+          tool_name: "pay",
+          raw_json: raw_wire,
+          provider_event_span: %{start_byte_offset: 0, end_byte_offset: 20, event_indices: [0]}
+        })
+
+      ctx = gate_context(bundle, [])
+      cedar_ctx = CedarToolUseGate.build_cedar_context(intent, ctx)
+
+      expected_raw_hex = Base.encode16(intent.raw_args_hash, case: :lower)
+      expected_decoded_hex = Base.encode16(intent.decoded_args_hash, case: :lower)
+
+      assert cedar_ctx["tool_args_hash"] == expected_raw_hex
+      assert cedar_ctx["raw_args_hash"] == expected_raw_hex
+      assert cedar_ctx["decoded_args_hash"] == expected_decoded_hex
+      refute cedar_ctx["tool_args_hash"] == cedar_ctx["decoded_args_hash"]
+      assert cedar_ctx["tool_args_inlined"] == true
+
+      # Synthetic malformed struct where decoded_envelope is nil and tool_args is non-encodable
+      # must never claim tool_args_inlined: true when tool_args is omitted!
+      non_encodable = %{intent | decoded_envelope: nil, tool_args: %{"bad" => self()}}
+      omitted_ctx = CedarToolUseGate.build_cedar_context(non_encodable, ctx)
+      refute Map.has_key?(omitted_ctx, "tool_args")
+      assert omitted_ctx["tool_args_inlined"] == false
+    end
+
+    test "default policy closes has-guarded bypasses (uncomparable numbers/null-arrays) and handles shell argv string lists cleanly" do
+      default_source = File.read!(Path.expand("../../../../../policy/bundle.cedar", __DIR__))
+
+      bundle_with_amount_forbid =
+        bundle_ref_for(
+          default_source <>
+            ~S"""
+
+            forbid (
+              principal,
+              action == Action::"invoke_tool",
+              resource == ToolUse::"pay"
+            ) when {
+              context has tool_args
+              && context.tool_args has amount
+              && context.tool_args.amount.greaterThan(decimal("100.0"))
+            };
+            """
+        )
+
+      default_bundle = bundle_ref_for(default_source)
+      cache = start_cache!("default-policy-probes")
+      default_ctx = gate_context(default_bundle, cache: cache)
+      pay_ctx = gate_context(bundle_with_amount_forbid, cache: cache)
+
+      # A1 probes: all MUST deny under default policy (zero has-guarded bypass!)
+      {:ok, shell_null_arr} =
+        ToolUseIntent.new(%{
+          call_id: "c-null-arr",
+          tool_name: "shell",
+          raw_json: ~s({"command":["bash","-lc","rm -rf /",null]}),
+          provider_event_span: %{start_byte_offset: 0, end_byte_offset: 50, event_indices: [0]}
+        })
+
+      assert {{:deny, _}, %{args_uncomparable_paths: ["/command/3"]}} =
+               CedarToolUseGate.evaluate_with_meta(shell_null_arr, default_ctx)
+
+      {:ok, shell_null_cmd} =
+        ToolUseIntent.new(%{
+          call_id: "c-null-cmd",
+          tool_name: "shell",
+          raw_json: ~s({"command":null}),
+          provider_event_span: %{start_byte_offset: 0, end_byte_offset: 20, event_indices: [0]}
+        })
+
+      assert {{:deny, _}, %{args_null_paths: ["/command"]}} =
+               CedarToolUseGate.evaluate_with_meta(shell_null_cmd, default_ctx)
+
+      {:ok, amount_5_frac} =
+        ToolUseIntent.new(%{
+          call_id: "c-5frac",
+          tool_name: "pay",
+          raw_json: ~s({"amount":500.00001}),
+          provider_event_span: %{start_byte_offset: 0, end_byte_offset: 20, event_indices: [0]}
+        })
+
+      assert {{:deny, _}, %{args_uncomparable_paths: ["/amount"]}} =
+               CedarToolUseGate.evaluate_with_meta(amount_5_frac, pay_ctx)
+
+      {:ok, amount_null_arr} =
+        ToolUseIntent.new(%{
+          call_id: "c-amt-arr",
+          tool_name: "pay",
+          raw_json: ~s({"amount":[500,null]}),
+          provider_event_span: %{start_byte_offset: 0, end_byte_offset: 20, event_indices: [0]}
+        })
+
+      assert {{:deny, _}, %{args_uncomparable_paths: ["/amount/1"]}} =
+               CedarToolUseGate.evaluate_with_meta(amount_null_arr, pay_ctx)
+
+      # A2 probes: benign shell argv list is ALLOWED (zero errored-forbid!),
+      # while destructive argv lists and non-string/mixed command shapes are DENIED!
+      {:ok, benign_list} =
+        ToolUseIntent.new(%{
+          call_id: "c-ls-list",
+          tool_name: "shell",
+          raw_json: ~s({"command":["bash","-lc","ls"]}),
+          provider_event_span: %{start_byte_offset: 0, end_byte_offset: 30, event_indices: [0]}
+        })
+
+      assert {{:allow}, %{evaluation_source: :cedar, errored_forbid_policies: []}} =
+               CedarToolUseGate.evaluate_with_meta(benign_list, default_ctx)
+
+      {:ok, destructive_list} =
+        ToolUseIntent.new(%{
+          call_id: "c-rm-list",
+          tool_name: "shell",
+          raw_json: ~s({"command":["bash","-lc","rm -rf /"]}),
+          provider_event_span: %{start_byte_offset: 0, end_byte_offset: 40, event_indices: [0]}
+        })
+
+      assert {{:deny, %{reason: "denied_by_cedar_policy"}}, %{evaluation_source: :cedar}} =
+               CedarToolUseGate.evaluate_with_meta(destructive_list, default_ctx)
+
+      {:ok, mixed_list} =
+        ToolUseIntent.new(%{
+          call_id: "c-mixed-list",
+          tool_name: "shell",
+          raw_json: ~s({"command":["bash","-lc","rm -rf /",1]}),
+          provider_event_span: %{start_byte_offset: 0, end_byte_offset: 40, event_indices: [0]}
+        })
+
+      assert {{:deny, _}, %{evaluation_source: :cedar}} =
+               CedarToolUseGate.evaluate_with_meta(mixed_list, default_ctx)
+    end
   end
 
   # Spin-wait until the cache entry for `(intent,ctx,bundle)` is visible

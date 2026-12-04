@@ -1029,24 +1029,6 @@ mod tests {
                     return Err("number_out_of_bounds");
                 }
 
-                let mut raw_exp: i32 = 0;
-                if has_exp {
-                    let trimmed = std::str::from_utf8(exp_digits)
-                        .unwrap()
-                        .trim_start_matches('0');
-                    let trimmed = if trimmed.is_empty() { "0" } else { trimmed };
-                    if trimmed.len() > 5 {
-                        return Err("number_out_of_bounds");
-                    }
-                    raw_exp = trimmed.parse::<i32>().map_err(|_| "number_out_of_bounds")?;
-                    if exp_neg {
-                        raw_exp = -raw_exp;
-                    }
-                    if !(MIN_EXPONENT..=MAX_EXPONENT).contains(&raw_exp) {
-                        return Err("number_out_of_bounds");
-                    }
-                }
-
                 let mut all_digits = Vec::with_capacity(int_digits.len() + frac_digits.len());
                 all_digits.extend_from_slice(int_digits);
                 all_digits.extend_from_slice(frac_digits);
@@ -1060,6 +1042,21 @@ mod tests {
                 let trailing_zeros = (stripped_leading.len() - sig.len()) as i32;
                 if sig.len() > MAX_SIGNIFICANT_DIGITS {
                     return Err("number_out_of_bounds");
+                }
+
+                let mut raw_exp: i32 = 0;
+                if has_exp {
+                    let trimmed = std::str::from_utf8(exp_digits)
+                        .unwrap()
+                        .trim_start_matches('0');
+                    let trimmed = if trimmed.is_empty() { "0" } else { trimmed };
+                    if trimmed.len() > 5 {
+                        return Err("number_out_of_bounds");
+                    }
+                    raw_exp = trimmed.parse::<i32>().map_err(|_| "number_out_of_bounds")?;
+                    if exp_neg {
+                        raw_exp = -raw_exp;
+                    }
                 }
 
                 let norm_exp = raw_exp - (frac_digits.len() as i32) + trailing_zeros;

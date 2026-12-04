@@ -11,7 +11,7 @@ defmodule Recurse.Shared.ToolArgsDecodeTest do
       fixture = @fixture_path |> File.read!() |> JSON.decode!()
       assert fixture["profile"] == "r5e.args-decode/v1"
       assert is_list(fixture["cases"])
-      assert length(fixture["cases"]) == 60
+      assert length(fixture["cases"]) == 67
 
       grouped =
         Enum.reduce(fixture["cases"], %{}, fn tc, acc ->

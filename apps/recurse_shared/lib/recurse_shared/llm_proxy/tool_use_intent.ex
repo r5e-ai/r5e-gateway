@@ -13,13 +13,18 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
   ## Invariants
 
     * **I-001 (Two Fingerprints + Exact Raw Bytes)** —
-      - `raw_args_hash` is the digest of the exact raw provider wire bytes
-        preserved verbatim in `raw_json`.
-      - `decoded_args_hash` is the digest of
+      - `raw_args_hash` is the digest of the exact raw bytes preserved verbatim
+        in `raw_json`.
+      - `tool_args_hash` ALWAYS equals `raw_args_hash` (strictly raw bytes —
+        never overloaded with `decoded_args_hash` on readable wire input).
+      - `decoded_args_hash` is the separate digest of
         `RecurseVerify.Canonical.encode(decoded_envelope)` when
         `tool_args_readable == true`, and `nil` when `tool_args_readable == false`.
-      - `tool_args_hash` equals `decoded_args_hash` when readable and
-        `raw_args_hash` when unreadable or `:too_large`.
+      - `raw_bytes_source` explicitly distinguishes verbatim wire bytes
+        (`:wire_bytes`) from parsed-map fallback serialization
+        (`:reconstructed_from_map`) or freeform custom-tool wrappers
+        (`:synthetic_wrapper`) so reconstructed JSON is never silently treated
+        as verbatim provider wire bytes.
       - Unreadable arguments (missing bytes, invalid UTF-8/surrogates, malformed
         JSON, non-object, duplicate keys, astral keys, depth > 128, size > 1 MiB,
         or out-of-bounds numbers) ALWAYS construct a `ToolUseIntent` with
@@ -46,6 +51,8 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
           event_indices: [non_neg_integer()]
         }
 
+  @type raw_bytes_source :: :wire_bytes | :reconstructed_from_map | :synthetic_wrapper
+
   @type t :: %__MODULE__{
           call_id: String.t(),
           tool_name: String.t(),
@@ -60,6 +67,7 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
           tool_args_unreadable_reason: ToolArgsDecode.unreadable_reason() | nil,
           tool_args_unreadable_explanation: String.t() | nil,
           raw_json: binary() | nil,
+          raw_bytes_source: raw_bytes_source(),
           parallel_index: non_neg_integer() | nil,
           provider_event_span: provider_span(),
           extracted_at: DateTime.t()
@@ -93,7 +101,8 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
     :raw_json,
     :parallel_index,
     :provider_event_span,
-    :extracted_at
+    :extracted_at,
+    raw_bytes_source: :wire_bytes
   ]
 
   @type new_input :: %{
@@ -104,6 +113,9 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
           optional(:parallel_index) => non_neg_integer() | nil,
           optional(:extracted_at) => DateTime.t(),
           optional(:raw_json) => binary() | nil,
+          optional(:raw_bytes_source) => raw_bytes_source(),
+          optional(:unreadable_reason) => ToolArgsDecode.unreadable_reason(),
+          optional(:unreadable_explanation) => String.t(),
           optional(:max_canonicalize_bytes) => pos_integer(),
           optional(:max_raw_bytes) => pos_integer(),
           optional(:max_depth) => pos_integer()
@@ -157,6 +169,7 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
          tool_args_unreadable_reason: decoded.tool_args_unreadable_reason,
          tool_args_unreadable_explanation: decoded.tool_args_unreadable_explanation,
          raw_json: decoded.raw_json,
+         raw_bytes_source: decoded.raw_bytes_source,
          parallel_index: parallel_index,
          provider_event_span: span,
          extracted_at: extracted_at
@@ -195,6 +208,7 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
     case Map.fetch(input, :raw_json) do
       {:ok, raw} when is_binary(raw) and byte_size(raw) > 0 ->
         raw_hash = ToolArgsDecode.hash_bytes(raw)
+        source = resolve_raw_bytes_source(input, :wire_bytes)
 
         {:ok,
          %{
@@ -208,7 +222,8 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
            tool_args_readable: false,
            tool_args_unreadable_reason: :size_limit_exceeded,
            tool_args_unreadable_explanation: ToolArgsDecode.explain(:size_limit_exceeded),
-           raw_json: raw
+           raw_json: raw,
+           raw_bytes_source: source
          }}
 
       _ ->
@@ -216,23 +231,59 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
     end
   end
 
-  # Primary wire-bytes path: `:raw_json` is explicitly present (including empty
-  # `""` or `nil` when the parser saw a tool_use with missing arguments).
-  defp decode_args(%{raw_json: raw} = input)
-       when is_binary(raw) or (is_nil(raw) and not is_map_key(input, :tool_args)) do
-    decode_raw_bytes(raw, decode_opts(input))
+  # Explicit `:unreadable` with a forced `:unreadable_reason` (e.g. malformed
+  # tool_use block missing a string id): preserve raw wire bytes verbatim while
+  # keeping `tool_args_readable: false` so Cedar always evaluates and denies by
+  # default.
+  defp decode_args(%{tool_args: :unreadable, unreadable_reason: reason} = input)
+       when is_atom(reason) and not is_nil(reason) do
+    raw = Map.get(input, :raw_json)
+    raw_bytes = if is_binary(raw), do: raw, else: <<>>
+    raw_hash = ToolArgsDecode.hash_bytes(raw_bytes)
+    source = resolve_raw_bytes_source(input, :wire_bytes)
+
+    explanation =
+      Map.get(input, :unreadable_explanation) || ToolArgsDecode.explain(reason)
+
+    {:ok,
+     %{
+       tool_args: :unreadable,
+       tool_args_hash: raw_hash,
+       raw_args_hash: raw_hash,
+       decoded_args_hash: nil,
+       decoded_envelope: nil,
+       decoded_canonical_bytes: nil,
+       tool_args_size_bytes: byte_size(raw_bytes),
+       tool_args_readable: false,
+       tool_args_unreadable_reason: reason,
+       tool_args_unreadable_explanation: explanation,
+       raw_json: raw_bytes,
+       raw_bytes_source: source
+     }}
   end
 
   # Explicit `:unreadable` with optional `:raw_json`.
   defp decode_args(%{tool_args: :unreadable} = input) do
     raw = Map.get(input, :raw_json)
-    decode_raw_bytes(raw, decode_opts(input))
+    source = resolve_raw_bytes_source(input, :wire_bytes)
+    decode_raw_bytes(raw, decode_opts(input), source)
   end
 
-  # Synthetic map path (no `:raw_json` supplied, e.g. unit tests constructing
-  # intents from Elixir maps directly).
+  # Primary wire-bytes path: `:raw_json` is explicitly present (including empty
+  # `""` or `nil` when the parser saw a tool_use with missing arguments).
+  defp decode_args(%{raw_json: raw} = input)
+       when is_binary(raw) or (is_nil(raw) and not is_map_key(input, :tool_args)) do
+    source = resolve_raw_bytes_source(input, :wire_bytes)
+    decode_raw_bytes(raw, decode_opts(input), source)
+  end
+
+  # Parsed-map fallback path (original provider wire bytes were unavailable,
+  # e.g. synthetic unit tests or freeform custom-tool wrappers). Explicitly
+  # tagged `:reconstructed_from_map` (or `:synthetic_wrapper` when specified)
+  # so reconstructed JSON is never silently treated as verbatim wire bytes.
   defp decode_args(%{tool_args: args} = input) when is_map(args) do
     opts = decode_opts(input)
+    source = resolve_raw_bytes_source(input, :reconstructed_from_map)
 
     case ToolArgsDecode.encode_term_to_json(args) do
       {:ok, synthetic_raw} ->
@@ -243,7 +294,7 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
             {:ok,
              %{
                tool_args: res.envelope["value"],
-               tool_args_hash: res.decoded_hash,
+               tool_args_hash: raw_hash,
                raw_args_hash: raw_hash,
                decoded_args_hash: res.decoded_hash,
                decoded_envelope: res.envelope,
@@ -252,7 +303,8 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
                tool_args_readable: true,
                tool_args_unreadable_reason: nil,
                tool_args_unreadable_explanation: nil,
-               raw_json: synthetic_raw
+               raw_json: synthetic_raw,
+               raw_bytes_source: source
              }}
 
           {:error, reason, explanation} ->
@@ -268,7 +320,8 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
                tool_args_readable: false,
                tool_args_unreadable_reason: reason,
                tool_args_unreadable_explanation: explanation,
-               raw_json: synthetic_raw
+               raw_json: synthetic_raw,
+               raw_bytes_source: source
              }}
         end
 
@@ -279,7 +332,7 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
 
   defp decode_args(_other), do: {:error, {:invalid, :tool_args}}
 
-  defp decode_raw_bytes(raw, opts) do
+  defp decode_raw_bytes(raw, opts, source) do
     raw_bytes = if is_binary(raw), do: raw, else: <<>>
     raw_hash = ToolArgsDecode.hash_bytes(raw_bytes)
 
@@ -288,7 +341,7 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
         {:ok,
          %{
            tool_args: res.envelope["value"],
-           tool_args_hash: res.decoded_hash,
+           tool_args_hash: res.raw_hash,
            raw_args_hash: res.raw_hash,
            decoded_args_hash: res.decoded_hash,
            decoded_envelope: res.envelope,
@@ -297,7 +350,8 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
            tool_args_readable: true,
            tool_args_unreadable_reason: nil,
            tool_args_unreadable_explanation: nil,
-           raw_json: raw_bytes
+           raw_json: raw_bytes,
+           raw_bytes_source: source
          }}
 
       {:error, reason, explanation} ->
@@ -313,10 +367,17 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntent do
            tool_args_readable: false,
            tool_args_unreadable_reason: reason,
            tool_args_unreadable_explanation: explanation,
-           raw_json: raw_bytes
+           raw_json: raw_bytes,
+           raw_bytes_source: source
          }}
     end
   end
+
+  defp resolve_raw_bytes_source(%{raw_bytes_source: src}, _default)
+       when src in [:wire_bytes, :reconstructed_from_map, :synthetic_wrapper],
+       do: src
+
+  defp resolve_raw_bytes_source(_input, default), do: default
 
   defp decode_opts(input) do
     []

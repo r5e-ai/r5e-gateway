@@ -54,7 +54,12 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridgeTest do
       WebSocketBridge.upgrade(conn,
         llm_provider_config: cfg,
         tenant_id: tenant_id,
-        parser_module: Recurse.Gateway.LlmProxy.WebSocketBridgeTest.NoopParser
+        parser_module:
+          Keyword.get(
+            opts,
+            :parser_module,
+            Recurse.Gateway.LlmProxy.WebSocketBridgeTest.NoopParser
+          )
       )
     end
   end
@@ -113,10 +118,12 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridgeTest do
       ws_state = send_frame(ws_state, {:text, "hello"})
 
       assert {:ok, ws_state, frames} = recv_until_text(ws_state, 5_000)
-      texts = Enum.flat_map(frames, fn
-        {:text, body} -> [body]
-        _ -> []
-      end)
+
+      texts =
+        Enum.flat_map(frames, fn
+          {:text, body} -> [body]
+          _ -> []
+        end)
 
       assert "echo:hello" in texts
 
@@ -210,7 +217,11 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridgeTest do
         )
         |> Enum.to_list()
 
-      ok_count = Enum.count(results, fn {:ok, :ok} -> true; _ -> false end)
+      ok_count =
+        Enum.count(results, fn
+          {:ok, :ok} -> true
+          _ -> false
+        end)
 
       # Allow up to 5 flaky connections; 90%+ success demonstrates
       # absence of head-of-line blocking. Anything below is a real
@@ -218,6 +229,161 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridgeTest do
       assert ok_count >= 45,
              "only #{ok_count}/50 connections completed — head-of-line blocking suspected; " <>
                "results=#{inspect(results)}"
+    end
+  end
+
+  describe "live tool JSON Schema resolution on WebSocket frames" do
+    test "captures declared tools[*].parameters from client response.create frames so integer amount 500 projects as Cedar Decimal",
+         %{upstream: upstream} do
+      alias Recurse.Gateway.Policy.Active
+      alias Recurse.Gateway.PolicyBundleRef
+      alias Recurse.Shared.LlmProxy.Parsers.OpenaiResponses
+
+      decimal_bundle = ~S"""
+      permit (
+        principal,
+        action == Action::"invoke_tool",
+        resource == ToolUse::"pay"
+      ) when {
+        context has tool_args
+        && context.tool_args has amount
+        && context.tool_args.amount.lessThanOrEqual(decimal("500.5"))
+      };
+      """
+
+      hash = Recurse.Cedar.canonical_hash(decimal_bundle)
+      previous_active = Active.current()
+
+      Active.update(%Active{
+        source: :filesystem,
+        source_ref: "ws-schema-decimal",
+        loaded_at: DateTime.utc_now(),
+        bundle: %PolicyBundleRef{
+          bundle_id: Base.encode16(hash, case: :lower),
+          canonical_hash: hash,
+          loaded_at: DateTime.utc_now(),
+          evaluator_handle: decimal_bundle,
+          bundle_bytes: decimal_bundle
+        }
+      })
+
+      cfg = %LlmProviderConfig{
+        tenant_id: "01TEN_WS_SCHEMA",
+        provider: "openai",
+        upstream_host: "127.0.0.1",
+        upstream_port: upstream.port,
+        transport_modes: ["wss"],
+        auth_mode: :bearer,
+        api_format: :openai_responses,
+        enabled: true,
+        metadata: %{"scheme" => "http"}
+      }
+
+      {:ok, schema_bridge_pid} =
+        Bandit.start_link(
+          plug:
+            {BridgeTestEndpoint,
+             llm_provider_config: cfg,
+             tenant_id: "01TEN_WS_SCHEMA",
+             parser_module: OpenaiResponses},
+          port: 0
+        )
+
+      {:ok, {_addr, schema_port}} = ThousandIsland.listener_info(schema_bridge_pid)
+
+      on_exit(fn ->
+        try do
+          Process.exit(schema_bridge_pid, :shutdown)
+        catch
+          _, _ -> :ok
+        end
+
+        case previous_active do
+          {:ok, active} -> Active.update(active)
+          _ -> Active.erase()
+        end
+      end)
+
+      MockWebsocketUpstream.expect(upstream, fn
+        {:text, payload}, state ->
+          if String.contains?(payload, "response.create") do
+            frames = [
+              {:text,
+               ~s({"type":"response.created","response":{"id":"resp_ws_1","model":"openai-test-model","status":"in_progress"}})},
+              {:text,
+               ~s({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_ws_500","name":"pay","arguments":""}})},
+              {:text,
+               ~s({"type":"response.function_call_arguments.delta","item_id":"fc_1","call_id":"call_ws_500","delta":"{\\"amount\\":500}"})},
+              {:text,
+               ~s({"type":"response.function_call_arguments.done","item_id":"fc_1","call_id":"call_ws_500","arguments":"{\\"amount\\":500}"})},
+              {:text,
+               ~s({"type":"response.completed","response":{"id":"resp_ws_1","status":"completed"}})}
+            ]
+
+            {:push, frames, state}
+          else
+            {:ok, state}
+          end
+
+        _, state ->
+          {:ok, state}
+      end)
+
+      {:ok, ws_state} = open_client_ws(schema_port)
+
+      client_req =
+        JSON.encode!(%{
+          "type" => "response.create",
+          "model" => "openai-test-model",
+          "tools" => [
+            %{
+              "type" => "function",
+              "name" => "pay",
+              "parameters" => %{
+                "type" => "object",
+                "properties" => %{"amount" => %{"type" => "number"}}
+              }
+            }
+          ]
+        })
+
+      ws_state = send_frame(ws_state, {:text, client_req})
+
+      {:ok, ws_state, frames} = recv_until_completed(ws_state, 5_000, [])
+
+      texts =
+        Enum.flat_map(frames, fn
+          {:text, body} -> [body]
+          _ -> []
+        end)
+
+      joined = Enum.join(texts, "\n")
+
+      # With declared tool schema `"amount": {"type": "number"}`, `500` projected as Decimal(500.0) <= 500.5 -> ALLOWED!
+      assert joined =~ "call_ws_500"
+      assert joined =~ ~s("name":"pay")
+      refute joined =~ "blocked by org policy"
+
+      close_ws(ws_state)
+    end
+  end
+
+  defp recv_until_completed(state, timeout, acc) do
+    case recv_until_text(state, timeout) do
+      {:ok, state, frames} ->
+        combined = acc ++ frames
+
+        if Enum.any?(combined, fn
+             {:text, body} -> String.contains?(body, "response.completed")
+             _ -> false
+           end) do
+          {:ok, state, combined}
+        else
+          recv_until_completed(state, timeout, combined)
+        end
+
+      other ->
+        other
     end
   end
 

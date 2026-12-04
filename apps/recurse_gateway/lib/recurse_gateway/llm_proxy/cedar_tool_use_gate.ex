@@ -19,11 +19,15 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
        and supplied through typed Rust constructors (`typed_context_fields`)
        when readable and under the configured size threshold; otherwise only
        fingerprints and readability metadata are exposed.
-    2. Looks up the cached decision using `cache_key/3`
-       (`{tenant, model, session_id, principal_groups, principal_id, tool_name,
-       args_readable, args_unreadable_reason, args_inlined, args_fingerprint,
-       cedar_bundle_hash, deny_on_any_policy_error, tool_schema}`) to skip the
-       Cedar NIF on identical repeat tool calls without cross-scoping leakage.
+    2. Looks up the cached decision using `cache_key/3` bound to every
+       policy-visible input (`principal.id`, `principal.kind`,
+       `chatgpt_account_id`, `principal_groups`, `tenant`, `model`,
+       `session_id`, `tool_name`, `upstream_domain`, `upstream_route_id`,
+       `upstream_zdr_pinned`, `transport`, `args_readable`,
+       `args_unreadable_reason`, `args_inlined`, `tool_args_size_bytes`,
+       `raw_args_hash`, `decoded_args_hash`, `tool_schema_hash`,
+       `deny_on_any_policy_error`, and `cedar_bundle_hash`) to skip the Cedar
+       NIF on identical repeat tool calls without cross-scoping leakage.
     3. On miss: invokes the Cedar Rustler NIF
        (`Recurse.Cedar.evaluate_with_entities/3`) against the
        call-start bundle snapshot and inspects per-policy evaluation errors.
@@ -147,6 +151,7 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
           optional(:args_inline_threshold_bytes) => pos_integer(),
           optional(:deny_on_any_policy_error) => boolean(),
           optional(:tool_schema) => map() | nil,
+          optional(:tool_schemas) => %{optional(String.t()) => map()},
           optional(:cache) => keyword()
         }
 
@@ -168,11 +173,21 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
           optional(:policy_errors) => [Cedar.policy_error()]
         }
 
+  @type evaluation_source :: :cedar | :cache | :error
+
   @type eval_meta :: %{
-          source: :cache | :live | :pre_cedar,
+          source: :cache | :live | :pre_cedar | :error,
+          evaluation_source: evaluation_source(),
           cached: boolean(),
+          cache_hit: boolean(),
           args_inlined: boolean(),
-          args_readable: boolean()
+          args_readable: boolean(),
+          cedar_decision: :allow | :deny | nil,
+          effective_disposition: :allow | :deny | :error,
+          errored_forbid_policies: [String.t()],
+          args_uncomparable_paths: [String.t()],
+          args_null_paths: [String.t()],
+          cached_from_decision_ref: String.t() | nil
         }
 
   @type decision :: {:allow} | {:deny, deny_reason()} | {:error, atom()}
@@ -203,26 +218,21 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
 
   @doc """
   Evaluate a single `ToolUseIntent` and return `{decision, meta}` where `meta`
-  explicitly distinguishes cached reuse (`source: :cache, cached: true`) from a
-  live Cedar evaluation (`source: :live, cached: false`) or pre-Cedar rejection
-  (`source: :pre_cedar, cached: false`).
+  explicitly carries the real evaluation outcome (`evaluation_source: :cedar |
+  :cache | :error`, `args_inlined`, `args_readable`, `cedar_decision`,
+  `effective_disposition`, `errored_forbid_policies`, `cache_hit`,
+  `args_uncomparable_paths`, `args_null_paths`, and `cached_from_decision_ref`)
+  so `Provenance.Call` records exact provenance without reconstructing policy
+  evaluation inputs from thresholds.
   """
   @spec evaluate_with_meta(ToolUseIntent.t(), gate_context()) :: {decision(), eval_meta()}
   def evaluate_with_meta(%ToolUseIntent{} = intent, %{bundle: %PolicyBundleRef{} = bundle} = ctx) do
-    args_inlined = args_inlined?(intent, ctx)
     args_readable = intent.tool_args_readable == true
 
     if valid_tool_name?(intent.tool_name) do
-      {decision, source} = evaluate_cached(intent, ctx, bundle)
-      emit_evaluation_telemetry(intent, decision, source, args_inlined)
-
-      {decision,
-       %{
-         source: source,
-         cached: source == :cache,
-         args_inlined: args_inlined,
-         args_readable: args_readable
-       }}
+      {decision, meta} = evaluate_cached(intent, ctx, bundle, args_readable)
+      emit_evaluation_telemetry(intent, decision, meta)
+      {decision, meta}
     else
       Logger.info(fn ->
         "cedar_tool_use_gate: tool name outside the safe charset " <>
@@ -237,59 +247,83 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
            suggested_alternative: nil
          }}
 
-      emit_evaluation_telemetry(intent, decision, :pre_cedar, args_inlined)
+      meta = %{
+        source: :pre_cedar,
+        evaluation_source: :error,
+        cached: false,
+        cache_hit: false,
+        args_inlined: false,
+        args_readable: args_readable,
+        cedar_decision: nil,
+        effective_disposition: :deny,
+        errored_forbid_policies: [],
+        args_uncomparable_paths: [],
+        args_null_paths: [],
+        cached_from_decision_ref: nil
+      }
 
-      {decision,
-       %{
-         source: :pre_cedar,
-         cached: false,
-         args_inlined: args_inlined,
-         args_readable: args_readable
-       }}
+      emit_evaluation_telemetry(intent, decision, meta)
+      {decision, meta}
     end
   end
 
-  def evaluate_with_meta(_intent, _context) do
+  def evaluate_with_meta(intent, _context) do
+    args_readable = match?(%ToolUseIntent{tool_args_readable: true}, intent)
+
     {{:error, :no_bundle},
-     %{source: :pre_cedar, cached: false, args_inlined: false, args_readable: false}}
+     %{
+       source: :pre_cedar,
+       evaluation_source: :error,
+       cached: false,
+       cache_hit: false,
+       args_inlined: false,
+       args_readable: args_readable,
+       cedar_decision: nil,
+       effective_disposition: :error,
+       errored_forbid_policies: [],
+       args_uncomparable_paths: [],
+       args_null_paths: [],
+       cached_from_decision_ref: nil
+     }}
   end
 
   @doc """
-  Build the hardened `DecisionCache` key for `{intent, context, bundle}`.
+  Build the complete `DecisionCache` key for `{intent, context, bundle}`.
 
-  Includes tenant, model, session_id, sorted principal groups, principal id,
-  tool name, argument readability + unreadable reason, whether arguments were
-  inlined, the appropriate args fingerprint (`decoded_args_hash` when inlined
-  and readable, `raw_args_hash` otherwise), the Cedar bundle hash,
-  `deny_on_any_policy_error`, and any `tool_schema`.
+  Binds the key to every policy-visible input (entity attributes, request
+  context fields, argument hashes & sizes, resolved tool schema hash, active
+  disposition posture, and Cedar bundle hash).
   """
   @spec cache_key(ToolUseIntent.t(), gate_context(), PolicyBundleRef.t()) :: DecisionCache.key()
   def cache_key(%ToolUseIntent{} = intent, %{} = context, %PolicyBundleRef{} = bundle) do
     args_readable = intent.tool_args_readable == true
     args_unreadable_reason = intent.tool_args_unreadable_reason
     args_inlined = args_inlined?(intent, context)
-
-    args_fingerprint =
-      if args_inlined and args_readable and is_binary(intent.decoded_args_hash) do
-        intent.decoded_args_hash
-      else
-        intent.raw_args_hash || intent.tool_args_hash
-      end
+    raw_args_hash = intent.raw_args_hash || intent.tool_args_hash
+    schema_hash = tool_schema_hash(resolve_tool_schema(context, intent.tool_name))
 
     {
+      context.principal.id,
+      context.principal.kind,
+      Map.get(context.principal, :chatgpt_account_id) || "",
+      context.principal |> extract_groups() |> Enum.uniq() |> Enum.sort(),
       context.tenant,
       context.model,
       context.session_id,
-      context.principal |> extract_groups() |> Enum.sort(),
-      context.principal.id,
       intent.tool_name,
+      context.upstream_domain,
+      Map.get(context, :upstream_route_id, ""),
+      Map.get(context, :upstream_zdr_pinned, false) == true,
+      context.transport,
       args_readable,
       args_unreadable_reason,
       args_inlined,
-      args_fingerprint,
-      bundle.canonical_hash,
+      intent.tool_args_size_bytes,
+      raw_args_hash,
+      intent.decoded_args_hash,
+      schema_hash,
       Map.get(context, :deny_on_any_policy_error, false) == true,
-      Map.get(context, :tool_schema)
+      bundle.canonical_hash
     }
   end
 
@@ -373,36 +407,106 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
   defp describe_shape(v) when is_binary(v), do: "binary of #{byte_size(v)} bytes"
   defp describe_shape(_), do: "non-binary"
 
-  defp evaluate_cached(intent, context, bundle) do
+  defp evaluate_cached(intent, context, bundle, args_readable) do
     cache_opts = Map.get(context, :cache, [])
     key = cache_key(intent, context, bundle)
 
     case DecisionCache.get(key, cache_opts) do
-      {:hit, value} ->
-        {value, :cache}
+      {:hit, cached_entry} ->
+        {decision, snapshot} = unpack_cached_entry(cached_entry, intent, context)
+        {decision, build_eval_meta(decision, :cache, args_readable, snapshot)}
 
       :miss ->
-        {decision, cacheable?} = evaluate_uncached(intent, context, bundle)
+        {decision, cacheable?, snapshot} = evaluate_uncached(intent, context, bundle)
 
         if cacheable? and not match?({:error, _}, decision) do
-          DecisionCache.put(key, decision, cache_opts)
+          DecisionCache.put(key, {:cached_eval, decision, snapshot}, cache_opts)
         end
 
-        {decision, :live}
+        eval_kind = if match?({:error, _}, decision), do: :error, else: :cedar
+        {decision, build_eval_meta(decision, eval_kind, args_readable, snapshot)}
     end
   end
 
-  defp emit_evaluation_telemetry(intent, decision, source, args_inlined) do
+  defp unpack_cached_entry({:cached_eval, decision, %{} = snapshot}, _intent, _context),
+    do: {decision, snapshot}
+
+  defp unpack_cached_entry(decision, intent, context) do
+    {decision,
+     %{
+       args_inlined: args_inlined?(intent, context),
+       args_uncomparable_paths: [],
+       args_null_paths: [],
+       cached_from_decision_ref: nil
+     }}
+  end
+
+  defp build_eval_meta(_decision, :error, args_readable, _snapshot) do
+    %{
+      source: :error,
+      evaluation_source: :error,
+      cached: false,
+      cache_hit: false,
+      args_inlined: false,
+      args_readable: args_readable,
+      cedar_decision: nil,
+      effective_disposition: :error,
+      errored_forbid_policies: [],
+      args_uncomparable_paths: [],
+      args_null_paths: [],
+      cached_from_decision_ref: nil
+    }
+  end
+
+  defp build_eval_meta(decision, eval_source, args_readable, snapshot)
+       when eval_source in [:cedar, :cache] do
+    cache_hit? = eval_source == :cache
+
+    %{
+      source: if(cache_hit?, do: :cache, else: :live),
+      evaluation_source: eval_source,
+      cached: cache_hit?,
+      cache_hit: cache_hit?,
+      args_inlined: Map.get(snapshot, :args_inlined, false) == true,
+      args_readable: args_readable,
+      cedar_decision: decision_cedar_decision(decision),
+      effective_disposition: decision_effective_disposition(decision),
+      errored_forbid_policies: decision_errored_forbid_policies(decision),
+      args_uncomparable_paths: Map.get(snapshot, :args_uncomparable_paths, []),
+      args_null_paths: Map.get(snapshot, :args_null_paths, []),
+      cached_from_decision_ref:
+        if(cache_hit?, do: Map.get(snapshot, :cached_from_decision_ref), else: nil)
+    }
+  end
+
+  defp decision_cedar_decision({:allow}), do: :allow
+  defp decision_cedar_decision({:deny, %{cedar_decision: d}}) when d in [:allow, :deny], do: d
+  defp decision_cedar_decision({:deny, _}), do: :deny
+  defp decision_cedar_decision(_), do: nil
+
+  defp decision_effective_disposition({:allow}), do: :allow
+  defp decision_effective_disposition({:deny, _}), do: :deny
+  defp decision_effective_disposition(_), do: :error
+
+  defp decision_errored_forbid_policies({:deny, %{errored_forbid_policies: ids}})
+       when is_list(ids),
+       do: ids
+
+  defp decision_errored_forbid_policies(_), do: []
+
+  defp emit_evaluation_telemetry(intent, decision, meta) do
     :telemetry.execute(
       [:recurse, :llm_proxy, :cedar_gate, :evaluation],
       %{count: 1},
       %{
-        source: source,
-        cached: source == :cache,
+        source: meta.source,
+        evaluation_source: meta.evaluation_source,
+        cached: meta.cached,
+        cache_hit: meta.cache_hit,
         decision: decision_tag(decision),
         tool_name: intent.tool_name,
-        args_readable: intent.tool_args_readable == true,
-        args_inlined: args_inlined
+        args_readable: meta.args_readable,
+        args_inlined: meta.args_inlined
       }
     )
   end
@@ -419,7 +523,7 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
   """
   @spec build_cedar_context(ToolUseIntent.t(), gate_context()) :: map()
   def build_cedar_context(%ToolUseIntent{} = intent, %{} = context) do
-    {base, typed_fields} = build_cedar_request_inputs(intent, context)
+    {base, typed_fields, _meta} = build_cedar_request_inputs(intent, context)
 
     if Map.has_key?(typed_fields, "tool_args") do
       Map.put(base, "tool_args", intent.tool_args)
@@ -434,7 +538,12 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
     {typed_fields, uncomparable_paths, null_paths} =
       project_inlined_args(intent, context, inline?)
 
+    # Never report `tool_args_inlined: true` if `tool_args` was not actually
+    # emitted into `typed_fields` (e.g., fallback projection failure).
+    actual_inlined? = Map.has_key?(typed_fields, "tool_args")
+
     raw_hash = intent.raw_args_hash || intent.tool_args_hash
+    raw_hash_hex = Base.encode16(raw_hash, case: :lower)
 
     decoded_hash_hex =
       if is_binary(intent.decoded_args_hash),
@@ -442,13 +551,13 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
         else: ""
 
     base = %{
-      "tool_args_hash" => Base.encode16(intent.tool_args_hash, case: :lower),
-      "raw_args_hash" => Base.encode16(raw_hash, case: :lower),
+      "tool_args_hash" => raw_hash_hex,
+      "raw_args_hash" => raw_hash_hex,
       "decoded_args_hash" => decoded_hash_hex,
       "tool_args_size_bytes" => intent.tool_args_size_bytes,
       "tool_args_readable" => intent.tool_args_readable == true,
       "tool_args_unreadable_reason" => unreadable_reason_string(intent),
-      "tool_args_inlined" => inline?,
+      "tool_args_inlined" => actual_inlined?,
       "tool_args_uncomparable_paths" => uncomparable_paths,
       "tool_args_null_paths" => null_paths,
       "model" => context.model,
@@ -469,20 +578,37 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
       "parallel_tool_call_index" => parallel_index_or(-1, context, intent)
     }
 
-    {base, typed_fields}
+    snapshot = %{
+      args_inlined: actual_inlined?,
+      args_uncomparable_paths: uncomparable_paths,
+      args_null_paths: null_paths,
+      cached_from_decision_ref: nil
+    }
+
+    {base, typed_fields, snapshot}
   end
 
   defp project_inlined_args(_intent, _context, false), do: {%{}, [], []}
 
-  defp project_inlined_args(%ToolUseIntent{decoded_envelope: %{} = env}, context, true) do
-    proj = CedarArgsProjection.project(env, tool_schema: Map.get(context, :tool_schema))
-    {%{"tool_args" => proj.typed_tool_args}, proj.uncomparable_paths, proj.null_paths}
+  defp project_inlined_args(%ToolUseIntent{decoded_envelope: %{} = env} = intent, context, true) do
+    schema = resolve_tool_schema(context, intent.tool_name)
+    proj = CedarArgsProjection.project(env, tool_schema: schema)
+
+    {%{
+       "tool_args" => proj.typed_tool_args,
+       "tool_args_text" => proj.typed_tool_args_text
+     }, proj.uncomparable_paths, proj.null_paths}
   end
 
-  defp project_inlined_args(%ToolUseIntent{tool_args: %{} = args}, context, true) do
-    case CedarArgsProjection.project_term(args, tool_schema: Map.get(context, :tool_schema)) do
+  defp project_inlined_args(%ToolUseIntent{tool_args: %{} = args} = intent, context, true) do
+    schema = resolve_tool_schema(context, intent.tool_name)
+
+    case CedarArgsProjection.project_term(args, tool_schema: schema) do
       {:ok, proj, _decoded} ->
-        {%{"tool_args" => proj.typed_tool_args}, proj.uncomparable_paths, proj.null_paths}
+        {%{
+           "tool_args" => proj.typed_tool_args,
+           "tool_args_text" => proj.typed_tool_args_text
+         }, proj.uncomparable_paths, proj.null_paths}
 
       {:error, _reason, _explanation} ->
         {%{}, [], []}
@@ -577,11 +703,17 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
 
   @doc """
   Wire-friendly: assemble the per-intent `gate_context` from a base and
-  the intent's `parallel_index`. Used by the proxy dispatch loop.
+  the intent's `parallel_index` plus any per-tool JSON Schema declared in
+  `base[:tool_schemas]` for `intent.tool_name`. Used by the proxy dispatch loop.
   """
   @spec gate_context_for_intent(map(), ToolUseIntent.t()) :: gate_context()
-  def gate_context_for_intent(base, %ToolUseIntent{parallel_index: idx}) do
-    Map.put(base, :parallel_tool_call_index, idx)
+  def gate_context_for_intent(base, %ToolUseIntent{parallel_index: idx, tool_name: tool_name}) do
+    ctx = Map.put(base, :parallel_tool_call_index, idx)
+
+    case resolve_tool_schema(base, tool_name) do
+      %{} = schema -> Map.put(ctx, :tool_schema, schema)
+      nil -> ctx
+    end
   end
 
   @doc """
@@ -607,7 +739,7 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
   # ---------------------------------------------------------------------------
 
   defp evaluate_uncached(intent, context, bundle) do
-    {cedar_context, typed_fields} = build_cedar_request_inputs(intent, context)
+    {cedar_context, typed_fields, snapshot} = build_cedar_request_inputs(intent, context)
     principal_uid = principal_uid(context.principal)
     resource_uid = ~s[ToolUse::"#{cedar_escape(intent.tool_name)}"]
     action_uid = ~s[Action::"invoke_tool"]
@@ -618,7 +750,8 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
          {:ok, %{decision: decision, matched_policies: matched} = eval_result} <-
            evaluate_bundle(bundle, request_json, entities_json) do
       errors = Map.get(eval_result, :errors, [])
-      finalize_decision(decision, matched, errors, intent, context)
+      {final_decision, cacheable?} = finalize_decision(decision, matched, errors, intent, context)
+      {final_decision, cacheable?, snapshot}
     else
       {:error, reason} ->
         Logger.warning(fn ->
@@ -626,7 +759,13 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
             "tool=#{inspect(intent.tool_name)} principal=#{inspect(context.principal.id)}"
         end)
 
-        {{:error, :cedar_eval_error}, false}
+        {{:error, :cedar_eval_error}, false,
+         %{
+           args_inlined: false,
+           args_uncomparable_paths: [],
+           args_null_paths: [],
+           cached_from_decision_ref: nil
+         }}
     end
   end
 
@@ -821,6 +960,26 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
     do: Enum.map(groups, &to_string/1)
 
   defp extract_groups(_), do: []
+
+  defp resolve_tool_schema(%{tool_schema: %{} = schema}, _tool_name), do: schema
+
+  defp resolve_tool_schema(%{tool_schemas: %{} = schemas}, tool_name) when is_binary(tool_name) do
+    case Map.get(schemas, tool_name) do
+      %{} = schema -> schema
+      _ -> nil
+    end
+  end
+
+  defp resolve_tool_schema(_context, _tool_name), do: nil
+
+  defp tool_schema_hash(nil), do: nil
+
+  defp tool_schema_hash(%{} = schema) do
+    case ToolArgsDecode.canonicalize_term(schema) do
+      {:ok, canonical} -> ToolArgsDecode.hash_bytes(canonical)
+      {:error, _} -> ToolArgsDecode.hash_bytes(:erlang.term_to_binary(schema, [:deterministic]))
+    end
+  end
 
   # Per-intent override beats per-context default when both present.
   defp parallel_index_or(default, context, intent) do
