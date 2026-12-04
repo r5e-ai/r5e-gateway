@@ -16,30 +16,30 @@ imports:: {}
 types::
   Digest::
     type: "string"
-    pattern: "^sha256:[0-9a-f]{64}$"
+    pattern: "^[a-z0-9-]+:[0-9a-f]+$"
 
   BytesAddress::
     type: "string"
-    pattern: "^bytes:sha256:[0-9a-f]{64}$"
+    pattern: "^bytes:[a-z0-9-]+:[0-9a-f]+$"
 
   EvidenceRef::
     type: "string"
     description: "The identity of one signed evidence record."
-    pattern: "^evidence:sha256:[0-9a-f]{64}$"
+    pattern: "^evidence:[a-z0-9-]+:[0-9a-f]+$"
 
   ExactRef::
     type: "string"
     description: "An exact reference to content, a record or a Core event."
-    pattern: "^(evidence|bytes|event):sha256:[0-9a-f]{64}$"
+    pattern: "^(evidence|bytes|event):[a-z0-9-]+:[0-9a-f]+$"
 
   DefinitionRef::
     type: "string"
     description: "One kind within a package: the content reference of the package manifest, then the kind path."
-    pattern: "^bytes:sha256:[0-9a-f]{64}#[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+$"
+    pattern: "^bytes:[a-z0-9-]+:[0-9a-f]+#[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+$"
 
   KeyId::
     type: "string"
-    pattern: "^key:[a-z0-9-]+:sha256:[0-9a-f]{64}$"
+    pattern: "^key:[a-z0-9-]+:[a-z0-9-]+:[0-9a-f]+$"
 
   PublicKey::
     type: "object"

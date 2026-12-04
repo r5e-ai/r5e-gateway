@@ -7,7 +7,7 @@ defmodule Recurse.Provenance.Evidence do
   hash of its Core canonical bytes; the signature is not part of it.
   """
 
-  alias Recurse.Provenance.{Definitions, Ref, Schema}
+  alias Recurse.Provenance.{Definitions, Ref, Schema, Suite}
   alias RecurseVerify.Canonical
 
   @type t :: %{String.t() => term()}
@@ -63,8 +63,9 @@ defmodule Recurse.Provenance.Evidence do
   end
 
   @doc "The `evidence:` reference of canonical payload bytes."
-  @spec ref(binary()) :: Ref.t()
-  def ref(payload) when is_binary(payload), do: Ref.evidence(payload)
+  @spec ref(binary(), Suite.t()) :: Ref.t()
+  def ref(payload, suite \\ Suite.default()) when is_binary(payload),
+    do: Ref.evidence(payload, suite)
 
   @doc """
   Check an evidence value: the common envelope, the ordering of `causes`,
@@ -83,15 +84,17 @@ defmodule Recurse.Provenance.Evidence do
   """
   @spec validate(t(), keyword()) :: {:ok, :validated | :body_unsupported} | {:error, [problem()]}
   def validate(evidence, opts \\ []) do
-    with :ok <- Schema.validate(Definitions.envelope_schema(), evidence),
+    suite = Suite.resolve(Keyword.get(opts, :suite))
+
+    with :ok <- Schema.validate(Definitions.envelope_schema(), evidence, suite),
          :ok <- causes_ordered(evidence),
-         {:ok, status} <- body(evidence, opts),
+         {:ok, status} <- body(evidence, opts, suite),
          :ok <- session_agrees(evidence) do
       {:ok, status}
     end
   end
 
-  defp body(evidence, opts) do
+  defp body(evidence, opts, suite) do
     fetch_bytes = Keyword.get(opts, :definitions, fn _ref -> :error end)
 
     case Definitions.check(
@@ -99,7 +102,9 @@ defmodule Recurse.Provenance.Evidence do
            evidence["schemaRef"],
            evidence["body"],
            fetch_bytes,
-           Keyword.get(opts, :signers)
+           Keyword.get(opts, :signers),
+           suite: suite,
+           evidence: evidence
          ) do
       :ok ->
         {:ok, :validated}
@@ -108,11 +113,20 @@ defmodule Recurse.Provenance.Evidence do
       :unavailable ->
         {:ok, :body_unsupported}
 
+      {:error, :core_definition_mismatch} ->
+        {:error, [{"/coreDefinition", "core_definition_mismatch"}]}
+
       {:error, :definition_is_for_another_kind} ->
         {:error, [{"/schemaRef", "definition_is_for_another_kind"}]}
 
       {:error, :signature_count_differs} ->
         {:error, [{"/signatures", "signature_count_differs_from_definition"}]}
+
+      {:error, :algorithm_not_allowed_for_role} ->
+        {:error, [{"/roleAlgorithm", "algorithm_not_allowed_for_role"}]}
+
+      {:error, :body_does_not_match_definition} ->
+        {:error, [{"/body", "body_does_not_match_definition"}]}
 
       {:error, violations} ->
         {:error, Enum.map(violations, &{"/body" <> String.trim_leading(&1.path, "$"), &1.code})}

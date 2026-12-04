@@ -12,8 +12,10 @@ defmodule Recurse.Provenance.Schema do
   definition can declare a rule this implementation would silently skip.
   """
 
+  alias Recurse.Provenance.Suite
+
   @assertions ~w[type properties required additionalProperties propertyNames minProperties
-                 enum const pattern minLength minimum items uniqueItems minItems maxItems
+                 enum const pattern minLength minimum maximum items uniqueItems minItems maxItems
                  anyOf oneOf allOf if then else $ref format]
   @annotations ~w[$schema $id $comment $defs title description contentEncoding]
   @forbidden ~w[$anchor $dynamicAnchor $dynamicRef]
@@ -210,62 +212,75 @@ defmodule Recurse.Provenance.Schema do
   @doc """
   Validate `value` against a self-contained schema document.
 
+  When `suite` is provided, string `pattern` assertions also enforce the
+  suite's active hash tag and digest length on ref, key ID, and digest
+  patterns.
+
   Returns `:ok` or `{:error, problems}`, each problem a `{path, message}`
   pair naming where the value failed.
   """
-  @spec validate(map(), term()) :: :ok | {:error, [problem()]}
-  def validate(document, value) when is_map(document) do
-    case v(document, value, document, "") do
+  @spec validate(map(), term(), Suite.t() | nil) :: :ok | {:error, [problem()]}
+  def validate(document, value, suite \\ nil) when is_map(document) do
+    case v(document, value, document, "", suite) do
       [] -> :ok
       problems -> {:error, Enum.reverse(problems)}
     end
   end
 
   @doc "Whether `value` satisfies the schema document."
-  @spec valid?(map(), term()) :: boolean()
-  def valid?(document, value), do: validate(document, value) == :ok
+  @spec valid?(map(), term(), Suite.t() | nil) :: boolean()
+  def valid?(document, value, suite \\ nil), do: validate(document, value, suite) == :ok
 
-  defp v(true, _value, _root, _path), do: []
-  defp v(false, _value, _root, path), do: [{path, "no value is allowed here"}]
+  defp v(true, _value, _root, _path, _suite), do: []
+  defp v(false, _value, _root, path, _suite), do: [{path, "no value is allowed here"}]
 
-  defp v(schema, value, root, path) when is_map(schema) do
+  defp v(schema, value, root, path, suite) when is_map(schema) do
     Enum.reduce(schema, [], fn {key, arg}, problems ->
-      keyword(key, arg, schema, value, root, path) ++ problems
+      keyword(key, arg, schema, value, root, path, suite) ++ problems
     end)
   end
 
-  defp keyword("$ref", "#" <> pointer, _s, value, root, path),
-    do: v(resolve_pointer!(root, pointer), value, root, path)
+  defp keyword("$ref", "#" <> pointer, _s, value, root, path, suite),
+    do: v(resolve_pointer!(root, pointer), value, root, path, suite)
 
-  defp keyword("type", types, _s, value, _root, path) do
+  defp keyword("type", types, _s, value, _root, path, _suite) do
     if Enum.any?(List.wrap(types), &type?(&1, value)),
       do: [],
       else: [{path, "expected #{Enum.join(List.wrap(types), " or ")}"}]
   end
 
-  defp keyword("const", const, _s, value, _root, path),
+  defp keyword("const", const, _s, value, _root, path, _suite),
     do: if(value === const, do: [], else: [{path, "must equal #{inspect(const)}"}])
 
-  defp keyword("enum", options, _s, value, _root, path),
+  defp keyword("enum", options, _s, value, _root, path, _suite),
     do: if(value in options, do: [], else: [{path, "must be one of #{inspect(options)}"}])
 
-  defp keyword("pattern", pattern, _s, value, _root, path) when is_binary(value),
+  defp keyword("pattern", pattern, _s, value, _root, path, suite) when is_binary(value) do
     # `$` must mean the very end of the string. By default it also
     # matches before a final newline, which other languages' engines
     # do not do, and a reference with a newline after it is not one.
-    do:
-      if(Regex.match?(Regex.compile!(pattern, [:dollar_endonly]), value),
-        do: [],
-        else: [{path, "does not match #{pattern}"}]
-      )
+    cond do
+      not Regex.match?(Regex.compile!(pattern, [:dollar_endonly]), value) ->
+        [{path, "does not match #{pattern}"}]
 
-  defp keyword("minLength", min, _s, value, _root, path) when is_binary(value),
+      suite != nil and not Suite.check_suite_string_pattern?(pattern, value, suite) ->
+        [{path, "does not match suite pattern #{pattern}"}]
+
+      true ->
+        []
+    end
+  end
+
+  defp keyword("minLength", min, _s, value, _root, path, _suite) when is_binary(value),
     do: if(String.length(value) >= min, do: [], else: [{path, "shorter than #{min}"}])
 
-  defp keyword("minimum", min, _s, value, _root, path) when is_integer(value),
+  defp keyword("minimum", min, _s, value, _root, path, _suite) when is_integer(value),
     do: if(value >= min, do: [], else: [{path, "below #{min}"}])
 
-  defp keyword("format", "date-time", _s, value, _root, path) when is_binary(value) do
+  defp keyword("maximum", max, _s, value, _root, path, _suite) when is_integer(value),
+    do: if(value <= max, do: [], else: [{path, "above #{max}"}])
+
+  defp keyword("format", "date-time", _s, value, _root, path, _suite) when is_binary(value) do
     with true <- Regex.match?(@date_time, value),
          {:ok, _, _} <- DateTime.from_iso8601(value) do
       []
@@ -274,23 +289,23 @@ defmodule Recurse.Provenance.Schema do
     end
   end
 
-  defp keyword("required", names, _s, value, _root, path) when is_map(value) do
+  defp keyword("required", names, _s, value, _root, path, _suite) when is_map(value) do
     for name <- names, not Map.has_key?(value, name), do: {path, "missing #{name}"}
   end
 
-  defp keyword("minProperties", min, _s, value, _root, path) when is_map(value),
+  defp keyword("minProperties", min, _s, value, _root, path, _suite) when is_map(value),
     do: if(map_size(value) >= min, do: [], else: [{path, "fewer than #{min} properties"}])
 
-  defp keyword("properties", props, _s, value, root, path) when is_map(value) do
+  defp keyword("properties", props, _s, value, root, path, suite) when is_map(value) do
     Enum.flat_map(props, fn {name, schema} ->
       case value do
-        %{^name => item} -> v(schema, item, root, path <> "/" <> name)
+        %{^name => item} -> v(schema, item, root, path <> "/" <> name, suite)
         _ -> []
       end
     end)
   end
 
-  defp keyword("additionalProperties", schema, s, value, root, path) when is_map(value) do
+  defp keyword("additionalProperties", schema, s, value, root, path, suite) when is_map(value) do
     declared = Map.keys(Map.get(s, "properties", %{}))
 
     value
@@ -298,62 +313,62 @@ defmodule Recurse.Provenance.Schema do
     |> Enum.flat_map(fn {name, item} ->
       case schema do
         false -> [{path, "unexpected property #{name}"}]
-        _ -> v(schema, item, root, path <> "/" <> name)
+        _ -> v(schema, item, root, path <> "/" <> name, suite)
       end
     end)
   end
 
-  defp keyword("propertyNames", schema, _s, value, root, path) when is_map(value),
-    do: Enum.flat_map(Map.keys(value), &v(schema, &1, root, path <> "/" <> &1))
+  defp keyword("propertyNames", schema, _s, value, root, path, suite) when is_map(value),
+    do: Enum.flat_map(Map.keys(value), &v(schema, &1, root, path <> "/" <> &1, suite))
 
-  defp keyword("items", schema, _s, value, root, path) when is_list(value) do
+  defp keyword("items", schema, _s, value, root, path, suite) when is_list(value) do
     value
     |> Enum.with_index()
-    |> Enum.flat_map(fn {item, index} -> v(schema, item, root, "#{path}/#{index}") end)
+    |> Enum.flat_map(fn {item, index} -> v(schema, item, root, "#{path}/#{index}", suite) end)
   end
 
-  defp keyword("uniqueItems", true, _s, value, _root, path) when is_list(value),
+  defp keyword("uniqueItems", true, _s, value, _root, path, _suite) when is_list(value),
     do:
       if(length(Enum.uniq(value)) == length(value),
         do: [],
         else: [{path, "items are not unique"}]
       )
 
-  defp keyword("minItems", min, _s, value, _root, path) when is_list(value),
+  defp keyword("minItems", min, _s, value, _root, path, _suite) when is_list(value),
     do: if(length(value) >= min, do: [], else: [{path, "fewer than #{min} items"}])
 
-  defp keyword("maxItems", max, _s, value, _root, path) when is_list(value),
+  defp keyword("maxItems", max, _s, value, _root, path, _suite) when is_list(value),
     do: if(length(value) <= max, do: [], else: [{path, "more than #{max} items"}])
 
-  defp keyword("allOf", schemas, _s, value, root, path),
-    do: Enum.flat_map(schemas, &v(&1, value, root, path))
+  defp keyword("allOf", schemas, _s, value, root, path, suite),
+    do: Enum.flat_map(schemas, &v(&1, value, root, path, suite))
 
-  defp keyword("anyOf", schemas, _s, value, root, path) do
-    if Enum.any?(schemas, &(v(&1, value, root, path) == [])),
+  defp keyword("anyOf", schemas, _s, value, root, path, suite) do
+    if Enum.any?(schemas, &(v(&1, value, root, path, suite) == [])),
       do: [],
       else: [{path, "matches none of the allowed forms"}]
   end
 
-  defp keyword("oneOf", schemas, _s, value, root, path) do
-    case Enum.count(schemas, &(v(&1, value, root, path) == [])) do
+  defp keyword("oneOf", schemas, _s, value, root, path, suite) do
+    case Enum.count(schemas, &(v(&1, value, root, path, suite) == [])) do
       1 -> []
       0 -> [{path, "matches none of the allowed forms"}]
       _ -> [{path, "matches more than one exclusive form"}]
     end
   end
 
-  defp keyword("if", condition, s, value, root, path) do
-    branch = if v(condition, value, root, path) == [], do: "then", else: "else"
+  defp keyword("if", condition, s, value, root, path, suite) do
+    branch = if v(condition, value, root, path, suite) == [], do: "then", else: "else"
 
     case Map.fetch(s, branch) do
-      {:ok, schema} -> v(schema, value, root, path)
+      {:ok, schema} -> v(schema, value, root, path, suite)
       :error -> []
     end
   end
 
   # `then`/`else` are applied by `if`; every other keyword either does not
   # apply to this value's type or is an annotation.
-  defp keyword(_key, _arg, _s, _value, _root, _path), do: []
+  defp keyword(_key, _arg, _s, _value, _root, _path, _suite), do: []
 
   defp type?("object", v), do: is_map(v)
   defp type?("array", v), do: is_list(v)
