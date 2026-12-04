@@ -39,7 +39,7 @@ defmodule Recurse.Provenance.Authority do
   whether either of those checks failed outright (as against merely
   not being possible, for want of a key or a definition).
   """
-  @type record :: %{
+  @type opened_record :: %{
           ref: String.t(),
           evidence: map(),
           signed?: boolean(),
@@ -64,7 +64,7 @@ defmodule Recurse.Provenance.Authority do
   choice of trusted publishers, reported by the publication check.
   """
   @spec outcomes(
-          %{String.t() => record()},
+          %{String.t() => opened_record()},
           [String.t()] | %{String.t() => [Start.tenure()]},
           %{String.t() => MapSet.t()}
         ) :: %{String.t() => outcome()}
@@ -84,7 +84,7 @@ defmodule Recurse.Provenance.Authority do
   that something existed by a certain time.
   """
   @spec qualifying_seals(
-          %{String.t() => record()},
+          %{String.t() => opened_record()},
           [String.t()] | %{String.t() => [Start.tenure()]},
           %{String.t() => MapSet.t()}
         ) :: MapSet.t()

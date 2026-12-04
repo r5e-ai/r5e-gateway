@@ -512,8 +512,8 @@ defmodule Recurse.Gateway.Admin.LocalVerifyHandlerObservedSignerTest.SignHelper 
   end
 
   defp ecdsa_der_to_raw(<<0x30, _len, 0x02, r_len, rest::binary>>, size) do
-    <<r::binary-size(r_len), 0x02, s_len, s_rest::binary>> = rest
-    <<s::binary-size(s_len), _::binary>> = s_rest
+    <<r::binary-size(^r_len), 0x02, s_len, s_rest::binary>> = rest
+    <<s::binary-size(^s_len), _::binary>> = s_rest
     pad(strip_leading_zero(r), size) <> pad(strip_leading_zero(s), size)
   end
 

@@ -159,8 +159,6 @@ defmodule Recurse.Gateway.DataPlane.ChatCompletionsHandler do
     end
   end
 
-  defp validate_request(_), do: {:error, :invalid_request, "body must be a JSON object"}
-
   defp require_field(body, key) do
     case Map.fetch(body, key) do
       {:ok, value} when is_binary(value) and byte_size(value) > 0 ->

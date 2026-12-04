@@ -101,8 +101,6 @@ defmodule Recurse.Gateway.Admin.BrowserSessionPlug do
   alias Recurse.Gateway.Admin.BrowserAuth.UiReceipts
   alias Recurse.Gateway.AuditPlane.ErrorEnvelope
 
-  require Logger
-
   @default_cookie_name "r5e_session"
   @default_absolute_timeout_seconds 28_800
   @default_idle_timeout_seconds 3_600
@@ -328,8 +326,11 @@ defmodule Recurse.Gateway.Admin.BrowserSessionPlug do
 
   defp classify_jwt(jwt, payload) when is_binary(jwt) do
     case peek_jwt_exp(jwt) do
-      {:ok, exp} -> if exp > System.system_time(:second), do: :ok, else: {:error, :jwt_expired, payload}
-      :error -> {:error, :jwt_expired, payload}
+      {:ok, exp} ->
+        if exp > System.system_time(:second), do: :ok, else: {:error, :jwt_expired, payload}
+
+      :error ->
+        {:error, :jwt_expired, payload}
     end
   end
 
@@ -371,7 +372,10 @@ defmodule Recurse.Gateway.Admin.BrowserSessionPlug do
     # read-only timeout introspection); falls back to the same defaults
     # `load_config/1` uses.
     env = Application.get_env(:recurse_gateway, :browser_session, [])
-    absolute_timeout = Keyword.get(env, :absolute_timeout_seconds, @default_absolute_timeout_seconds)
+
+    absolute_timeout =
+      Keyword.get(env, :absolute_timeout_seconds, @default_absolute_timeout_seconds)
+
     idle_timeout = Keyword.get(env, :idle_timeout_seconds, @default_idle_timeout_seconds)
 
     issued_at = Map.get(payload, :issued_at) || System.system_time(:second)
@@ -425,9 +429,7 @@ defmodule Recurse.Gateway.Admin.BrowserSessionPlug do
       # how many rotations land before then.
       remaining = max(0, payload.issued_at + config.absolute_timeout_seconds - now)
 
-      Conn.put_resp_cookie(conn, config.cookie_name, cookie,
-        cookie_opts(max_age: remaining)
-      )
+      Conn.put_resp_cookie(conn, config.cookie_name, cookie, cookie_opts(max_age: remaining))
     else
       conn
     end
@@ -450,9 +452,7 @@ defmodule Recurse.Gateway.Admin.BrowserSessionPlug do
   # ---------------------------------------------------------------------------
 
   defp drop_cookie(conn, config) do
-    Conn.put_resp_cookie(conn, config.cookie_name, "",
-      cookie_opts(max_age: 0)
-    )
+    Conn.put_resp_cookie(conn, config.cookie_name, "", cookie_opts(max_age: 0))
   end
 
   defp reject_per_route(conn, config, cause) do
@@ -504,14 +504,10 @@ defmodule Recurse.Gateway.Admin.BrowserSessionPlug do
   end
 
   defp unauthorized_envelope_for(:cookie_missing),
-    do:
-      {"ERR_SESSION_MISSING",
-       "No active browser session. Sign in via /admin/login/start."}
+    do: {"ERR_SESSION_MISSING", "No active browser session. Sign in via /admin/login/start."}
 
   defp unauthorized_envelope_for(:cookie_invalid),
-    do:
-      {"ERR_SESSION_INVALID",
-       "Browser session cookie is invalid or tampered. Sign in again."}
+    do: {"ERR_SESSION_INVALID", "Browser session cookie is invalid or tampered. Sign in again."}
 
   defp unauthorized_envelope_for(:absolute_timeout),
     do:
@@ -519,9 +515,7 @@ defmodule Recurse.Gateway.Admin.BrowserSessionPlug do
        "Browser session reached its absolute timeout. Sign in again."}
 
   defp unauthorized_envelope_for(:idle_timeout),
-    do:
-      {"ERR_SESSION_EXPIRED_IDLE",
-       "Browser session expired due to inactivity. Sign in again."}
+    do: {"ERR_SESSION_EXPIRED_IDLE", "Browser session expired due to inactivity. Sign in again."}
 
   defp unauthorized_envelope_for(:jwt_expired),
     do:
@@ -549,21 +543,18 @@ defmodule Recurse.Gateway.Admin.BrowserSessionPlug do
     env = Application.get_env(:recurse_gateway, :browser_session, [])
 
     %{
-      cookie_name:
-        opts[:cookie_name] || Keyword.get(env, :cookie_name, @default_cookie_name),
+      cookie_name: opts[:cookie_name] || Keyword.get(env, :cookie_name, @default_cookie_name),
       secret_key_base:
         opts[:secret_key_base] || Keyword.get(env, :secret_key_base) ||
           raise_missing_secret(),
-      secondary_keys:
-        opts[:secondary_keys] || Keyword.get(env, :secondary_keys, []),
+      secondary_keys: opts[:secondary_keys] || Keyword.get(env, :secondary_keys, []),
       absolute_timeout_seconds:
         opts[:absolute_timeout_seconds] ||
           Keyword.get(env, :absolute_timeout_seconds, @default_absolute_timeout_seconds),
       idle_timeout_seconds:
         opts[:idle_timeout_seconds] ||
           Keyword.get(env, :idle_timeout_seconds, @default_idle_timeout_seconds),
-      secure_cookie?:
-        Keyword.get(opts, :secure_cookie?, Keyword.get(env, :secure_cookie?, true)),
+      secure_cookie?: Keyword.get(opts, :secure_cookie?, Keyword.get(env, :secure_cookie?, true)),
       absent_cookie_redirect:
         opts[:absent_cookie_redirect] ||
           Keyword.get(env, :absent_cookie_redirect, :auto)

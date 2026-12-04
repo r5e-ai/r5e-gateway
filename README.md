@@ -8,7 +8,7 @@ This is the gateway that started r5e's own chain, `r5e-api`. The first records o
 
 ## Verify the start of r5e's chain
 
-You need the toolchain in `.tool-versions` (Elixir 1.19, Erlang/OTP 28, and Rust for one native dependency).
+You need the toolchain in `.tool-versions` (Elixir 1.20, Erlang/OTP 29, and Rust for one native dependency).
 
 ```
 cd apps/recurse_provenance

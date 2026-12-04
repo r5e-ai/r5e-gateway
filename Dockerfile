@@ -1,12 +1,11 @@
 # Recurse Gateway — Audit Console runtime container.
 #
 # Multi-stage debian build. Build stage uses
-# `hexpm/elixir:1.19.5-erlang-28.5-debian-bookworm-20260421` which is
-# the SAME image build:release uses on the self-hosted runner; the
-# runtime stage is `debian:bookworm-slim`. Both bookworm → glibc ABI
-# matches, so the BEAM's crypto.so links cleanly against the runtime
-# stage's apt-installed libssl3 with no support/openssl/lib/ bundling
-# step.
+# `hexpm/elixir:1.20.5-erlang-29.1.3-debian-trixie-20261123` and the
+# runtime stage is `debian:trixie-slim`. Both trixie → glibc + OpenSSL 3.5+
+# ABI matches, so the BEAM's crypto.so links cleanly against the runtime
+# stage's apt-installed libssl3 with native ML-DSA-87 / ML-KEM-1024 /
+# hybrid PQ TLS support and no support/openssl/lib/ bundling step.
 #
 # Cache strategy — plain layer cache, so the file builds under the legacy
 # builder as well as BuildKit (`docker compose build` on a machine with
@@ -31,7 +30,7 @@
 # ---------------------------------------------------------------------- #
 # Build stage
 # ---------------------------------------------------------------------- #
-FROM hexpm/elixir:1.19.5-erlang-28.5-debian-bookworm-20260421 AS build
+FROM hexpm/elixir:1.20.5-erlang-29.1.3-debian-trixie-20261123 AS build
 
 ENV MIX_ENV=prod \
     LANG=C.UTF-8 \
@@ -162,11 +161,11 @@ RUN mkdir -p /opt/release/etc/cedar && \
        /opt/release/etc/cedar/schema.cedarschema.json
 
 # ---------------------------------------------------------------------- #
-# Runtime stage — debian:bookworm-slim. ABI matches the build stage.
+# Runtime stage — debian:trixie-slim. ABI matches the build stage.
 # No support/openssl/lib/ bundling: the BEAM's crypto.so was linked
-# against this same libssl3 / libcrypto3 that we apt-install here.
+# against this same libssl3 / libcrypto3 (OpenSSL 3.5+) that we apt-install here.
 # ---------------------------------------------------------------------- #
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
 RUN apt-get update -qq && \
     apt-get install -y -qq --no-install-recommends \
@@ -198,13 +197,15 @@ RUN chmod +x /app/bin/entrypoint.sh
 #
 # RELEASE_TMP: the release script writes its runtime sys.config under
 # this dir; pointing it at /tmp lets the root filesystem be mounted
-# read-only (compose: `read_only: true` + tmpfs /tmp). Crash dumps go
-# there too.
+# read-only (compose: `read_only: true` + tmpfs /tmp).
+# ERL_CRASH_DUMP_BYTES=0 disables plaintext Erlang crash dumps so in-memory
+# cryptographic keys (e.g. ETS spool epoch DEKs) are never written to disk.
 ENV HOME=/app \
     LANG=C.UTF-8 \
     RECURSE_POLICY_SCHEMA_PATH=/app/etc/cedar/schema.cedarschema.json \
     RELEASE_TMP=/tmp \
-    ERL_CRASH_DUMP=/tmp/erl_crash.dump
+    ERL_CRASH_DUMP=/tmp/erl_crash.dump \
+    ERL_CRASH_DUMP_BYTES=0
 
 USER recurse
 

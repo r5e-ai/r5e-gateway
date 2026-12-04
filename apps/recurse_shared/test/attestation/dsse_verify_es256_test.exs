@@ -290,7 +290,7 @@ defmodule Recurse.Shared.Attestation.DsseVerifyEs256Test do
 
   defp mutate_random_byte(bin) do
     pos = :rand.uniform(byte_size(bin)) - 1
-    <<head::binary-size(pos), b::8, tail::binary>> = bin
+    <<head::binary-size(^pos), b::8, tail::binary>> = bin
     flipped = b |> Bitwise.bxor(0x01)
     <<head::binary, flipped::8, tail::binary>>
   end

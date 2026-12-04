@@ -398,7 +398,7 @@ defmodule Recurse.Gateway.Provenance.Spool do
   defp open_chunk(framed, header, key, index, last?) when byte_size(framed) >= @tag do
     flag = if last?, do: 1, else: 0
     text_size = byte_size(framed) - @tag
-    <<text::binary-size(text_size), tag::binary-size(@tag)>> = framed
+    <<text::binary-size(^text_size), tag::binary-size(@tag)>> = framed
 
     case :crypto.crypto_one_time_aead(
            :aes_256_gcm,

@@ -39,7 +39,7 @@ defmodule Recurse.Gateway.Provenance.SpoolTest do
   defp chunks(bin, n) when byte_size(bin) <= n, do: [bin]
 
   defp chunks(bin, n) do
-    <<piece::binary-size(n), rest::binary>> = bin
+    <<piece::binary-size(^n), rest::binary>> = bin
     [piece | chunks(rest, n)]
   end
 
@@ -167,7 +167,7 @@ defmodule Recurse.Gateway.Provenance.SpoolTest do
 
     test "an altered byte in any chunk", %{path: path, sha: sha, bytes: bytes} do
       for offset <- [40, 37 + 65_552 + 3, byte_size(bytes) - 1] do
-        <<head::binary-size(offset), b, tail::binary>> = bytes
+        <<head::binary-size(^offset), b, tail::binary>> = bytes
         rewrite(path, <<head::binary, Bitwise.bxor(b, 1), tail::binary>>)
         assert {:error, {:staged_content_unreadable, :tag_mismatch}} = read_all(path, sha)
       end

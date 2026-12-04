@@ -167,7 +167,8 @@ defmodule RecurseGateway.Application do
     :ok = Recurse.Gateway.McpRegistry.Loader.load!()
 
     children =
-      finch_pool_children() ++
+      [Recurse.Gateway.EtsTables] ++
+        finch_pool_children() ++
         rate_limit_children() ++
         env_provider_installer_children() ++
         [

@@ -327,7 +327,7 @@ defmodule Recurse.Gateway.LlmProxy.Integration.EddySmokeTest do
 
   defp do_chunk(s, n, acc) do
     case s do
-      <<head::binary-size(n), rest::binary>> -> do_chunk(rest, n, [head | acc])
+      <<head::binary-size(^n), rest::binary>> -> do_chunk(rest, n, [head | acc])
       _ -> Enum.reverse([s | acc])
     end
   end

@@ -83,9 +83,11 @@ defmodule Recurse.Gateway.LlmProxy.BodyHasherTest do
     different chunking yet must compute the same hash.
     """
     property "streaming hash equals single-shot hash regardless of chunking" do
-      check all bytes <- StreamData.binary(min_length: 0, max_length: 4096),
-                chunk_sizes <- chunking_strategy(byte_size(bytes)),
-                max_runs: 200 do
+      check all(
+              bytes <- StreamData.binary(min_length: 0, max_length: 4096),
+              chunk_sizes <- chunking_strategy(byte_size(bytes)),
+              max_runs: 200
+            ) do
         chunks = chunkify(bytes, chunk_sizes)
 
         # Sanity: chunks reassemble to the original.
@@ -102,7 +104,7 @@ defmodule Recurse.Gateway.LlmProxy.BodyHasherTest do
     end
 
     property "result is always exactly 32 bytes" do
-      check all bytes <- StreamData.binary(max_length: 1024) do
+      check all(bytes <- StreamData.binary(max_length: 1024)) do
         hash =
           BodyHasher.init()
           |> BodyHasher.update(bytes)
@@ -161,7 +163,7 @@ defmodule Recurse.Gateway.LlmProxy.BodyHasherTest do
 
   defp do_chunkify(bytes, [n | rest_sizes], acc) do
     case bytes do
-      <<chunk::binary-size(n), rest::binary>> ->
+      <<chunk::binary-size(^n), rest::binary>> ->
         do_chunkify(rest, rest_sizes, [chunk | acc])
 
       _ ->

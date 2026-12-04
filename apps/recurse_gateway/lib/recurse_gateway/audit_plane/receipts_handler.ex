@@ -92,8 +92,6 @@ defmodule Recurse.Gateway.AuditPlane.ReceiptsHandler do
   alias Recurse.Providers.Repo
   alias Recurse.Shared.IdentityContext
 
-  require Logger
-
   @action "Recurse::Action::ReadReceipts"
 
   @valid_verification_levels ~w(signed local_inclusion_verified global_inclusion_verified)
@@ -224,10 +222,6 @@ defmodule Recurse.Gateway.AuditPlane.ReceiptsHandler do
 
       {:error, :invalid_cursor} ->
         Authz.send_bad_request(conn, "cursor is malformed or not from a prior response")
-
-      {:error, reason} ->
-        Logger.error(fn -> "receipts_handler query failed: #{inspect(reason)}" end)
-        Authz.send_internal_error(conn, reason)
     end
   end
 

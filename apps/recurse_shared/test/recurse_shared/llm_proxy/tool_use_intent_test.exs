@@ -133,6 +133,35 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
 
       refute a.tool_args_hash == b.tool_args_hash
     end
+
+    test "characterizes OTP 29 map iteration order for tool_args_hash across 3, 32, 33, 64, and 128 keys" do
+      # Track 0 equivalence gate: OTP 29 changed large-map (>32 keys) iteration
+      # order, which changes Jason.encode!(map) bytes for maps with >32 keys.
+      # Pin the exact current OTP 29 digests here without altering Track 0
+      # hashing semantics; explicit canonicalization is deferred to Wave 2.
+      expected_by_key_count = %{
+        3 => "240841767e98f2d7e5f39e09141d7046af4a744978789e7d8ab4610d5f9d8c18",
+        32 => "b9530e32bce31b010ba36a7a3b6854b69ed559d70d86574a18e945c2bf3c9d11",
+        33 => "83f2206683776e84930288c54bb8029f395bcfe70e8cf8f841bcc445bf791cea",
+        64 => "c56a70746befd5b5c570301dab9d675c179622fc034a78874fe6ab55e46bcddd",
+        128 => "b0aacb9b03e14fa33b2f3afa3d687f840d7bca99908ea43933546e5a6ffdff99"
+      }
+
+      for {n, expected_hex} <- expected_by_key_count do
+        args = Map.new(1..n, fn i -> {"argument_#{i}", i} end)
+
+        {:ok, intent} =
+          ToolUseIntent.new(%{
+            call_id: "c-#{n}",
+            tool_name: "t",
+            tool_args: args,
+            provider_event_span: @valid_span
+          })
+
+        assert Base.encode16(intent.tool_args_hash, case: :lower) == expected_hex,
+               "tool_args_hash drifted for n=#{n} keys"
+      end
+    end
   end
 
   describe ":too_large sentinel handling (I-001)" do

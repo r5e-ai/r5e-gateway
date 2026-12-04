@@ -99,7 +99,7 @@ defmodule Recurse.Providers.KeyServiceContractSuite do
 
   defp flip_last_byte(binary) do
     prefix_size = byte_size(binary) - 1
-    <<prefix::binary-size(prefix_size), last>> = binary
+    <<prefix::binary-size(^prefix_size), last>> = binary
     <<prefix::binary, Bitwise.bxor(last, 0x01)>>
   end
 end

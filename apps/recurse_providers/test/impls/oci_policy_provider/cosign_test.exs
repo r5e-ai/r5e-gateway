@@ -569,7 +569,7 @@ defmodule Recurse.Providers.Impls.OciPolicyProvider.CosignTest do
   defp flip_one_bit(b64) do
     {:ok, bytes} = Base.decode64(b64)
     middle = div(byte_size(bytes), 2)
-    <<lead::binary-size(middle), b, rest::binary>> = bytes
+    <<lead::binary-size(^middle), b, rest::binary>> = bytes
     flipped = <<lead::binary, Bitwise.bxor(b, 0x01)::8, rest::binary>>
     Base.encode64(flipped)
   end

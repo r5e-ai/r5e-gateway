@@ -103,7 +103,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
   defp chunks(bin, n) when byte_size(bin) <= n, do: [bin]
 
   defp chunks(bin, n) do
-    <<piece::binary-size(n), rest::binary>> = bin
+    <<piece::binary-size(^n), rest::binary>> = bin
     [piece | chunks(rest, n)]
   end
 
@@ -501,7 +501,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
     # A tampered byte in the last chunk is refused rather than hashed.
     bytes = File.read!(source)
     last = byte_size(bytes) - 1
-    <<prefix::binary-size(last), b>> = bytes
+    <<prefix::binary-size(^last), b>> = bytes
     File.write!(source, <<prefix::binary, Bitwise.bxor(b, 1)>>)
 
     assert {:error, {:staged_content_unreadable, :tag_mismatch}} =

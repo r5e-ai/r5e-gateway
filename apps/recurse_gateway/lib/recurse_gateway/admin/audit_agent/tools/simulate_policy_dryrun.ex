@@ -177,8 +177,6 @@ defmodule Recurse.Gateway.Admin.AuditAgent.Tools.SimulatePolicyDryrun do
     end)
   end
 
-  defp normalize_matched(_), do: []
-
   defp build_reasoning(:allow, []), do: "no policy matched but Cedar returned :allow"
 
   defp build_reasoning(:allow, matched),

@@ -111,7 +111,6 @@ defmodule RecurseVerify.Identity do
       end)
     else
       {:error, _} = error -> error
-      _ -> {:error, "the signed envelope is not readable"}
     end
   end
 

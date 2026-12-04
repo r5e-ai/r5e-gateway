@@ -106,12 +106,6 @@ defmodule Recurse.Gateway.Admin.CedarBundleActivateHandler do
 
       {:error, {:upstream, reason}} ->
         send_upstream_error(conn, reason)
-
-      {:error, reason} ->
-        # Catch-all from OciBundleManager.activate/3 — any error past the
-        # validation gate is an upstream / verification failure, so 502
-        # is the right semantic. Detailed reason in the body.
-        send_upstream_error(conn, reason)
     end
   end
 

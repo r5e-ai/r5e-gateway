@@ -190,17 +190,7 @@ defmodule Recurse.Gateway.Policy.Evaluator do
   defp principal_id(%Principal{spiffe_id: sp}) when is_binary(sp) and sp != "", do: sp
   defp principal_id(_), do: "unknown"
 
-  defp recurse_role(%Principal{} = p) do
-    # F002 extends Principal's backing with a `recurse_role` field via JWT
-    # claim extraction. `Map.get/3` on the struct covers both the case where
-    # the field is part of the struct and where it's attached via the
-    # tagged-map extension path.
-    role =
-      case Map.get(p, :recurse_role) do
-        nil -> Map.get(p, "recurse_role")
-        v -> v
-      end
-
+  defp recurse_role(%Principal{recurse_role: role}) do
     safe_string(role)
   end
 

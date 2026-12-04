@@ -235,7 +235,7 @@ defmodule Recurse.Providers.ContentCipher do
   defp open(<<size::32, body::binary-size(size), rest::binary>>, key, ref, index, acc)
        when size >= @tag do
     text_size = size - @tag
-    <<text::binary-size(text_size), tag::binary-size(@tag)>> = body
+    <<text::binary-size(^text_size), tag::binary-size(@tag)>> = body
     last? = rest == <<>>
 
     case :crypto.crypto_one_time_aead(

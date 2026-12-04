@@ -434,7 +434,7 @@ defmodule Recurse.Providers.Impls.AwsKmsSecretsProvider do
   end
 
   defp do_chunk(binary, n, acc) do
-    <<head::binary-size(n), rest::binary>> = binary
+    <<head::binary-size(^n), rest::binary>> = binary
     do_chunk(rest, n, [head | acc])
   end
 

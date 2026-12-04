@@ -1208,11 +1208,13 @@ defmodule Recurse.Providers.Impls.PostgresEvidenceStore do
         case content_key(handle, ref, copy) do
           {:ok, content_key} -> {:halt, {copy, content_key}}
           {:error, {:key_service_unavailable, _} = reason} -> {:cont, {:error, reason}}
+          {:error, :key_service_unavailable} -> {:cont, {:error, :key_service_unavailable}}
           _ -> {:cont, outcome}
         end
       end)
 
     case found do
+      {:error, _} = err -> err
       {copy, content_key} -> lock(handle, ref, copy, scope, scope_key, content_key)
       other -> other
     end
@@ -1238,6 +1240,7 @@ defmodule Recurse.Providers.Impls.PostgresEvidenceStore do
         {:cont, :ok}
       else
         {:error, {:key_service_unavailable, _} = reason} -> {:halt, {:error, reason}}
+        {:error, :key_service_unavailable} -> {:halt, {:error, :key_service_unavailable}}
         # The hold's own key is gone: it was released. Nothing to add.
         _ -> {:cont, :ok}
       end
@@ -1346,6 +1349,7 @@ defmodule Recurse.Providers.Impls.PostgresEvidenceStore do
         {:halt, {:ok, content_key}}
       else
         {:error, {:key_service_unavailable, _} = reason} -> {:cont, {:error, reason}}
+        {:error, :key_service_unavailable} -> {:cont, {:error, :key_service_unavailable}}
         _ -> {:cont, outcome}
       end
     end)

@@ -80,8 +80,6 @@ defmodule Recurse.Gateway.Admin.ObanDashboardHandler do
   alias Recurse.Providers.Repo
   alias Recurse.Shared.IdentityContext
 
-  require Logger
-
   @action ~s|Recurse::Action::"DashboardQuery"|
   @max_rows 100
 

@@ -214,8 +214,8 @@ defmodule Recurse.Provenance.Grammar.Schema do
 
   defp take_digits(binary, count) do
     case binary do
-      <<_::binary-size(count), c, _::binary>> when c in ?0..?9 -> take_digits(binary, count + 1)
-      <<digits::binary-size(count), rest::binary>> -> {digits, rest}
+      <<_::binary-size(^count), c, _::binary>> when c in ?0..?9 -> take_digits(binary, count + 1)
+      <<digits::binary-size(^count), rest::binary>> -> {digits, rest}
     end
   end
 

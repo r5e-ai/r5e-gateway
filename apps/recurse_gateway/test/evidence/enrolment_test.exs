@@ -963,4 +963,36 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
     assert {409, %{"error" => "gateway_has_no_endorsement"}} =
              post(&ApiHandler.badge_prepare/1, ask(Key.generate("ed25519")))
   end
+
+  test "Enrolment.standing/5 returns {:error, :chain_has_no_top} when tops is empty", %{
+    root: root,
+    gateway: gateway
+  } do
+    alias Recurse.Gateway.Provenance.Enrolment
+
+    delegated = root_endorsement(root, gateway, %{"parent" => Ref.evidence("missing-parent")})
+
+    chain = %{
+      "records" => [%{"ref" => delegated.ref, "envelope" => delegated.envelope}],
+      "keys" => [wire(root)]
+    }
+
+    own_key = %{
+      key_id: gateway.key_id,
+      algorithm: gateway.algorithm,
+      public_key: gateway.public_key
+    }
+
+    assert {:error, :chain_has_no_top} = Enrolment.standing(chain, gateway.key_id, own_key)
+
+    parentless = root_endorsement(root, gateway, %{})
+
+    chain_with_top = %{
+      "records" => [%{"ref" => parentless.ref, "envelope" => parentless.envelope}],
+      "keys" => [wire(root)]
+    }
+
+    assert {:error, :chain_has_no_top} =
+             Enrolment.standing(chain_with_top, gateway.key_id, own_key, [])
+  end
 end

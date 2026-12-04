@@ -46,8 +46,6 @@ defmodule Recurse.Gateway.McpRegistry.Loader do
   surfaced in this MR's reflect rather than blocking the demo.
   """
 
-  require Logger
-
   alias Recurse.Shared.Attestation.SignedPredicate
 
   @persistent_term_key {__MODULE__, :registry}

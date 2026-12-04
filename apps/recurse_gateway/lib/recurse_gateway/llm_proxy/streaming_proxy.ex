@@ -375,7 +375,7 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
       await_window_update(conn, ref, body, early)
     else
       size = min(window, byte_size(body))
-      <<chunk::binary-size(size), rest::binary>> = body
+      <<chunk::binary-size(^size), rest::binary>> = body
 
       case Mint.HTTP.stream_request_body(conn, ref, chunk) do
         {:ok, conn} -> send_windowed(conn, ref, rest, early)

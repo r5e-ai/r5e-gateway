@@ -581,6 +581,71 @@ defmodule Recurse.Providers.Impls.PostgresEvidenceStoreTest do
                Store.get_content(handle, ref, session)
     end
 
+    test "a mid-hold key service outage in lock_under returns the unavailable error cleanly and succeeds on retry",
+         %{handle: base_handle, start: start} do
+      alias Recurse.Providers.Impls.FakeKeyService
+
+      defmodule MidHoldOutageKeyService do
+        @behaviour Recurse.Providers.KeyService
+
+        @impl true
+        def wrap(%{inner: inner}, key, context), do: FakeKeyService.wrap(inner, key, context)
+
+        @impl true
+        def unwrap(%{inner: inner, fault: fault}, wrapped, context) do
+          case Agent.get(fault, & &1) do
+            {^context, error} -> error
+            _ -> FakeKeyService.unwrap(inner, wrapped, context)
+          end
+        end
+
+        @impl true
+        def describe(%{inner: inner}), do: FakeKeyService.describe(inner)
+      end
+
+      {:ok, keys} = FakeKeyService.start_link()
+      {:ok, fault} = Agent.start_link(fn -> nil end)
+
+      handle = %{
+        base_handle
+        | keys: {MidHoldOutageKeyService, %{inner: keys, fault: fault}}
+      }
+
+      pipeline = start.({Store, handle})
+
+      session = "urn:r5e:session:test:mid-hold-#{System.unique_integer([:positive])}"
+      ref = recorded(pipeline, session, "recorded before mid-hold outage")
+      hold = Ref.evidence("hold hit by mid-hold outage")
+
+      # Allow scope_key(handle, hold_scope) to succeed, then fail unwrap of
+      # the existing session scope inside lock_under/4 -> content_key/3.
+      Agent.update(fault, fn _ ->
+        {session, {:error, {:key_service_unavailable, :mid_hold_outage}}}
+      end)
+
+      assert {:error, {:key_service_unavailable, :mid_hold_outage}} =
+               Store.hold_content(handle, hold, {:scope, session})
+
+      # Bare :key_service_unavailable must also propagate cleanly without crashing.
+      Agent.update(fault, fn _ -> {session, {:error, :key_service_unavailable}} end)
+
+      assert {:error, :key_service_unavailable} =
+               Store.hold_content(handle, hold, {:scope, session})
+
+      # Once the key service recovers, retrying the same hold succeeds and
+      # preserves the content across session disposal.
+      Agent.update(fault, fn _ -> nil end)
+
+      assert {:ok, %{held: 1, lost: []}} =
+               Store.hold_content(handle, hold, {:scope, session})
+
+      assert :ok = Store.dispose_content(handle, session, disposal())
+      assert :error = Store.get_content(handle, ref, session)
+
+      assert {:ok, "recorded before mid-hold outage"} =
+               Store.get_content(handle, ref, "urn:r5e:hold:" <> hold)
+    end
+
     @tag retention: {:keep_for_seconds, 3600}
     test "content is not disposed of before the period its own profile gives has run",
          %{handle: handle, pipeline: pipeline} do

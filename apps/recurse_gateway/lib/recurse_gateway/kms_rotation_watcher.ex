@@ -393,27 +393,22 @@ defmodule Recurse.Gateway.KmsRotationWatcher do
       first_seen_at: now
     }
 
-    case load_latest_chain_hash(state.repo) do
-      {:ok, prev_chain_hash} ->
-        chain_hash = compute_chain_hash(prev_chain_hash, identity)
+    {:ok, prev_chain_hash} = load_latest_chain_hash(state.repo)
+    chain_hash = compute_chain_hash(prev_chain_hash, identity)
 
-        attrs =
-          identity
-          |> Map.put(:last_seen_at, now)
-          |> Map.put(:chain_hash, chain_hash)
-          |> Map.put(:inserted_at, now)
+    attrs =
+      identity
+      |> Map.put(:last_seen_at, now)
+      |> Map.put(:chain_hash, chain_hash)
+      |> Map.put(:inserted_at, now)
 
-        %Recurse.Providers.Impls.PostgresMerkleLedger.Schemas.SigningKey{}
-        |> Recurse.Providers.Impls.PostgresMerkleLedger.Schemas.SigningKey.insert_changeset(attrs)
-        |> state.repo.insert(
-          on_conflict: :nothing,
-          conflict_target: [:kms_key_id, :key_version]
-        )
-        |> handle_insert_result(state, key_version, now)
-
-      error ->
-        error
-    end
+    %Recurse.Providers.Impls.PostgresMerkleLedger.Schemas.SigningKey{}
+    |> Recurse.Providers.Impls.PostgresMerkleLedger.Schemas.SigningKey.insert_changeset(attrs)
+    |> state.repo.insert(
+      on_conflict: :nothing,
+      conflict_target: [:kms_key_id, :key_version]
+    )
+    |> handle_insert_result(state, key_version, now)
   end
 
   # `on_conflict: :nothing` returns `{:ok, %SigningKey{id: nil}}` when the

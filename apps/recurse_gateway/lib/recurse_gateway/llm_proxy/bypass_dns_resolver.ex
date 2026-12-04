@@ -48,13 +48,11 @@ defmodule Recurse.Gateway.LlmProxy.BypassDnsResolver do
 
   ## ETS table
 
-  Lazily created on first use as a public, read-optimized table named
-  `:r5e_bypass_dns_cache`. Subsequent calls hit the existing table.
-  In the long-run-supervision-tree picture (Phase 3.3 wires the LLM
-  proxy router into `recurse_gateway/application.ex`), a supervisor
-  child can pre-create this table to eliminate the lazy path; for now
-  the lazy path keeps this module self-contained for Sub-3.2 unit
-  tests.
+  Pre-created and owned by `Recurse.Gateway.EtsTables` under
+  `RecurseGateway.Supervisor` as a public, read-optimized table named
+  `:r5e_bypass_dns_cache` so the cache outlives ephemeral Bandit HTTP
+  request processes. If the table is ever missing (e.g. deleted in a
+  test), `ensure_table!/0` delegates creation back to `EtsTables`.
 
   ## Why no GenServer
 
@@ -138,19 +136,10 @@ defmodule Recurse.Gateway.LlmProxy.BypassDnsResolver do
   # ---------------------------------------------------------------------------
 
   defp ensure_table! do
-    case :ets.whereis(@table) do
-      :undefined ->
-        try do
-          :ets.new(@table, [:set, :public, :named_table, read_concurrency: true])
-        rescue
-          # Race window — another process created it between our
-          # whereis and new. The table now exists; success.
-          ArgumentError -> :ok
-        end
-
-      _ref ->
-        :ok
-    end
+    Recurse.Gateway.EtsTables.ensure_table!(
+      @table,
+      [:set, :public, :named_table, read_concurrency: true]
+    )
   end
 
   defp cache_lookup(hostname) do

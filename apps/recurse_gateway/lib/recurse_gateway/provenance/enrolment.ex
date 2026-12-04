@@ -89,8 +89,8 @@ defmodule Recurse.Gateway.Provenance.Enrolment do
           do: issuer
         )
 
-    with [_ | _] <- naming || [],
-         [_ | _] <- tops || {:error, :chain_has_no_top},
+    with :ok <- if(naming == [], do: {:error, :no_endorsement_names_this_key}, else: :ok),
+         :ok <- if(is_list(tops) and tops != [], do: :ok, else: {:error, :chain_has_no_top}),
          {:ok, wire} <- wire_keys(keys),
          {:ok, bundle} <-
            Export.build(records: Enum.map(opened, & &1.envelope), keys: wire ++ [own_key]),
@@ -99,8 +99,7 @@ defmodule Recurse.Gateway.Provenance.Enrolment do
          revoked = taken_back(opened, report),
          # A grant that was taken back is no longer acted under.
          [_ | _] = holding <-
-           Enum.reject(holding(naming, report), &MapSet.member?(revoked, &1.ref)) ||
-             {:error, :chain_does_not_hold} do
+           Enum.reject(holding(naming, report), &MapSet.member?(revoked, &1.ref)) do
       {:ok,
        %{
          # The grant badges are issued under, if any lets this gateway vouch.
@@ -117,7 +116,6 @@ defmodule Recurse.Gateway.Provenance.Enrolment do
          blobs: for(%{"ref" => _, "base64" => _} = blob <- List.wrap(chain_blobs), do: blob)
        }}
     else
-      [] when naming == [] -> {:error, :no_endorsement_names_this_key}
       [] -> {:error, :chain_does_not_hold}
       {:error, _} = error -> error
       _ -> {:error, :unreadable_chain}

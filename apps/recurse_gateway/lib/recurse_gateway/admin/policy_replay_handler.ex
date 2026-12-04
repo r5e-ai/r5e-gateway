@@ -60,8 +60,6 @@ defmodule Recurse.Gateway.Admin.PolicyReplayHandler do
   alias Recurse.Providers.Repo
   alias Recurse.Shared.IdentityContext
 
-  require Logger
-
   @action "Recurse::Action::\"PolicyReplay\""
 
   @doc "Plug-shaped entry point — `POST /v1/policy/replay/{run_id}`."

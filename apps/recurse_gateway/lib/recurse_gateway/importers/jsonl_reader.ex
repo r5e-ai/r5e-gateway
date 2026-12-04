@@ -10,7 +10,7 @@ defmodule Recurse.Gateway.Importers.JsonlReader do
     source_label = Keyword.get(opts, :source_label, "JSONL")
 
     path
-    |> File.stream!([], :line)
+    |> File.stream!(:line, [])
     |> Stream.with_index(1)
     |> Stream.flat_map(&decode_line(&1, source_label))
   end

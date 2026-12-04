@@ -179,8 +179,6 @@ defmodule Recurse.Gateway.Admin.AuthMeHandler do
     end
   end
 
-  defp peek_principal(_), do: %{}
-
   defp to_iso8601(%DateTime{} = dt), do: DateTime.to_iso8601(dt)
   # BrowserSessionPlug may pass an already-formatted ISO 8601 string
   # (e.g., when the session payload was deserialized from the
