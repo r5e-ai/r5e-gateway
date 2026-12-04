@@ -23,7 +23,7 @@ defmodule Recurse.Provenance.PipelineTest do
   @args ~s({"command":"ls"})
 
   setup %{tmp_dir: dir} = ctx do
-    signer = Key.generate("ed25519")
+    signer = Key.generate("ml-dsa-87")
     {:ok, store} = Memory.start_link()
 
     {:ok, profile} =
@@ -185,7 +185,7 @@ defmodule Recurse.Provenance.PipelineTest do
   @tag flush_interval_ms: 60_000
   test "capture answers when the record is signed, before anything reaches disk or the index",
        ctx do
-    assert {:ok, %{ref: "evidence:sha256:" <> _ = ref, seq: 1, stream: stream}} =
+    assert {:ok, %{ref: "evidence:sha384:" <> _ = ref, seq: 1, stream: stream}} =
              Pipeline.capture(ctx.pipeline, tool_call())
 
     assert String.starts_with?(stream, "urn:r5e:stream:test:gateway:")
@@ -219,7 +219,7 @@ defmodule Recurse.Provenance.PipelineTest do
     previous = [nil | Enum.map(Enum.drop(receipts, -1), & &1.ref)]
     assert previous == Enum.map(entries, & &1.evidence["previous"])
 
-    keys = %{ctx.signer.key_id => %{algorithm: "ed25519", bytes: ctx.signer.public_key}}
+    keys = %{ctx.signer.key_id => %{algorithm: "ml-dsa-87", bytes: ctx.signer.public_key}}
 
     for entry <- entries do
       {:ok, opened} = Envelope.open(entry.envelope)
@@ -444,7 +444,7 @@ defmodule Recurse.Provenance.PipelineTest do
         Agent.start_link(fn -> %{append: {:error, :index_down}, not_held_calls: []} end)
 
       dir = Path.join(ctx.dir, "not-held")
-      quarantine_hex = Base.encode16(:crypto.hash(:sha256, "moved aside"), case: :lower)
+      quarantine_hex = Base.encode16(:crypto.hash(:sha384, "moved aside"), case: :lower)
       name = Module.concat(__MODULE__, "NH#{System.unique_integer([:positive])}")
 
       start_supervised!(
@@ -493,7 +493,7 @@ defmodule Recurse.Provenance.PipelineTest do
 
     request =
       tool_call(%{
-        attachments: [%{name: "args", path: path, sha256: :crypto.hash(:sha256, body)}]
+        attachments: [%{name: "args", path: path, sha384: :crypto.hash(:sha384, body)}]
       })
       |> put_in([:body, "size"], byte_size(body))
 
@@ -507,7 +507,7 @@ defmodule Recurse.Provenance.PipelineTest do
     File.write!(path, body)
 
     wrong =
-      tool_call(%{attachments: [%{name: "args", path: path, sha256: :crypto.hash(:sha256, "x")}]})
+      tool_call(%{attachments: [%{name: "args", path: path, sha384: :crypto.hash(:sha384, "x")}]})
 
     assert {:error, {:attachment, "args", :does_not_match_expected_hash}} =
              Pipeline.capture(ctx.pipeline, wrong)
@@ -584,7 +584,7 @@ defmodule Recurse.Provenance.PipelineTest do
         records: Enum.map(entries ++ [seal_entry], & &1.envelope),
         blobs: blobs,
         keys: [
-          %{key_id: ctx.signer.key_id, algorithm: "ed25519", public_key: ctx.signer.public_key}
+          %{key_id: ctx.signer.key_id, algorithm: "ml-dsa-87", public_key: ctx.signer.public_key}
         ],
         seals: [seal.ref],
         omissions: [
@@ -768,13 +768,14 @@ defmodule Recurse.Provenance.PipelineTest do
     test "a start record and the deployment record after it are recorded, sealed together, and a rival is refused",
          ctx do
       %{pipeline: pipeline, store: store} = ctx
-      bootstrap = Key.generate("ed25519")
-      root = Key.generate("ed25519")
+      bootstrap = Key.generate("ml-dsa-87")
+      root = Key.generate("ml-dsa-87")
       profile = start_profile(bootstrap)
       keys = Map.merge(keys_of(bootstrap), keys_of(root))
 
       started =
         start_record(bootstrap, profile, 1, nil, "ChainStarted", %{
+          "suite" => "r5e.suite/cnsa2-v1",
           "deployment" => "test",
           "bootstrap" => bootstrap.key_id,
           "bootstrapKey" => wire(bootstrap),
@@ -812,7 +813,7 @@ defmodule Recurse.Provenance.PipelineTest do
       assert {:ok, %{ref: ^accepted}} =
                Pipeline.accept(pipeline, deployment.(root), keys, profile, "start")
 
-      thief = Key.generate("ed25519")
+      thief = Key.generate("ml-dsa-87")
 
       assert {:error, :stream_fork_refused} =
                Pipeline.accept(
@@ -838,7 +839,7 @@ defmodule Recurse.Provenance.PipelineTest do
       assert {:ok, {_ref, 2}} = Memory.last_seal(store, stream)
       assert {:ok, []} = Pipeline.seal_all(pipeline, @actor)
       assert {:ok, _} = Memory.get_blob(store, Profile.ref(profile))
-      assert {:ok, %{algorithm: "ed25519"}} = Memory.get_key(store, root.key_id)
+      assert {:ok, %{algorithm: "ml-dsa-87"}} = Memory.get_key(store, root.key_id)
     end
   end
 
@@ -885,7 +886,7 @@ defmodule Recurse.Provenance.PipelineTest do
 
     test "is recorded on a stream of its own, shipped, sealed, and verifies", ctx do
       %{pipeline: pipeline, store: store, signer: signer, profile: profile} = ctx
-      subject = Key.generate("es256")
+      subject = Key.generate("ml-dsa-87")
       envelope = countersigned(badge(signer, subject, profile), signer, subject)
 
       assert {:ok, %{ref: ref, stream: stream, seq: 1}} =
@@ -901,7 +902,7 @@ defmodule Recurse.Provenance.PipelineTest do
 
     test "offered again, answers the same and records nothing more", ctx do
       %{pipeline: pipeline, store: store, signer: signer, profile: profile} = ctx
-      subject = Key.generate("ed25519")
+      subject = Key.generate("ml-dsa-87")
       envelope = countersigned(badge(signer, subject, profile), signer, subject)
 
       assert {:ok, first} = Pipeline.admit(pipeline, envelope, keys_of(subject))
@@ -918,7 +919,7 @@ defmodule Recurse.Provenance.PipelineTest do
 
     test "admitted before a restart, is sealed after it", ctx do
       %{pipeline: pipeline, store: store, signer: signer, profile: profile} = ctx
-      subject = Key.generate("ed25519")
+      subject = Key.generate("ml-dsa-87")
       envelope = countersigned(badge(signer, subject, profile), signer, subject)
 
       assert {:ok, %{stream: stream}} = Pipeline.admit(pipeline, envelope, keys_of(subject))
@@ -936,8 +937,8 @@ defmodule Recurse.Provenance.PipelineTest do
 
     test "is refused unless this pipeline issued it and both signatures hold", ctx do
       %{pipeline: pipeline, signer: signer, profile: profile} = ctx
-      subject = Key.generate("ed25519")
-      other = Key.generate("ed25519")
+      subject = Key.generate("ml-dsa-87")
+      other = Key.generate("ml-dsa-87")
       good = badge(signer, subject, profile)
 
       # The subject's key was not supplied.

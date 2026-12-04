@@ -22,24 +22,24 @@ imports:: {}
 types::
   Digest::
     type: "string"
-    pattern: "^sha256:[0-9a-f]{64}$"
+    pattern: "^[a-z0-9-]+:[0-9a-f]+$"
 
   BytesAddress::
     type: "string"
-    pattern: "^bytes:sha256:[0-9a-f]{64}$"
+    pattern: "^bytes:[a-z0-9-]+:[0-9a-f]+$"
 
   EventAddress::
     type: "string"
-    pattern: "^event:sha256:[0-9a-f]{64}$"
+    pattern: "^event:[a-z0-9-]+:[0-9a-f]+$"
 
   DefinitionRef::
     type: "string"
     description: "Exact named definition: the content reference of a package manifest, then `#`, then the kind path of one of its members."
-    pattern: "^bytes:sha256:[0-9a-f]{64}#[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+$"
+    pattern: "^bytes:[a-z0-9-]+:[0-9a-f]+#[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+$"
 
   KeyId::
     type: "string"
-    pattern: "^key:[a-z0-9._-]+:sha256:[0-9a-f]{64}$"
+    pattern: "^key:[a-z0-9._-]+:[a-z0-9-]+:[0-9a-f]+$"
 
   Timestamp::
     type: "string"

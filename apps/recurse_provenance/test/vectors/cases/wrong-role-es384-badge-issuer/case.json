@@ -1,0 +1,14 @@
+{
+  "description": "Badge issued (Signer 1) by ES384 fails Layer 1 signature with algorithm_not_allowed_for_role.",
+  "minStartSeq": null,
+  "name": "wrong-role-es384-badge-issuer",
+  "trustedChain": null,
+  "trustedProfiles": [
+    "bytes:sha384:6233488836f81f3eb06a9a8431b7c1e69cfe6a229bdae891497fd113f13c1bb0f592cc2e4444a231fdbf4610f3d73623",
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

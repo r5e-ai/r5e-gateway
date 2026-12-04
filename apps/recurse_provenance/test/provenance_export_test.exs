@@ -21,7 +21,7 @@ defmodule Recurse.Provenance.ExportTest do
   @policy "permit(principal, action, resource);"
 
   defp setup_world(count \\ 3) do
-    signer = Key.generate("ed25519")
+    signer = Key.generate("ml-dsa-87")
 
     {:ok, profile} =
       Profile.new(
@@ -98,7 +98,7 @@ defmodule Recurse.Provenance.ExportTest do
   end
 
   defp key(w),
-    do: %{key_id: w.signer.key_id, algorithm: "ed25519", public_key: w.signer.public_key}
+    do: %{key_id: w.signer.key_id, algorithm: "ml-dsa-87", public_key: w.signer.public_key}
 
   defp full_bundle(w, overrides \\ []) do
     fields =
@@ -179,8 +179,8 @@ defmodule Recurse.Provenance.ExportTest do
 
   test "a signature from another key fails" do
     w = setup_world()
-    stranger = Key.generate("ed25519")
-    wrong = %{key_id: w.signer.key_id, algorithm: "ed25519", public_key: stranger.public_key}
+    stranger = Key.generate("ml-dsa-87")
+    wrong = %{key_id: w.signer.key_id, algorithm: "ml-dsa-87", public_key: stranger.public_key}
 
     report = Export.verify(full_bundle(w, keys: [wrong]))
     assert Enum.all?(results(report, :signature), &(&1 == :failed))

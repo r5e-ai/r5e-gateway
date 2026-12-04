@@ -1,0 +1,11 @@
+{
+  "description": "Legacy SHA-256 record and blob fed to default r5e.suite/cnsa2-v1 verifier fail identity (payload_hashes_to_another_reference) and content_hash (bytes_do_not_match_reference); zero silent legacy fallback.",
+  "minStartSeq": null,
+  "name": "legacy-sha256-ref-rejected-in-cnsa2",
+  "trustedChain": null,
+  "trustedProfiles": [],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

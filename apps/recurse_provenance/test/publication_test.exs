@@ -1,18 +1,82 @@
 defmodule Recurse.Provenance.PublicationTest do
   use ExUnit.Case, async: true
 
-  alias Recurse.Provenance.{Definitions, Export, Key, Publication, Vectors}
+  alias Recurse.Provenance.{
+    Body,
+    Definitions,
+    Envelope,
+    Evidence,
+    Export,
+    Key,
+    Profile,
+    Publication,
+    Ref,
+    Suite
+  }
 
-  defp publisher do
-    {public, private} = :crypto.generate_key(:eddsa, :ed25519)
-    Key.local_signer("ed25519", public, private)
-  end
+  defp publisher, do: Key.generate("ml-dsa-87")
 
   defp sound_bundle do
-    %{bundle: bundle, trusted_profiles: profiles} =
-      Enum.find(Vectors.all(), &(&1.name == "publication-not-carried"))
+    issuer = Key.generate("ml-dsa-87")
+    args = ~s({"command":"ls -la"})
+    policy = ~s[permit (principal, action == Action::"invoke_tool", resource);\n]
 
-    {bundle, profiles}
+    {:ok, profile} =
+      Profile.new(
+        bindings: [
+          %{
+            stream_prefix: "urn:r5e:stream:test:",
+            actor_prefixes: ["urn:r5e:principal:test:"],
+            issuer_keys: [issuer.key_id],
+            sealer_keys: [issuer.key_id]
+          }
+        ],
+        failure_domain: "test",
+        deployment_policy_ref: Ref.bytes("deployment")
+      )
+
+    profile_ref = Profile.ref(profile)
+    path = "provenance.r5e.io/v2/ToolCall"
+    {:ok, %{ref: schema_ref}} = Definitions.fetch(path)
+
+    evidence =
+      Evidence.new(
+        kind_path: path,
+        schema_ref: schema_ref,
+        profile_ref: profile_ref,
+        issuer: issuer.key_id,
+        actor: "urn:r5e:principal:test:alice",
+        stream: "urn:r5e:stream:test:gateway:0",
+        seq: 1,
+        previous: nil,
+        captured_at: ~U[2026-12-03 12:00:00Z],
+        body:
+          Body.tool_call(
+            tool: "shell",
+            content_ref: Ref.bytes(args),
+            media_type: "application/json",
+            size: byte_size(args),
+            policy:
+              Body.policy_evaluation(
+                policy_ref: Ref.bytes(policy),
+                outcome: "allow",
+                input_refs: [Ref.bytes(args)]
+              )
+          )
+      )
+
+    {:ok, signed} = Envelope.sign(evidence, issuer)
+
+    {:ok, bundle} =
+      Export.build(
+        records: [signed.envelope],
+        blobs: [{Profile.encode(profile), nil}, {args, nil}, {policy, nil}],
+        keys: [
+          %{key_id: issuer.key_id, algorithm: issuer.algorithm, public_key: issuer.public_key}
+        ]
+      )
+
+    {bundle, [profile_ref]}
   end
 
   defp publication_codes(result) do
@@ -59,30 +123,10 @@ defmodule Recurse.Provenance.PublicationTest do
     assert stranger.summary.failed == 0
   end
 
-  # A hardware token can sign any length with these two, because the token is
-  # sent a digest; with ed25519 it is sent the whole message and has a limit.
-  for algorithm <- ["es256", "es384"] do
-    test "a publisher holding an #{algorithm} key is checked and believed like any other" do
-      signer = Key.generate(unquote(algorithm))
-      assert {:ok, set} = Publication.issue(signer)
-      assert {:ok, ^set} = Publication.check(set)
-      assert Publication.publishers(set) == [signer.key_id]
-      assert String.starts_with?(signer.key_id, "key:" <> unquote(algorithm) <> ":sha256:")
-
-      {bundle, profiles} = sound_bundle()
-      [profile_blob | _] = set["blobs"]
-
-      trusting =
-        bundle
-        |> Publication.carry([set])
-        |> Export.verify(
-          trusted_profiles: profiles ++ [profile_blob["ref"]],
-          trusted_publishers: [signer.key_id]
-        )
-
-      assert publication_codes(trusting) == ["ok"]
-      assert %{failed: 0, incomplete: 0} = trusting.summary
-    end
+  test "es384 publisher is refused under cnsa2-v1 role rules" do
+    signer = Key.generate("es384")
+    assert {:ok, set} = Publication.issue(signer)
+    assert {:error, :not_a_verifiable_publication} = Publication.check(set)
   end
 
   test "carrying twice adds nothing the second time" do
@@ -122,7 +166,7 @@ defmodule Recurse.Provenance.PublicationTest do
     mixed = %{
       "records" => [record, %{"ref" => record["ref"], "envelope" => %{}}, "nonsense"],
       "keys" => [key, %{key | "bytes" => Base.encode64(<<0::256>>)}],
-      "blobs" => set["blobs"] ++ [%{"ref" => "bytes:sha256:00", "base64" => "AAAA"}]
+      "blobs" => set["blobs"] ++ [%{"ref" => "bytes:sha384:00", "base64" => "AAAA"}]
     }
 
     assert Publication.readable(mixed) == set
@@ -138,26 +182,45 @@ defmodule Recurse.Provenance.PublicationTest do
   end
 
   test "a private key file gives the signer its public half names" do
+    # Default cnsa2-v1 suite accepts es384 PEM (root-only) and refuses ed25519/es256 PEM.
+    {public, private} = :crypto.generate_key(:ecdh, :secp384r1)
+    oid = :pubkey_cert_records.namedCurves(:secp384r1)
+
+    der =
+      :public_key.der_encode(
+        :ECPrivateKey,
+        {:ECPrivateKey, 1, private, {:namedCurve, oid}, :asn1_NOVALUE, :asn1_NOVALUE}
+      )
+
+    pem = :public_key.pem_encode([{:ECPrivateKey, der, :not_encrypted}])
+    assert {:ok, signer} = Key.signer_from_pem(pem)
+    assert signer.algorithm == "es384"
+    assert signer.public_key == public
+    assert {:ok, signature} = signer.sign.("message")
+    assert Key.verify("es384", "message", signature, public)
+
+    # Legacy ed25519 and es256 PEM require explicit legacy suite opt-in.
     for {type, curve, algorithm} <- [
           {:eddsa, :ed25519, "ed25519"},
-          {:ecdh, :secp256r1, "es256"},
-          {:ecdh, :secp384r1, "es384"}
+          {:ecdh, :secp256r1, "es256"}
         ] do
-      {public, private} = :crypto.generate_key(type, curve)
-      oid = :pubkey_cert_records.namedCurves(curve)
+      {pub, priv} = :crypto.generate_key(type, curve)
+      c_oid = :pubkey_cert_records.namedCurves(curve)
 
-      der =
+      c_der =
         :public_key.der_encode(
           :ECPrivateKey,
-          {:ECPrivateKey, 1, private, {:namedCurve, oid}, :asn1_NOVALUE, :asn1_NOVALUE}
+          {:ECPrivateKey, 1, priv, {:namedCurve, c_oid}, :asn1_NOVALUE, :asn1_NOVALUE}
         )
 
-      pem = :public_key.pem_encode([{:ECPrivateKey, der, :not_encrypted}])
-      assert {:ok, signer} = Key.signer_from_pem(pem)
-      assert signer.algorithm == algorithm
-      assert signer.public_key == public
-      assert {:ok, signature} = signer.sign.("message")
-      assert Key.verify(algorithm, "message", signature, public)
+      c_pem = :public_key.pem_encode([{:ECPrivateKey, c_der, :not_encrypted}])
+      assert {:error, _} = Key.signer_from_pem(c_pem)
+
+      assert {:ok, leg_signer} = Key.signer_from_pem(c_pem, Suite.legacy_v2_sha256())
+      assert leg_signer.algorithm == algorithm
+      assert leg_signer.public_key == pub
+      assert {:ok, sig} = leg_signer.sign.("message")
+      assert Key.verify(algorithm, "message", sig, pub, Suite.legacy_v2_sha256())
     end
 
     assert {:error, :unreadable_private_key} = Key.signer_from_pem("not a key")

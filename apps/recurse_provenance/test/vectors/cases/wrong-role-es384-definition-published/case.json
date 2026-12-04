@@ -1,0 +1,13 @@
+{
+  "description": "DefinitionPublished signed by ES384 fails Layer 1 signature with algorithm_not_allowed_for_role.",
+  "minStartSeq": null,
+  "name": "wrong-role-es384-definition-published",
+  "trustedChain": null,
+  "trustedProfiles": [
+    "bytes:sha384:65ad91d5d09de47051766064b974f6f654d6be8434a29d9c88c0e50f0d0c46838e6b9dda29b7e4cd6d72a137f26bcaa5"
+  ],
+  "trustedPublishers": [
+    "key:es384:sha384:5797b69a878832dc3edf41bb650044cbe98fbb8ee9af40e226392dcea9e3a10f95b6d2fb849fcfc89ba55ff9495a47c0"
+  ],
+  "trustedRoots": null
+}

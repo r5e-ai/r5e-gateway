@@ -1,0 +1,14 @@
+{
+  "description": "Custom DefinitionPublished extension kind (example.com/v1/AuditLink) declaring crossSuiteCitations with a legacy sha256 ref fails body_does_not_match_definition; foreign-hash exemption applies strictly to top-level provenance.r5e.io/v2/Checkpoint.body.crossSuiteCitations[*].",
+  "minStartSeq": null,
+  "name": "cross-suite-citations-foreign-hash-rejected-on-extension-kind",
+  "trustedChain": null,
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:b6899d2b17ad6c274d8e5496bb8593d64c4a272b464c2bb10d96803e18b687803993a7b7c4d817bb261a4fdaf9f35242"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

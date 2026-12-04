@@ -49,10 +49,13 @@ defmodule Recurse.Provenance.Evidence do
     |> put_optional("causes", nonempty(f[:causes] && f[:causes] |> Enum.uniq() |> Enum.sort()))
   end
 
-  @doc "`<apiVersion>/<kind>` of an evidence value."
-  @spec kind_path(t()) :: String.t()
-  def kind_path(%{"apiVersion" => api_version, "kind" => kind}),
-    do: Definitions.kind_path(api_version, kind)
+  @doc "`<apiVersion>/<kind>` of an evidence value, or `nil` when absent or non-string."
+  @spec kind_path(term()) :: String.t() | nil
+  def kind_path(%{"apiVersion" => api_version, "kind" => kind})
+      when is_binary(api_version) and is_binary(kind),
+      do: Definitions.kind_path(api_version, kind)
+
+  def kind_path(_other), do: nil
 
   @doc "Core canonical bytes of an evidence value. These are what is signed."
   @spec encode(t()) :: {:ok, binary()} | {:error, String.t()}

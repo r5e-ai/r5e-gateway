@@ -1,0 +1,15 @@
+{
+  "description": "Single-key ML-DSA-87 cold recoveryKeys RootsChanged rotating into valid PQ-invariant hybrid root set.",
+  "minStartSeq": null,
+  "name": "valid-roots-changed-recovery-cnsa2",
+  "trustedChain": "evidence:sha384:ac24e28346341fdfa303de69f65b311c670c901f8e2b0c013900a3699ee987bcd9790314e5eb0963d0b5f277690b5b13",
+  "trustedProfiles": [
+    "bytes:sha384:2e6d075b211e16e74dc307b2449266e31bdacbdf06c663c71a9d24bf5d01ecabdcf332d3a6dcb0820d8fe9aef8c59373",
+    "bytes:sha384:41d409acc52caabb68650b4f3ac00394f48f0f490cc118ccaeb75049498660b8e33f3eb9d9aa21f9124be3b6a5f6b9ba",
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

@@ -1,79 +1,53 @@
 defmodule Mix.Tasks.Recurse.Provenance.Verify do
   @shortdoc "Verify a Provenance v2 export bundle offline"
   @moduledoc """
-  Verifies an export bundle with nothing but the file.
+  Verifies an export bundle offline under `r5e.suite/cnsa2-v1` (Amendment A12),
+  or under explicit `--profile r5e-api` for historical Founding Block 0 bundles.
 
-      mix recurse.provenance.verify BUNDLE [--trust PROFILE_REF]... [--publisher KEY_ID]...
-                                    [--root KEY_ID]... | [--chain REF [--min-start-seq N]]
-                                    [--report FILE] [--allow-incomplete]
+      mix recurse.provenance.verify BUNDLE
+          [--profile r5e-api]
+          [--trust PROFILE_REF | --trusted-profile PROFILE_REF]...
+          [--publisher KEY_ID[=DOMAIN,...] | --trusted-publisher KEY_ID[=DOMAIN,...]]...
+          [--r5e-endorser KEY_ID]...
+          [--chain REF | --trusted-chain REF [--min-start-seq N]]
+          [--root KEY_ID | --trusted-root KEY_ID]...
+          [--definitions-dir PATH]
+          [--report FILE]
+          [--allow-incomplete]
 
-  `--trust` names a capture profile the reader accepts as in force
-  (`bytes:sha256:…`); it may be given more than once. Without it, the
-  authority of every record is reported as not established. A bundle
-  cannot vouch for its own profile, so this is always the reader's
-  statement and never taken from the file.
-
-  `--publisher` names a key whose published definitions the reader
-  accepts (`key:<alg>:sha256:…`); it may be given more than once.
-  Without it, whose definition each record cites is reported as not
-  established.
-
-  `--root` names a key the reader trusts as a source of authority; it
-  may be given more than once. With it, each record's authority is
-  established by following endorsements and badges from those keys, and
-  `--trust` no longer decides it.
-
-  `--chain` names a deployment's chain, by the reference of its
-  deployment record (`evidence:sha256:…`), in place of `--root`. The
-  roots that chain declared at its start are then the ones trusted. Give
-  one or the other. `--min-start-seq N` says how far the chain's start
-  stream must reach in the file for the reader to accept it; a file can
-  be cut short without breaking a signature, and this is how a reader
-  who knows the roots were changed refuses an older view.
-
-  Prints a summary and every check that failed or could not be
-  performed. `--report FILE` writes the full report as canonical JSON.
+  Under `r5e.suite/cnsa2-v1` (default), `--root` / `--trusted-root` requires
+  `--chain` / `--trusted-chain` (A12 §4.2 Ruling 2); standalone `--root`
+  without `--chain` exits with status `2`.
 
   Exit status:
 
     * 0 — every check was performed and held
     * 1 — a check failed
-    * 2 — the file could not be read
+    * 2 — invalid arguments or unreadable input
     * 3 — nothing failed, but some check could not be performed
-
-  A check that could not be performed establishes nothing: a signature
-  whose key was left out of the bundle is not a signature anyone has
-  seen verify. `--allow-incomplete` turns status 3 into 0 for a reader
-  who has looked at the list and accepts it.
   """
   use Mix.Task
 
-  alias Recurse.Provenance.Export
+  alias Recurse.Provenance.{Export, Suite}
 
   @impl true
   def run(args) do
-    # Checking a P-256 or P-384 signature needs these, and a task is not
-    # always run with the application started.
     {:ok, _} = Application.ensure_all_started(:crypto)
     {:ok, _} = Application.ensure_all_started(:public_key)
 
-    {opts, positional} =
-      OptionParser.parse!(args,
-        strict: [
-          trust: :keep,
-          publisher: :keep,
-          root: :keep,
-          chain: :string,
-          min_start_seq: :integer,
-          report: :string,
-          allow_incomplete: :boolean
-        ]
-      )
+    {opts, positional} = parse_args!(args)
 
     path =
       case positional do
-        [path] -> path
-        _ -> Mix.raise("usage: mix recurse.provenance.verify BUNDLE [--trust PROFILE_REF]")
+        [path] ->
+          path
+
+        _ ->
+          Mix.shell().error(
+            "usage: mix recurse.provenance.verify BUNDLE [--profile r5e-api] [--chain REF]"
+          )
+
+          exit({:shutdown, 2})
       end
 
     bundle =
@@ -86,19 +60,64 @@ defmodule Mix.Tasks.Recurse.Provenance.Verify do
           exit({:shutdown, 2})
       end
 
-    if opts[:root] && opts[:chain] do
-      Mix.shell().error("give --root or --chain, not both")
+    trusted_profiles =
+      Keyword.get_values(opts, :trust) ++ Keyword.get_values(opts, :trusted_profile)
+
+    trusted_publishers =
+      Keyword.get_values(opts, :publisher) ++ Keyword.get_values(opts, :trusted_publisher)
+
+    r5e_endorsers = Keyword.get_values(opts, :r5e_endorser)
+
+    raw_roots = Keyword.get_values(opts, :root) ++ Keyword.get_values(opts, :trusted_root)
+
+    trusted_roots =
+      cond do
+        raw_roots != [] -> raw_roots
+        Keyword.get(opts, :establish_authority, false) -> []
+        true -> nil
+      end
+
+    trusted_chain = opts[:chain] || opts[:trusted_chain]
+
+    if opts[:chain] && opts[:trusted_chain] do
+      Mix.shell().error("--chain / --trusted-chain may not be specified more than once")
       exit({:shutdown, 2})
     end
 
+    suite =
+      case opts[:profile] do
+        "r5e-api" -> Suite.legacy_v2_sha256()
+        nil -> Suite.default()
+        other -> fail_input("unknown --profile #{inspect(other)} (supported: r5e-api)")
+      end
+
+    definitions =
+      case opts[:definitions_dir] do
+        nil ->
+          fn _ -> :error end
+
+        dir ->
+          case Export.load_definitions_dir(dir, suite) do
+            {:ok, map} -> map
+            {:error, msg} -> fail_input(msg)
+          end
+      end
+
     result =
-      Export.verify(bundle,
-        trusted_profiles: Keyword.get_values(opts, :trust),
-        trusted_publishers: Keyword.get_values(opts, :publisher),
-        trusted_roots: if(opts[:root], do: Keyword.get_values(opts, :root)),
-        trusted_chain: opts[:chain],
-        min_start_seq: opts[:min_start_seq]
-      )
+      try do
+        Export.verify(bundle,
+          profile: opts[:profile],
+          trusted_profiles: trusted_profiles,
+          trusted_publishers: trusted_publishers,
+          r5e_endorsers: r5e_endorsers,
+          trusted_roots: trusted_roots,
+          trusted_chain: trusted_chain,
+          min_start_seq: opts[:min_start_seq],
+          definitions: definitions
+        )
+      rescue
+        e in ArgumentError -> fail_input(Exception.message(e))
+      end
 
     if start = result.start do
       Mix.shell().info(
@@ -124,5 +143,34 @@ defmodule Mix.Tasks.Recurse.Provenance.Verify do
       incomplete > 0 and not Keyword.get(opts, :allow_incomplete, false) -> exit({:shutdown, 3})
       true -> :ok
     end
+  end
+
+  defp parse_args!(args) do
+    OptionParser.parse!(args,
+      strict: [
+        profile: :string,
+        trust: :keep,
+        trusted_profile: :keep,
+        publisher: :keep,
+        trusted_publisher: :keep,
+        r5e_endorser: :keep,
+        root: :keep,
+        trusted_root: :keep,
+        establish_authority: :boolean,
+        chain: :string,
+        trusted_chain: :string,
+        min_start_seq: :integer,
+        definitions_dir: :string,
+        report: :string,
+        allow_incomplete: :boolean
+      ]
+    )
+  rescue
+    e in OptionParser.ParseError -> fail_input(Exception.message(e))
+  end
+
+  defp fail_input(message) do
+    Mix.shell().error(message)
+    exit({:shutdown, 2})
   end
 end

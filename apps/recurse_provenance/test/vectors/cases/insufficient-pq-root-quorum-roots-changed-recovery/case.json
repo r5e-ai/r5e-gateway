@@ -1,0 +1,14 @@
+{
+  "description": "Recovery RootsChanged rotating into ES384-only root set (n_es384 = 1 >= threshold = 1) fails with insufficient_pq_root_quorum.",
+  "minStartSeq": null,
+  "name": "insufficient-pq-root-quorum-roots-changed-recovery",
+  "trustedChain": "evidence:sha384:ac24e28346341fdfa303de69f65b311c670c901f8e2b0c013900a3699ee987bcd9790314e5eb0963d0b5f277690b5b13",
+  "trustedProfiles": [
+    "bytes:sha384:41d409acc52caabb68650b4f3ac00394f48f0f490cc118ccaeb75049498660b8e33f3eb9d9aa21f9124be3b6a5f6b9ba",
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

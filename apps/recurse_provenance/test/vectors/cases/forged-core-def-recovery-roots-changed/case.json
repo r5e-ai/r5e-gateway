@@ -1,0 +1,15 @@
+{
+  "description": "Attacker carries a forged RootsChanged definition dropping matchesSigner/derives on signer so an unprivileged key claims recovery signer without recovery key signing: Core/Provenance digest pin and code-level bindings fail closed (core_definition_mismatch, invalid_start_record, no_standing).",
+  "minStartSeq": null,
+  "name": "forged-core-def-recovery-roots-changed",
+  "trustedChain": "evidence:sha384:dfa7792726f4660436f664cbf87750f6f004b24f4f0d875303079899008748a2bc4e5694c6d538c8bbb196997e2d2bd8",
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:c4b8150eeed9df15226d3bef81569fbee5abdf8dc924ff4009f54fafff932596509fd08a1e467b01ed1d5b642d1acff5",
+    "bytes:sha384:f92a028b3c6eecec80f16a90dd2ee101a434e127bb25d96c5296e50e5102adc686e3d9a7fb20afb4bccbc21c12514bd2"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

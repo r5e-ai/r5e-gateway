@@ -1,0 +1,15 @@
+{
+  "description": "Threshold-only RootsChanged (1->2 at 12:00Z, identical roots): unsealed single-root L0 dated 11:00Z reports incomplete / time_rests_on_the_signer.",
+  "minStartSeq": null,
+  "name": "threshold-changed-same-roots-unsealed-ambiguous",
+  "trustedChain": "evidence:sha384:9b3f903c66f5ceba788fb26507dc9ec5493838ad1dff551e3731da4d23d8bc63e8efcdf0865bff77300b83efdd768ec1",
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:f067335cbc79a50c4ce7e815f64ac0e556e2f37abec6f969f5a705ef9c72b9f2cf22e05f326a4253bb9c207c67d33169",
+    "bytes:sha384:f787c025135aaa4cf42d20db07f440607fc096fff6ecc3ee3d68f89b102f4bf4b3d7d819e6cc20910ea2a7677d79e6d2"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

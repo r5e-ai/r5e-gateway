@@ -1,0 +1,14 @@
+{
+  "description": "Non-base extension kind carried only in bundle blobs[] without a trusted DefinitionPublished or installed pin (even declaring requiresAuthority: false) cannot achieve authority: ok \u2014 emits incomplete publication (publication_not_carried) and incomplete authority (unauthenticated_definition).",
+  "minStartSeq": null,
+  "name": "extension-unpinned-definition-rejected",
+  "trustedChain": null,
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:9302fa5b28f75b73813a6b8a2f11f6f3a72db5838cb3b84f19c1a84401eb2496fac14b07aa972d83f560e4128dcffc25"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

@@ -1,0 +1,13 @@
+{
+  "description": "ChainStarted with missing suite field and uncarried non-base schemaRef: fails closed at Layer 1 suite (missing_suite_revision), Layer 2 body (core_definition_mismatch), and Layer 2 start (invalid_start_record).",
+  "minStartSeq": null,
+  "name": "missing-suite-revision",
+  "trustedChain": "evidence:sha384:85b694355a774844fcd7e312ac4612513237d8f496c58b1a3aed46130082d3f770498751531b540d59cd167ee22bfbd7",
+  "trustedProfiles": [
+    "bytes:sha384:34bc57a331eabc46ba5261661552adbad070c4f0c5d689bf7d66acb3e39633329aba3691bebc0754b6008c24803b0131"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

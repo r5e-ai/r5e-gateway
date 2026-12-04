@@ -91,6 +91,15 @@ defmodule Recurse.Provenance.Key do
 
   def parts(_other), do: :error
 
+  @doc "The algorithm tag in a `key:<alg>:<hash>:<hex>` string, or `nil`."
+  @spec algorithm_tag(term()) :: String.t() | nil
+  def algorithm_tag(key_id) do
+    case parts(key_id) do
+      {:ok, alg, _hash, _hex} -> alg
+      :error -> nil
+    end
+  end
+
   @doc "The algorithm named in a key id, when it is valid under `suite`."
   @spec algorithm_of(term(), Suite.t()) :: {:ok, algorithm()} | :error
   def algorithm_of(key_id, suite \\ Suite.default())

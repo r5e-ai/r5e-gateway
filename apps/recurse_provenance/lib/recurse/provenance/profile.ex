@@ -14,7 +14,7 @@ defmodule Recurse.Provenance.Profile do
   that input reports authority as unestablished.
   """
 
-  alias Recurse.Provenance.{Definitions, Evidence, Ref, Schema}
+  alias Recurse.Provenance.{Definitions, Evidence, Ref, Schema, Suite}
   alias RecurseVerify.Canonical
 
   @format "r5e.capture-profile/v2"
@@ -84,9 +84,11 @@ defmodule Recurse.Provenance.Profile do
   end
 
   @doc "Check a profile's shape and that every policy-required kind is mapped."
-  @spec validate(t()) :: :ok | {:error, [Schema.problem()]}
-  def validate(profile) do
-    with :ok <- Schema.validate(Definitions.profile_schema(), profile) do
+  @spec validate(t(), Suite.t()) :: :ok | {:error, [Schema.problem()]}
+  def validate(profile, suite \\ Suite.default()) do
+    suite = Suite.resolve(suite)
+
+    with :ok <- Schema.validate(Definitions.profile_schema(), profile, suite) do
       case Enum.reject(profile["policyRequiredKinds"], &Map.has_key?(profile["schemas"], &1)) do
         [] ->
           :ok
@@ -102,8 +104,8 @@ defmodule Recurse.Provenance.Profile do
   def encode(profile), do: Canonical.encode(profile)
 
   @doc "The `profileRef` of a profile."
-  @spec ref(t()) :: Ref.t()
-  def ref(profile), do: profile |> encode() |> Ref.bytes()
+  @spec ref(t(), Suite.t()) :: Ref.t()
+  def ref(profile, suite \\ Suite.default()), do: profile |> encode() |> Ref.bytes(suite)
 
   @doc """
   Check one record against the profile it cites: its kind is mapped to

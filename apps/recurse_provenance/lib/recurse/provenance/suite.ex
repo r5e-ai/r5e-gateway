@@ -205,40 +205,28 @@ defmodule Recurse.Provenance.Suite do
 
   def lower_hex?(_hex, _len), do: false
 
-  @suite_bytes_patterns MapSet.new([
-                          "^bytes:[a-z0-9-]+:[0-9a-f]+$",
-                          "^bytes:sha256:[0-9a-f]{64}$"
-                        ])
-  @suite_evidence_patterns MapSet.new([
-                             "^evidence:[a-z0-9-]+:[0-9a-f]+$",
-                             "^evidence:sha256:[0-9a-f]{64}$"
-                           ])
-  @suite_event_patterns MapSet.new([
-                          "^event:[a-z0-9-]+:[0-9a-f]+$",
-                          "^event:sha256:[0-9a-f]{64}$"
-                        ])
-  @suite_exact_ref_patterns MapSet.new([
-                              "^(?:evidence|bytes|event):[a-z0-9-]+:[0-9a-f]+$",
-                              "^(evidence|bytes|event):[a-z0-9-]+:[0-9a-f]+$",
-                              "^(?:bytes|evidence|event):[a-z0-9-]+:[0-9a-f]+$",
-                              "^(bytes|evidence|event):[a-z0-9-]+:[0-9a-f]+$",
-                              "^(?:evidence|bytes|event):sha256:[0-9a-f]{64}$",
-                              "^(evidence|bytes|event):sha256:[0-9a-f]{64}$"
-                            ])
-  @suite_manifest_member_patterns MapSet.new([
-                                    "^bytes:[a-z0-9-]+:[0-9a-f]+#[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+$",
-                                    "^bytes:sha256:[0-9a-f]{64}#[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+$"
-                                  ])
-  @suite_key_id_patterns MapSet.new([
-                           "^key:[a-z0-9-]+:[a-z0-9-]+:[0-9a-f]+$",
-                           "^key:[a-z0-9._-]+:[a-z0-9-]+:[0-9a-f]+$",
-                           "^key:[a-z0-9-]+:sha256:[0-9a-f]{64}$",
-                           "^key:[a-z0-9._-]+:sha256:[0-9a-f]{64}$"
-                         ])
-  @suite_digest_patterns MapSet.new([
-                           "^[a-z0-9-]+:[0-9a-f]+$",
-                           "^sha256:[0-9a-f]{64}$"
-                         ])
+  @suite_pattern_kinds %{
+    "^bytes:[a-z0-9-]+:[0-9a-f]+$" => :bytes,
+    "^bytes:sha256:[0-9a-f]{64}$" => :bytes,
+    "^evidence:[a-z0-9-]+:[0-9a-f]+$" => :evidence,
+    "^evidence:sha256:[0-9a-f]{64}$" => :evidence,
+    "^event:[a-z0-9-]+:[0-9a-f]+$" => :event,
+    "^event:sha256:[0-9a-f]{64}$" => :event,
+    "^(?:evidence|bytes|event):[a-z0-9-]+:[0-9a-f]+$" => :exact,
+    "^(evidence|bytes|event):[a-z0-9-]+:[0-9a-f]+$" => :exact,
+    "^(?:bytes|evidence|event):[a-z0-9-]+:[0-9a-f]+$" => :exact,
+    "^(bytes|evidence|event):[a-z0-9-]+:[0-9a-f]+$" => :exact,
+    "^(?:evidence|bytes|event):sha256:[0-9a-f]{64}$" => :exact,
+    "^(evidence|bytes|event):sha256:[0-9a-f]{64}$" => :exact,
+    "^bytes:[a-z0-9-]+:[0-9a-f]+#[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+$" => :definition,
+    "^bytes:sha256:[0-9a-f]{64}#[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+$" => :definition,
+    "^key:[a-z0-9-]+:[a-z0-9-]+:[0-9a-f]+$" => :key_id,
+    "^key:[a-z0-9._-]+:[a-z0-9-]+:[0-9a-f]+$" => :key_id,
+    "^key:[a-z0-9-]+:sha256:[0-9a-f]{64}$" => :key_id,
+    "^key:[a-z0-9._-]+:sha256:[0-9a-f]{64}$" => :key_id,
+    "^[a-z0-9-]+:[0-9a-f]+$" => :digest,
+    "^sha256:[0-9a-f]{64}$" => :digest
+  }
 
   @any_typed_ref_re ~r/\A(?:bytes|evidence|event):([a-z0-9-]+):([0-9a-f]+)(?:#.*)?\z/
   @any_cross_chain_ref_re ~r/\Achain:evidence:([a-z0-9-]+):([0-9a-f]+)\/(?:bytes|evidence|event):([a-z0-9-]+):([0-9a-f]+)\z/
@@ -252,52 +240,30 @@ defmodule Recurse.Provenance.Suite do
   @spec check_suite_string_pattern?(String.t(), String.t(), t()) :: boolean()
   def check_suite_string_pattern?(pattern, value, %__MODULE__{} = suite)
       when is_binary(pattern) and is_binary(value) do
-    cond do
-      MapSet.member?(@suite_bytes_patterns, pattern) ->
-        valid_bytes_ref?(value, suite)
+    case Map.get(@suite_pattern_kinds, pattern) do
+      nil ->
+        not suite.enforce_pq_quorum? or check_arbitrary_suite_value?(value, suite)
 
-      MapSet.member?(@suite_evidence_patterns, pattern) ->
-        valid_evidence_ref?(value, suite)
-
-      MapSet.member?(@suite_event_patterns, pattern) ->
-        valid_event_ref?(value, suite)
-
-      MapSet.member?(@suite_exact_ref_patterns, pattern) ->
-        valid_exact_ref?(value, suite)
-
-      MapSet.member?(@suite_manifest_member_patterns, pattern) ->
-        valid_definition_ref?(value, suite)
-
-      MapSet.member?(@suite_key_id_patterns, pattern) ->
-        valid_key_id?(value, suite)
-
-      MapSet.member?(@suite_digest_patterns, pattern) ->
-        valid_digest?(value, suite)
-
-      suite.enforce_pq_quorum? ->
-        check_arbitrary_suite_value?(value, suite)
-
-      true ->
-        true
+      kind ->
+        valid_pattern_kind?(kind, value, suite)
     end
   end
+
+  defp valid_pattern_kind?(:bytes, value, suite), do: valid_bytes_ref?(value, suite)
+  defp valid_pattern_kind?(:evidence, value, suite), do: valid_evidence_ref?(value, suite)
+  defp valid_pattern_kind?(:event, value, suite), do: valid_event_ref?(value, suite)
+  defp valid_pattern_kind?(:exact, value, suite), do: valid_exact_ref?(value, suite)
+  defp valid_pattern_kind?(:definition, value, suite), do: valid_definition_ref?(value, suite)
+  defp valid_pattern_kind?(:key_id, value, suite), do: valid_key_id?(value, suite)
+  defp valid_pattern_kind?(:digest, value, suite), do: valid_digest?(value, suite)
 
   defp check_arbitrary_suite_value?(value, %__MODULE__{} = suite) do
     cond do
       match = Regex.run(@any_typed_ref_re, value) ->
-        [_, alg, hex] = match
-
-        if String.contains?(value, "#") do
-          alg == suite.hash_tag and byte_size(hex) == suite.digest_hex_len
-        else
-          valid_exact_ref?(value, suite)
-        end
+        typed_ref_matches_suite?(value, match, suite)
 
       match = Regex.run(@any_cross_chain_ref_re, value) ->
-        [_, c_alg, c_hex, i_alg, i_hex] = match
-
-        c_alg == suite.hash_tag and byte_size(c_hex) == suite.digest_hex_len and
-          i_alg == suite.hash_tag and byte_size(i_hex) == suite.digest_hex_len
+        cross_chain_matches_suite?(match, suite)
 
       Regex.match?(@any_key_id_re, value) ->
         valid_key_id?(value, suite)
@@ -308,6 +274,19 @@ defmodule Recurse.Provenance.Suite do
       true ->
         true
     end
+  end
+
+  defp typed_ref_matches_suite?(value, [_, alg, hex], %__MODULE__{} = suite) do
+    if String.contains?(value, "#") do
+      alg == suite.hash_tag and byte_size(hex) == suite.digest_hex_len
+    else
+      valid_exact_ref?(value, suite)
+    end
+  end
+
+  defp cross_chain_matches_suite?([_, c_alg, c_hex, i_alg, i_hex], %__MODULE__{} = suite) do
+    c_alg == suite.hash_tag and byte_size(c_hex) == suite.digest_hex_len and
+      i_alg == suite.hash_tag and byte_size(i_hex) == suite.digest_hex_len
   end
 
   defp valid_prefixed_hex?(value, prefix, len) do

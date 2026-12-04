@@ -624,7 +624,7 @@ defmodule Recurse.Provenance.Definitions do
     root_check =
       case body["root"] do
         root when is_binary(root) ->
-          if Key.algorithm_of(root) in Suite.allowed_algs(suite),
+          if Key.algorithm_tag(root) in Suite.allowed_algs(suite),
             do: nil,
             else: :body_does_not_match_definition
 
@@ -670,7 +670,7 @@ defmodule Recurse.Provenance.Definitions do
   defp role_checks_for_kind(_kind, _body, _suite), do: []
 
   defp check_non_root_key_id(val, suite) when is_binary(val) do
-    alg = Key.algorithm_of(val)
+    alg = Key.algorithm_tag(val)
 
     cond do
       alg not in Suite.allowed_algs(suite) -> :body_does_not_match_definition

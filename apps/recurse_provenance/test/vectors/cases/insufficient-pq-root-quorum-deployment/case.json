@@ -1,0 +1,14 @@
+{
+  "description": "Deployment with [ml-dsa-87, es384] and threshold 1 violates n_es384 < threshold (insufficient_pq_root_quorum).",
+  "minStartSeq": null,
+  "name": "insufficient-pq-root-quorum-deployment",
+  "trustedChain": "evidence:sha384:2ccac7924814098a0be6200e01f8afe8007d5721e692fde1604a113fa4224382b20a1375330d43d8ef91cc1fcb6664df",
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:c4b8150eeed9df15226d3bef81569fbee5abdf8dc924ff4009f54fafff932596509fd08a1e467b01ed1d5b642d1acff5"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

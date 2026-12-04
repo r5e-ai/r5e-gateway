@@ -1,0 +1,15 @@
+{
+  "description": "Quorum RootsChanged proposed by ES384 root with 2 (root, ML-DSA-87 custodian) RootChangeApprovals rotating into new valid hybrid [ml-dsa-87, es384] roots.",
+  "minStartSeq": null,
+  "name": "valid-roots-changed-quorum-cnsa2",
+  "trustedChain": "evidence:sha384:23c9d02cb976774a4be056e083731afec034a756bd4f7761e6bbcceeb6bc13232e891ce8586b920823d7aad7a11c9d74",
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:8cd04db7d108f9b8f63733f78dfae1239fd9b25ed554c39a0848e13b33dad446e6fa00486f62848b35874d0a3d03dfc0",
+    "bytes:sha384:fe4f816a6503da3ba0b1540803990367d3c03ced664fcb4da40e918bbb06925acdee66b0d4bd57c987426b37a8c90fdc"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

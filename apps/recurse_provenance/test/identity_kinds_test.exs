@@ -16,7 +16,12 @@ defmodule Recurse.Provenance.IdentityKindsTest do
   defp codes({:error, violations}), do: violations |> Enum.map(& &1.code) |> Enum.sort()
 
   setup do
-    %{a: Key.generate("ed25519"), b: Key.generate("es256"), c: Key.generate("es384")}
+    %{
+      a: Key.generate("ml-dsa-87"),
+      b: Key.generate("ml-dsa-87"),
+      c: Key.generate("ml-dsa-87"),
+      es: Key.generate("es384")
+    }
   end
 
   test "a principal introduces the key that signed it", %{a: a, b: b} do
@@ -35,7 +40,8 @@ defmodule Recurse.Provenance.IdentityKindsTest do
              codes(check("Principal", Map.delete(body, "publicKey"), [a.key_id]))
   end
 
-  test "an endorsement is one signature, with a window that runs forwards", %{a: a, b: b} do
+  test "an endorsement allows 1..16 signers when parentless (R1 quorum), 1 with parent, and forward window",
+       %{a: a, b: b} do
     body = %{
       "subject" => b.key_id,
       "kinds" => [@base <> "ToolCall", "acme.example/v1/SafetyReview"],
@@ -45,7 +51,16 @@ defmodule Recurse.Provenance.IdentityKindsTest do
     }
 
     assert :ok = check("Endorsement", body, [a.key_id])
-    assert {:error, :signature_count_differs} = check("Endorsement", body, [a.key_id, b.key_id])
+    # Parentless endorsements accept multi-root quorum co-signers (1..16) under A12 R1.
+    assert :ok = check("Endorsement", body, [a.key_id, b.key_id])
+
+    # Delegated endorsements with a parent require exactly one signer.
+    parent = "evidence:sha384:" <> String.duplicate("a", 96)
+    with_parent = Map.put(body, "parent", parent)
+    assert :ok = check("Endorsement", with_parent, [a.key_id])
+
+    assert {:error, :signature_count_differs} =
+             check("Endorsement", with_parent, [a.key_id, b.key_id])
 
     assert ["out_of_order"] =
              codes(
@@ -70,7 +85,7 @@ defmodule Recurse.Provenance.IdentityKindsTest do
       "kinds" => [@base <> "ToolCall"],
       "notBefore" => "2026-11-10T00:00:00Z",
       "notAfter" => "2026-11-10T04:00:00Z",
-      "parent" => "evidence:sha256:" <> String.duplicate("a", 64)
+      "parent" => "evidence:sha384:" <> String.duplicate("a", 96)
     }
 
     assert :ok = check("Badge", body, [issuer.key_id, subject.key_id])
@@ -109,11 +124,29 @@ defmodule Recurse.Provenance.IdentityKindsTest do
   end
 
   test "a revocation names the record it takes back", %{a: a} do
-    target = "evidence:sha256:" <> String.duplicate("b", 64)
+    target = "evidence:sha384:" <> String.duplicate("b", 96)
     assert :ok = check("Revocation", %{"target" => target}, [a.key_id])
     assert ["missing_required"] = codes(check("Revocation", %{}, [a.key_id]))
 
     assert ["pattern_mismatch"] =
              codes(check("Revocation", %{"target" => "that one"}, [a.key_id]))
+  end
+
+  test "non-root subject roles reject es384 under cnsa2-v1", %{a: a, es: es} do
+    body = %{"key" => es.key_id, "publicKey" => public_key(es), "holder" => "person"}
+    assert {:error, :algorithm_not_allowed_for_role} = check("Principal", body, [es.key_id])
+
+    assert {:error, :algorithm_not_allowed_for_role} =
+             check(
+               "Endorsement",
+               %{
+                 "subject" => es.key_id,
+                 "kinds" => [@base <> "ToolCall"],
+                 "mayEndorse" => false,
+                 "notBefore" => "2026-11-10T00:00:00Z",
+                 "notAfter" => "2026-11-11T00:00:00Z"
+               },
+               [a.key_id]
+             )
   end
 end

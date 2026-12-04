@@ -1,0 +1,14 @@
+{
+  "description": "Forged bundle-supplied Deployment definition dropping claimedBy co-signature (signatures: 1) fails closed via Core/Provenance digest pin (core_definition_mismatch and invalid_start_record).",
+  "minStartSeq": null,
+  "name": "forged-core-def-deployment-no-claimedby-sig",
+  "trustedChain": "evidence:sha384:2b99e4e5ef58aaccaa53bfeb2a5762e42678e432d3c91aa172a1b0a7e9b8bbb193ca42eba3ebe3ec5960627b9cbf8d8e",
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:9c89e32f58c5448fe1d461915570c49f08a0fd514c482e2d81573ea10b6b9c52129b7c9fdca66f2513830e284bbd07b8"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

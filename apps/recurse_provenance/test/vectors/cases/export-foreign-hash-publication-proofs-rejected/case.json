@@ -1,0 +1,14 @@
+{
+  "description": "Foreign sha256 ref in top-level export publicationProofs[].targetProfileRef rejected at \u00a73 with malformed_bundle.",
+  "minStartSeq": null,
+  "name": "export-foreign-hash-publication-proofs-rejected",
+  "trustedChain": null,
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:68a8ea056fa88d7e89d8577c59535f9d5c6f9fc1d397c31a53f1e274166e4368ec31c2ab7ace483ff6540b32061511de"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

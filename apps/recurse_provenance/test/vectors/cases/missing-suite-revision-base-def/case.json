@@ -1,0 +1,14 @@
+{
+  "description": "ChainStarted referencing base definition with missing suite field fails Layer 1 suite (missing_suite_revision), Layer 2 body, and Layer 2 start.",
+  "minStartSeq": null,
+  "name": "missing-suite-revision-base-def",
+  "trustedChain": "evidence:sha384:4dc48bd327d72afabbc35d48ffe96a9ce79699d7489539131f68bedb27416c58fcacc4743e87d3b92c71a68556532fc8",
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:c4b8150eeed9df15226d3bef81569fbee5abdf8dc924ff4009f54fafff932596509fd08a1e467b01ed1d5b642d1acff5"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

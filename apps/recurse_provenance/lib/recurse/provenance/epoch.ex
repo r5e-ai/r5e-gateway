@@ -128,7 +128,8 @@ defmodule Recurse.Provenance.Epoch do
       elem(manifest_bytes(manifest, suite), 1) != seal_body["manifestRef"] ->
         {:error, :manifest_ref}
 
-      seal_body["lastSeq"] - first + 1 != length(refs) ->
+      not is_integer(first) or not is_integer(seal_body["lastSeq"]) or
+          seal_body["lastSeq"] - first + 1 != length(refs) ->
         {:error, :range_length}
 
       Enum.map(records, & &1.ref) != refs ->
