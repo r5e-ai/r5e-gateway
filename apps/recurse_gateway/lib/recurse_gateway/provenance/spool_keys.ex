@@ -6,14 +6,18 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
 
   ## The keys
 
-    * **Spool identity.** An X25519 key pair per deployment. Its public
-      half is on disk; its private half is on disk only locked by the
-      customer's key service (`Recurse.Providers.KeyService.wrap/3`, with
-      context `urn:r5e:spool-identity:<deployment>:<id>:<sha256(public)>`,
+    * **Spool identity.** A pure FIPS 203 ML-KEM-1024 key pair (`v2`,
+      CNSA 2.0) per deployment. Its public half (1,568 bytes) is on disk;
+      its private half (3,168 bytes) is envelope-sealed under a random
+      32-byte key locked by the customer's key service
+      (`Recurse.Providers.KeyService.wrap/3`, with context
+      `urn:r5e:spool-identity-v2:<deployment>:<id>:<sha384(public)>`,
       so a locked key moved to another identity, or a public key swapped
-      on disk, does not unlock). It is written once, wrapped private key
-      and public key together in one file, fsynced and renamed into place
-      and its directory fsynced, before anything is sealed to it.
+      on disk, does not unlock). Legacy `v1` X25519 identities on disk
+      remain readable until their epochs retire. Each identity is written
+      once, wrapped key and public key together in one file, fsynced and
+      renamed into place and its directory fsynced, before anything is
+      sealed to it.
     * **Epoch keys.** A random 32-byte key per epoch. Every new file is
       written under the current epoch. A new epoch begins at start, every
       `epoch_seconds`, and whenever a disposal is recorded. An epoch's key
@@ -465,25 +469,17 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
     identities =
       for path <- Path.wildcard(Path.join(state.keys_dir, "identity-*.json")),
           {:ok, text} <- [File.read(path)],
-          {:ok, %{"identity" => id, "public" => pub64, "wrapped" => wrapped64} = doc} <-
-            [JSON.decode(text)],
-          doc["deployment"] == state.deployment,
-          id =~ ~r/\A[0-9a-f]{32}\z/,
-          {:ok, <<_::256>> = public} <- [Base.decode64(pub64)],
-          {:ok, wrapped} <- [Base.decode64(wrapped64)],
+          {:ok, doc} <- [JSON.decode(text)],
+          {:ok, id, identity} <- [decode_identity_doc(doc, state.deployment)],
           into: %{} do
-        {id,
-         %{
-           public: public,
-           wrapped: wrapped,
-           created: doc["createdAt"],
-           private: nil,
-           verified?: false
-         }}
+        {id, identity}
       end
 
+    v2_identities = Enum.filter(identities, fn {_id, i} -> i.version == 2 end)
+    candidates = if v2_identities != [], do: v2_identities, else: identities
+
     newest =
-      identities
+      candidates
       |> Enum.max_by(fn {_id, i} -> i.created end, fn -> nil end)
       |> case do
         nil -> nil
@@ -493,21 +489,89 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
     %{state | identities: identities, identity: newest}
   end
 
+  defp decode_identity_doc(
+         %{
+           "v" => 2,
+           "alg" => "ml-kem-1024",
+           "deployment" => deployment,
+           "identity" => id,
+           "public" => pub64,
+           "wrapped" => wrapped64,
+           "sealedPrivate" => sealed_priv64
+         } = doc,
+         deployment
+       ) do
+    with true <- is_binary(id) and id =~ ~r/\A[0-9a-f]{32}\z/,
+         {:ok, <<_::12_544>> = public} <- Base.decode64(pub64),
+         {:ok, wrapped} <- Base.decode64(wrapped64),
+         {:ok, <<_::25_472>> = sealed_private} <- Base.decode64(sealed_priv64) do
+      {:ok, id,
+       %{
+         version: 2,
+         alg: "ml-kem-1024",
+         public: public,
+         wrapped: wrapped,
+         sealed_private: sealed_private,
+         created: doc["createdAt"],
+         private: nil,
+         verified?: false
+       }}
+    else
+      _ -> :error
+    end
+  end
+
+  defp decode_identity_doc(
+         %{
+           "deployment" => deployment,
+           "identity" => id,
+           "public" => pub64,
+           "wrapped" => wrapped64
+         } = doc,
+         deployment
+       ) do
+    with true <- Map.get(doc, "v", 1) == 1,
+         true <- is_binary(id) and id =~ ~r/\A[0-9a-f]{32}\z/,
+         {:ok, <<_::256>> = public} <- Base.decode64(pub64),
+         {:ok, wrapped} <- Base.decode64(wrapped64) do
+      {:ok, id,
+       %{
+         version: 1,
+         alg: "x25519",
+         public: public,
+         wrapped: wrapped,
+         sealed_private: nil,
+         created: doc["createdAt"],
+         private: nil,
+         verified?: false
+       }}
+    else
+      _ -> :error
+    end
+  end
+
+  defp decode_identity_doc(_doc, _deployment), do: :error
+
   # Unlock the identities (to check each public key and to open what earlier
-  # runs left), or make one if there is none.
+  # runs left), or make a fresh ML-KEM-1024 identity if there is none.
   defp open_or_make_identity(state) do
     state = Enum.reduce(Map.keys(state.identities), state, &unlock_identity/2)
-    state = if is_nil(state.identity), do: make_identity(state), else: state
+    state = if active_v2_identity?(state), do: state, else: make_identity(state)
     state = reseal_epochs(state) |> drop_private_keys()
 
     waiting? =
-      is_nil(state.identity) or
+      not active_v2_identity?(state) or
         Enum.any?(state.identities, fn {_, i} -> not i.verified? and not lost?(i) end)
 
     if waiting? and is_nil(state.retry),
       do: %{state | retry: Process.send_after(self(), :retry_identity, state.retry_ms)},
       else: state
   end
+
+  defp active_v2_identity?(%{identity: nil}), do: false
+
+  defp active_v2_identity?(%{identity: id, identities: identities}),
+    do: match?(%{version: 2}, Map.get(identities, id))
 
   defp unlock_identity(id, state) do
     identity = state.identities[id]
@@ -569,25 +633,42 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
   end
 
   defp make_identity(state) do
-    {public, private} = Spool.identity_keypair()
+    {public, private} = Spool.identity_keypair_v2()
+    wrap_key = :crypto.strong_rand_bytes(32)
     id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+    created_at = DateTime.utc_now() |> DateTime.to_iso8601()
 
-    with {:ok, wrapped} <- bounded(fn -> wrap(state, id, public, private) end),
+    with {:ok, sealed_private} <-
+           Spool.seal_identity_private_v2(wrap_key, private, state.deployment, id, public),
+         {:ok, wrapped} <- bounded(fn -> wrap_v2(state, id, public, wrap_key) end),
          :ok <-
            write_durably(Path.join(state.keys_dir, "identity-#{id}.json"), %{
-             "v" => 1,
+             "v" => 2,
+             "alg" => "ml-kem-1024",
              "deployment" => state.deployment,
              "identity" => id,
              "public" => Base.encode64(public),
              "wrapped" => Base.encode64(wrapped),
+             "sealedPrivate" => Base.encode64(sealed_private),
              "keyService" => describe(state),
-             "createdAt" => DateTime.utc_now() |> DateTime.to_iso8601()
+             "createdAt" => created_at
            }) do
       Logger.info(
-        "evidence: content waiting on this gateway's disk is encrypted (spool identity #{id})"
+        "evidence: content waiting on this gateway's disk is encrypted " <>
+          "(spool identity #{id}, ml-kem-1024)"
       )
 
-      identity = %{public: public, wrapped: wrapped, created: nil, private: nil, verified?: true}
+      identity = %{
+        version: 2,
+        alg: "ml-kem-1024",
+        public: public,
+        wrapped: wrapped,
+        sealed_private: sealed_private,
+        created: created_at,
+        private: nil,
+        verified?: true
+      }
+
       %{state | identity: id, identities: Map.put(state.identities, id, identity)}
     else
       {:error, reason} ->
@@ -606,8 +687,29 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
       "urn:r5e:spool-identity:#{state.deployment}:#{id}:" <>
         Base.encode16(:crypto.hash(:sha256, public), case: :lower)
 
-  defp wrap(%{keys: {module, keys}} = state, id, public, private),
-    do: module.wrap(keys, private, context(state, id, public))
+  defp context_v2(state, id, public),
+    do:
+      "urn:r5e:spool-identity-v2:#{state.deployment}:#{id}:" <>
+        Base.encode16(:crypto.hash(:sha384, public), case: :lower)
+
+  defp wrap_v2(%{keys: {module, keys}} = state, id, public, wrap_key),
+    do: module.wrap(keys, wrap_key, context_v2(state, id, public))
+
+  defp unwrap(%{keys: {module, keys}} = state, id, %{version: 2} = identity) do
+    with {:ok, wrap_key} <-
+           module.unwrap(keys, identity.wrapped, context_v2(state, id, identity.public)) do
+      case Spool.open_identity_private_v2(
+             wrap_key,
+             identity.sealed_private,
+             state.deployment,
+             id,
+             identity.public
+           ) do
+        {:ok, private} -> {:ok, private}
+        {:error, :not_decryptable} -> {:error, :not_unwrappable}
+      end
+    end
+  end
 
   defp unwrap(%{keys: {module, keys}} = state, id, identity),
     do: module.unwrap(keys, identity.wrapped, context(state, id, identity.public))
@@ -658,11 +760,10 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
   defp open_epochs_of(state, id, private) do
     Enum.reduce(state.epochs, state, fn
       {epoch, %{identity: ^id, doc: doc}}, state ->
-        with {:ok, e} <- Base.decode64(doc["ephemeral"] || ""),
-             {:ok, sealed} <- Base.decode64(doc["sealed"] || ""),
-             {:ok, dek} <- Spool.open_epoch(e, sealed, epoch, state.deployment, private) do
-          :ets.insert(@table, {{:epoch, epoch}, :ready, dek})
-        else
+        case open_epoch_doc(doc, epoch, state.deployment, private) do
+          {:ok, dek} ->
+            :ets.insert(@table, {{:epoch, epoch}, :ready, dek})
+
           _ ->
             Logger.error(
               "evidence: spool epoch #{Base.encode16(epoch, case: :lower)} cannot be opened"
@@ -676,6 +777,26 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
       _other, state ->
         state
     end)
+  end
+
+  defp open_epoch_doc(
+         %{"v" => 2, "ciphertext" => ct64, "sealed" => sealed64},
+         epoch,
+         deployment,
+         private
+       ) do
+    with {:ok, ct} <- Base.decode64(ct64),
+         {:ok, sealed} <- Base.decode64(sealed64) do
+      Spool.open_epoch_v2(ct, sealed, epoch, deployment, private)
+    end
+  end
+
+  defp open_epoch_doc(doc, epoch, deployment, private) do
+    with true <- Map.get(doc, "v", 1) == 1,
+         {:ok, e} <- Base.decode64(doc["ephemeral"] || ""),
+         {:ok, sealed} <- Base.decode64(doc["sealed"] || "") do
+      Spool.open_epoch(e, sealed, epoch, deployment, private)
+    end
   end
 
   defp new_epoch(state) do
@@ -720,20 +841,10 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
   defp seal_to_identity(state, epoch, dek) do
     identity = state.identities[state.identity]
     hex = Base.encode16(epoch, case: :lower)
+    path = Path.join(state.keys_dir, "epoch-#{hex}.json")
 
-    with {:ok, %{ephemeral: e, sealed: sealed}} <-
-           Spool.seal_epoch(dek, epoch, state.deployment, identity.public),
-         path = Path.join(state.keys_dir, "epoch-#{hex}.json"),
-         :ok <-
-           write_durably(path, %{
-             "v" => 1,
-             "deployment" => state.deployment,
-             "epoch" => hex,
-             "identity" => state.identity,
-             "ephemeral" => Base.encode64(e),
-             "sealed" => Base.encode64(sealed),
-             "createdAt" => DateTime.utc_now() |> DateTime.to_iso8601()
-           }) do
+    with {:ok, doc} <- build_epoch_doc(identity, state, epoch, hex, dek),
+         :ok <- write_durably(path, doc) do
       {:ok, path}
     else
       error ->
@@ -742,6 +853,39 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
         )
 
         :memory_only
+    end
+  end
+
+  defp build_epoch_doc(%{version: 2} = identity, state, epoch, hex, dek) do
+    with {:ok, %{ciphertext: ct, sealed: sealed}} <-
+           Spool.seal_epoch_v2(dek, epoch, state.deployment, identity.public) do
+      {:ok,
+       %{
+         "v" => 2,
+         "alg" => "ml-kem-1024",
+         "deployment" => state.deployment,
+         "epoch" => hex,
+         "identity" => state.identity,
+         "ciphertext" => Base.encode64(ct),
+         "sealed" => Base.encode64(sealed),
+         "createdAt" => DateTime.utc_now() |> DateTime.to_iso8601()
+       }}
+    end
+  end
+
+  defp build_epoch_doc(identity, state, epoch, hex, dek) do
+    with {:ok, %{ephemeral: e, sealed: sealed}} <-
+           Spool.seal_epoch(dek, epoch, state.deployment, identity.public) do
+      {:ok,
+       %{
+         "v" => 1,
+         "deployment" => state.deployment,
+         "epoch" => hex,
+         "identity" => state.identity,
+         "ephemeral" => Base.encode64(e),
+         "sealed" => Base.encode64(sealed),
+         "createdAt" => DateTime.utc_now() |> DateTime.to_iso8601()
+       }}
     end
   end
 

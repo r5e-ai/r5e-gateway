@@ -178,6 +178,7 @@ if Code.ensure_loaded?(Credo.Check) do
       ":json",
       ":math",
       ":zip",
+      ":zstd",
       ":sys",
       # Logger and other Elixir stdlib that we might alias for typespecs
       "Logger",

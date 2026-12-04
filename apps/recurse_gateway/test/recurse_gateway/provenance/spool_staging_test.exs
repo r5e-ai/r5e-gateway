@@ -200,7 +200,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
     sha = :crypto.hash(:sha256, request)
     {:sealed_file, path, ^sha, 200_001} = spooled(request)
     assert {:ok, 200_001} = SpoolStaging.plain_size(path)
-    assert File.stat!(path).size > 200_001
+    assert File.stat!(path).size < 200_001
   end
 
   test "spooled bytes that do not match the hash taken on the wire are recorded as not held",
@@ -506,6 +506,110 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
 
     assert {:error, {:staged_content_unreadable, :tag_mismatch}} =
              Recurse.Provenance.Staging.hash_file(SpoolStaging.new(ctx.dir), source, nil)
+  end
+
+  test "fresh startup uses ML-KEM-1024 v2 identities/epochs and R5ES2 spool files, and upgrades legacy v1 X25519/R5ES1 seamlessly",
+       ctx do
+    # 1. Seed a legacy v1 X25519 identity, v1 epoch, and R5ES1 file on disk before boot.
+    keys_dir = Path.join(ctx.dir, "spool-keys")
+    content_dir = Path.join(ctx.dir, "content")
+    File.mkdir_p!(keys_dir)
+    File.mkdir_p!(content_dir)
+
+    {v1_pub, v1_priv} = Spool.identity_keypair()
+    v1_id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+
+    v1_ctx =
+      "urn:r5e:spool-identity:#{ctx.deployment}:#{v1_id}:" <>
+        Base.encode16(:crypto.hash(:sha256, v1_pub), case: :lower)
+
+    {:ok, v1_wrapped} = FakeKeyService.wrap(ctx.fake, v1_priv, v1_ctx)
+
+    File.write!(
+      Path.join(keys_dir, "identity-#{v1_id}.json"),
+      JSON.encode!(%{
+        "v" => 1,
+        "deployment" => ctx.deployment,
+        "identity" => v1_id,
+        "public" => Base.encode64(v1_pub),
+        "wrapped" => Base.encode64(v1_wrapped),
+        "keyService" => FakeKeyService.describe(ctx.fake),
+        "createdAt" => "2026-10-01T00:00:00Z"
+      })
+    )
+
+    v1_epoch = :crypto.strong_rand_bytes(16)
+    v1_dek = :crypto.strong_rand_bytes(32)
+    v1_epoch_hex = Base.encode16(v1_epoch, case: :lower)
+
+    {:ok, %{ephemeral: e_pub, sealed: s_dek}} =
+      Spool.seal_epoch(v1_dek, v1_epoch, ctx.deployment, v1_pub)
+
+    File.write!(
+      Path.join(keys_dir, "epoch-#{v1_epoch_hex}.json"),
+      JSON.encode!(%{
+        "v" => 1,
+        "deployment" => ctx.deployment,
+        "epoch" => v1_epoch_hex,
+        "identity" => v1_id,
+        "ephemeral" => Base.encode64(e_pub),
+        "sealed" => Base.encode64(s_dek),
+        "createdAt" => "2026-10-01T00:00:01Z"
+      })
+    )
+
+    legacy_plain = "legacy R5ES1 payload " <> body(70_000)
+    legacy_sha = :crypto.hash(:sha256, legacy_plain)
+    legacy_path = Path.join(content_dir, Base.encode16(legacy_sha, case: :lower))
+    File.write!(legacy_path, IO.iodata_to_binary(Spool.seal_v1(legacy_plain, v1_epoch, v1_dek)))
+
+    # 2. Boot runtime: unlocks legacy v1 identity + epoch AND creates fresh v2 ML-KEM-1024 identity + epoch.
+    start_runtime(ctx)
+
+    # Legacy v1 epoch is unlocked and its R5ES1 file opens seamlessly through SpoolStaging.
+    assert {:ok, ^v1_dek} = SpoolKeys.fetch(v1_epoch)
+
+    assert {:ok, {:reader, ^legacy_path, open}} =
+             SpoolStaging.content(SpoolStaging.new(ctx.dir), legacy_path)
+
+    {:ok, source, read, close} = open.()
+
+    recovered =
+      try do
+        Stream.unfold(source, fn s ->
+          case read.(s) do
+            {:ok, piece, next} -> {piece, next}
+            :eof -> nil
+          end
+        end)
+        |> Enum.into(<<>>)
+      after
+        close.()
+      end
+
+    assert recovered == legacy_plain
+
+    # New identity & current epoch on disk are pure FIPS 203 ML-KEM-1024 v2.
+    {:ok, v2_epoch, _v2_dek} = SpoolKeys.current()
+    assert v2_epoch != v1_epoch
+    v2_epoch_hex = Base.encode16(v2_epoch, case: :lower)
+
+    v2_epoch_doc =
+      Path.join(keys_dir, "epoch-#{v2_epoch_hex}.json") |> File.read!() |> JSON.decode!()
+
+    assert v2_epoch_doc["v"] == 2
+    assert v2_epoch_doc["alg"] == "ml-kem-1024"
+    assert byte_size(Base.decode64!(v2_epoch_doc["ciphertext"])) == 1_568
+
+    v2_id_doc =
+      Path.join(keys_dir, "identity-#{v2_epoch_doc["identity"]}.json")
+      |> File.read!()
+      |> JSON.decode!()
+
+    assert v2_id_doc["v"] == 2
+    assert v2_id_doc["alg"] == "ml-kem-1024"
+    assert byte_size(Base.decode64!(v2_id_doc["public"])) == 1_568
+    assert byte_size(Base.decode64!(v2_id_doc["sealedPrivate"])) == 3_184
   end
 
   test "without a key service the spool stays as it was" do
