@@ -191,6 +191,8 @@ defmodule Recurse.Gateway.Provenance.Call do
     evaluation_source = resolve_evaluation_source(gate_meta, decision)
     args_inlined? = resolve_args_inlined(gate_meta, evaluation_source)
     args_readable? = resolve_args_readable(gate_meta, intent)
+    schema_used? = resolve_tool_schema_used(gate_meta, args_inlined?)
+    schema_hash = if schema_used?, do: resolve_tool_schema_hash(gate_meta), else: nil
     {args_ref, decoded_ref, attachments, held?, args_size} = arguments(intent)
 
     # Record decodedArgsRef in `policy.inputRefs` ONLY when Cedar (live or
@@ -234,6 +236,8 @@ defmodule Recurse.Gateway.Provenance.Call do
               "argsUncomparablePaths" =>
                 format_paths_detail(gate_meta_list(gate_meta, :args_uncomparable_paths)),
               "argsNullPaths" => format_paths_detail(gate_meta_list(gate_meta, :args_null_paths)),
+              "clientDeclaredToolSchemaUsed" => schema_used?,
+              "clientDeclaredToolSchemaHash" => schema_hash,
               "policyEvaluationSource" => evaluation_source_detail(evaluation_source),
               "cacheHit" => cache_hit_detail(gate_meta),
               "cachedFromDecisionRef" => cached_from_decision_ref_detail(gate_meta),
@@ -333,6 +337,15 @@ defmodule Recurse.Gateway.Provenance.Call do
 
   defp resolve_args_readable(_meta, %ToolUseIntent{tool_args_readable: readable}),
     do: readable == true
+
+  defp resolve_tool_schema_used(%{tool_schema_used: true}, true), do: true
+  defp resolve_tool_schema_used(_meta, _args_inlined?), do: false
+
+  defp resolve_tool_schema_hash(%{tool_schema_hash: hash})
+       when is_binary(hash) and hash != "",
+       do: hash
+
+  defp resolve_tool_schema_hash(_meta), do: nil
 
   defp evaluation_source_detail(:cedar), do: "cedar"
   defp evaluation_source_detail(:cache), do: "cache"

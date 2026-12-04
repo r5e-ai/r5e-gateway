@@ -241,6 +241,16 @@ defmodule Recurse.Provenance.PipelineTest do
     assert MapSet.subset?(streams, MapSet.new(Pipeline.streams(ctx.pipeline)))
   end
 
+  test "Memory.put_blob handles a raced missing staged file without crashing the store", ctx do
+    ref = Ref.bytes(@args)
+    missing = Path.join(ctx.dir, "already-unlinked")
+
+    assert {:error, :enoent} = Memory.put_blob(ctx.store, ref, {:file, missing})
+    assert :ok = Memory.put_blob(ctx.store, ref, @args)
+    assert :ok = Memory.put_blob(ctx.store, ref, {:file, missing})
+    assert {:ok, @args} = Memory.get_blob(ctx.store, ref)
+  end
+
   test "attachments become content references; the bytes end up in the content store", ctx do
     {:ok, %{ref: ref}} = Pipeline.capture(ctx.pipeline, tool_call())
     :ok = Pipeline.flush(ctx.pipeline)

@@ -278,6 +278,8 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
     assert cedar_details["policyEvaluationSource"] == "cedar"
     assert cedar_details["argsNullPaths"] == "/note"
     assert cedar_details["decodedArgsRef"] == decoded_ref
+    assert cedar_details["clientDeclaredToolSchemaUsed"] == false
+    refute Map.has_key?(cedar_details, "clientDeclaredToolSchemaHash")
     refute Map.has_key?(cedar_details, "argsUnreadableReason")
     refute Map.has_key?(cedar_details, "argsUncomparablePaths")
     assert cedar_body["policy"]["inputRefs"] == [raw_ref, decoded_ref]
@@ -384,6 +386,151 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
     assert rec_details["argsUncomparablePaths"] == "/amount"
     assert rec_details["policyEvaluationSource"] == "cedar"
     assert rec_details["argsInlined"] == true
+  end
+
+  test "records clientDeclaredToolSchemaUsed and exact clientDeclaredToolSchemaHash in ToolCall details when a request declares a tool schema",
+       %{info: info, signer: signer} do
+    pay_schema = %{
+      "type" => "object",
+      "properties" => %{"amount" => %{"type" => "number"}}
+    }
+
+    expected_schema_hash = CedarToolUseGate.tool_schema_hash(pay_schema)
+    {:ok, canonical_schema} = Recurse.Shared.ToolArgsDecode.canonicalize_term(pay_schema)
+    assert "bytes:" <> expected_schema_hash == Ref.bytes(canonical_schema)
+
+    {:ok, pay_intent} =
+      ToolUseIntent.new(%{
+        call_id: "call-pay-schema",
+        tool_name: "pay",
+        raw_json: ~s({"amount":500}),
+        provider_event_span: %{start_byte_offset: 0, end_byte_offset: 14, event_indices: [0]}
+      })
+
+    {:ok, read_intent} =
+      ToolUseIntent.new(%{
+        call_id: "call-read-no-schema",
+        tool_name: "Read",
+        raw_json: ~s({"path":"README.md"}),
+        provider_event_span: %{start_byte_offset: 15, end_byte_offset: 35, event_indices: [1]}
+      })
+
+    cache_name = :"CallEvidenceSchemaCache_#{System.unique_integer([:positive])}"
+    cache_table = DecisionCache.default_table_name(cache_name)
+    start_supervised!({DecisionCache, name: cache_name, table_name: cache_table})
+    cache_opts = [name: cache_name, table_name: cache_table]
+
+    b = bundle()
+
+    base_ctx = %{
+      principal: %{
+        id: "alice@example.test",
+        kind: :obo_human,
+        chatgpt_account_id: nil,
+        claims: %{}
+      },
+      model: "anthropic-test-model",
+      tenant: "01TENANT",
+      session_id: "session-schema",
+      prompt_hash: :crypto.hash(:sha256, "the prompt"),
+      response_so_far_hash: <<0::256>>,
+      estimated_completion_tokens: 20,
+      cedar_bundle_hash: b.canonical_hash,
+      upstream_domain: "api.anthropic.com",
+      transport: :https_sse,
+      started_at: ~U[2026-11-09 12:00:00.000000Z],
+      bundle: b,
+      tool_schemas: %{"pay" => pay_schema},
+      cache: cache_opts
+    }
+
+    {pay_d1, pay_m1} = CedarToolUseGate.evaluate_with_meta(pay_intent, base_ctx)
+    Process.sleep(20)
+    {pay_d2, pay_m2} = CedarToolUseGate.evaluate_with_meta(pay_intent, base_ctx)
+    {read_d, read_m} = CedarToolUseGate.evaluate_with_meta(read_intent, base_ctx)
+
+    {no_inline_d, no_inline_m} =
+      CedarToolUseGate.evaluate_with_meta(
+        pay_intent,
+        Map.put(base_ctx, :args_inline_threshold_bytes, 1)
+      )
+
+    assert {:ok, _call_ref} =
+             AttestationEmitter.emit_call_attestation(
+               call_state([
+                 {pay_intent, pay_d1, pay_m1},
+                 {pay_intent, pay_d2, pay_m2},
+                 {read_intent, read_d, read_m},
+                 {pay_intent, no_inline_d, no_inline_m}
+               ])
+             )
+
+    [_model_call, tc_pay_live, tc_pay_cached, tc_read, tc_pay_unlined, _response] =
+      stream_records(info)
+
+    assert tc_pay_live.evidence["body"]["details"]["clientDeclaredToolSchemaUsed"] == true
+
+    assert tc_pay_live.evidence["body"]["details"]["clientDeclaredToolSchemaHash"] ==
+             expected_schema_hash
+
+    assert tc_pay_cached.evidence["body"]["details"]["policyEvaluationSource"] == "cache"
+    assert tc_pay_cached.evidence["body"]["details"]["clientDeclaredToolSchemaUsed"] == true
+
+    assert tc_pay_cached.evidence["body"]["details"]["clientDeclaredToolSchemaHash"] ==
+             expected_schema_hash
+
+    assert tc_read.evidence["body"]["details"]["clientDeclaredToolSchemaUsed"] == false
+    refute Map.has_key?(tc_read.evidence["body"]["details"], "clientDeclaredToolSchemaHash")
+
+    assert tc_pay_unlined.evidence["body"]["details"]["argsInlined"] == false
+    assert tc_pay_unlined.evidence["body"]["details"]["clientDeclaredToolSchemaUsed"] == false
+
+    refute Map.has_key?(
+             tc_pay_unlined.evidence["body"]["details"],
+             "clientDeclaredToolSchemaHash"
+           )
+
+    # Confirm clientDeclaredToolSchemaHash does not introduce a dangling `bytes:` ref
+    # during offline Export.verify (0 failed, 0 incomplete when blobs are supplied).
+    {:ok, [seal]} = Runtime.seal()
+    entries = stream_records(info)
+    {:ok, seal_entry} = Store.fetch(Repo, seal.ref)
+
+    blob_refs =
+      [
+        info.profile_ref,
+        seal_entry.evidence["body"]["manifestRef"],
+        Ref.bytes(@policy),
+        Ref.bytes("the prompt"),
+        Ref.bytes("the response"),
+        tc_pay_live.evidence["body"]["contentRef"],
+        tc_pay_live.evidence["body"]["details"]["decodedArgsRef"],
+        tc_read.evidence["body"]["contentRef"],
+        tc_read.evidence["body"]["details"]["decodedArgsRef"]
+      ]
+      |> Enum.uniq()
+
+    blobs = for ref <- blob_refs, do: {elem(Store.get_blob(Repo, ref), 1), nil}
+
+    {:ok, exported} =
+      Export.build(
+        records: Enum.map(entries ++ [seal_entry], & &1.envelope),
+        blobs: blobs,
+        keys: [
+          %{key_id: signer.key_id, algorithm: signer.algorithm, public_key: signer.public_key}
+        ],
+        seals: [seal.ref]
+      )
+
+    report =
+      Export.verify(exported |> JSON.encode!() |> JSON.decode!(),
+        trusted_profiles: [info.profile_ref]
+      )
+
+    assert report.summary.failed == 0
+
+    assert Enum.all?(report.findings, &(&1.check != :content or &1.result == :ok)),
+           "unexpected non-ok content findings: #{inspect(Enum.filter(report.findings, &(&1.check == :content and &1.result != :ok)))}"
   end
 
   test "unreadable tool args and errored-forbid withholding record full provenance details", %{

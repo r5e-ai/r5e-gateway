@@ -19,12 +19,17 @@ defmodule Recurse.Shared.CedarArgsProjection do
       `922337203685477.5807`) project to Cedar `Decimal`.
     * `numberPaths` decimal strings outside Cedar's `Decimal` range or with >4
       fractional digits (e.g. GPS `37.7749295`, `1e400`, `2^64`) are NEVER
-      rounded and NEVER emitted as user strings: they are omitted from the Cedar
-      record slot and their RFC 6901 pointer is recorded in `uncomparable_paths`.
+      rounded and NEVER emitted as user strings: they remain PRESENT in the
+      Cedar record/set as an uncomparable placeholder record
+      (`%{"t" => "uncomparable"}`, built as `{"__r5e_uncomparable": true}` in
+      Cedar — neither a number nor a string) and their RFC 6901 pointer is
+      recorded in `uncomparable_paths`. That keeps `has`-guarded `forbid`
+      predicates on that attribute from silently bypassing via omission while
+      leaving unrelated tools (e.g. `Read` with GPS coordinates) unaffected.
     * JSON `null` on object attributes is omitted from the Cedar record and
-      recorded in `null_paths`. JSON `null` (or an uncomparable number) inside
-      an array is recorded in `uncomparable_paths` and omits the enclosing array
-      attribute without silently shifting array length.
+      recorded in `null_paths`. JSON `null` inside an array is projected as the
+      uncomparable placeholder record (`%{"t" => "uncomparable"}`) and recorded
+      in `uncomparable_paths`, preserving array length and sibling elements.
     * User keys such as `"__entity"`, `"__extn"`, `"__expr"`, `"$r5e.num"` are
       emitted as plain inert typed record attributes (never Cedar JSON escapes).
   """
@@ -35,6 +40,7 @@ defmodule Recurse.Shared.CedarArgsProjection do
   @max_cedar_decimal_scaled 9_223_372_036_854_775_807
   @min_cedar_decimal_int -922_337_203_685_477
   @max_cedar_decimal_int 922_337_203_685_477
+  @uncomparable_placeholder %{"t" => "uncomparable"}
 
   @type typed_value :: %{required(String.t()) => term()}
 
@@ -202,7 +208,7 @@ defmodule Recurse.Shared.CedarArgsProjection do
   end
 
   defp project_value(nil, ptr, _schema, _number_paths, acc, :array) do
-    {:omit, %{acc | uncomparable: [ptr | acc.uncomparable]}}
+    {:ok, @uncomparable_placeholder, %{acc | uncomparable: [ptr | acc.uncomparable]}}
   end
 
   defp project_value(b, _ptr, _schema, _number_paths, acc, _parent) when is_boolean(b) do
@@ -224,7 +230,7 @@ defmodule Recurse.Shared.CedarArgsProjection do
           {:ok, %{"t" => "decimal", "v" => decimal_str}, acc}
 
         :uncomparable ->
-          {:omit, %{acc | uncomparable: [ptr | acc.uncomparable]}}
+          {:ok, @uncomparable_placeholder, %{acc | uncomparable: [ptr | acc.uncomparable]}}
       end
     else
       {:ok, %{"t" => "string", "v" => s}, acc}
@@ -237,28 +243,23 @@ defmodule Recurse.Shared.CedarArgsProjection do
   end
 
   defp project_value(list, ptr, schema, number_paths, acc, _parent) when is_list(list) do
-    {items_rev, any_omitted?, acc} =
+    {items_rev, acc} =
       list
       |> Enum.with_index()
-      |> Enum.reduce({[], false, acc}, fn {item, idx}, {items_acc, omitted?, path_acc} ->
+      |> Enum.reduce({[], acc}, fn {item, idx}, {items_acc, path_acc} ->
         child_ptr = ptr <> "/" <> Integer.to_string(idx)
         item_schema = resolve_item_schema(schema, idx)
 
         case project_value(item, child_ptr, item_schema, number_paths, path_acc, :array) do
           {:ok, typed_item, path_acc} ->
-            {[typed_item | items_acc], omitted?, path_acc}
+            {[typed_item | items_acc], path_acc}
 
           {:omit, path_acc} ->
-            {items_acc, true, path_acc}
+            {[@uncomparable_placeholder | items_acc], path_acc}
         end
       end)
 
-    if any_omitted? do
-      # Never silently shift array length when an element is null or uncomparable.
-      {:omit, acc}
-    else
-      {:ok, %{"t" => "set", "v" => Enum.reverse(items_rev)}, acc}
-    end
+    {:ok, %{"t" => "set", "v" => Enum.reverse(items_rev)}, acc}
   end
 
   # ---------------------------------------------------------------------------

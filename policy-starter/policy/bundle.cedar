@@ -97,21 +97,6 @@ permit (
   context has tool_args_readable && context.tool_args_readable == false
 };
 
-// Customer-removable default-deny when any tool argument value could not be
-// faithfully projected into Cedar for comparison (for example, decimals with
-// >4 fractional digits such as 500.00001, out-of-range numbers, or null
-// elements inside arrays). Closing this by default prevents `has`-guarded
-// forbid rules from being bypassed when an uncomparable attribute is omitted
-// from `context.tool_args`.
-forbid (
-  principal,
-  action == Action::"invoke_tool",
-  resource
-) when {
-  context has tool_args_uncomparable_paths
-  && !(context.tool_args_uncomparable_paths.isEmpty())
-};
-
 // ---------------------------------------------------------------------------
 // Fail closed: a shell tool whose arguments were not inlined (over the size
 // threshold, or the parser could not extract them), or whose command/cmd
@@ -167,6 +152,8 @@ forbid (
 // Uses `context.tool_args_text` when projected by the gateway so both string
 // and string-list commands evaluate without Cedar Set/String type errors,
 // failing closed if `command` is neither a string nor a list of strings.
+// Note: `context.tool_args_text` joins homogeneous string argv lists with
+// single spaces and covers top-level `tool_args` fields only.
 // ---------------------------------------------------------------------------
 forbid (
   principal,

@@ -5,12 +5,10 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate.DecisionCache do
 
   ## Cache shape
 
-    * **Key**: `{principal_id, principal_kind, chatgpt_account_id,
-      principal_groups, tenant, model, session_id, tool_name, upstream_domain,
-      upstream_route_id, upstream_zdr_pinned, transport, args_readable,
-      args_unreadable_reason, args_inlined, tool_args_size_bytes,
-      raw_args_hash, decoded_args_hash, tool_schema_hash,
-      deny_on_any_policy_error, cedar_bundle_hash}`
+    * **Key**: structural cryptographic digest of the deterministic Erlang
+      external term encoding of the exact Cedar evaluation payload
+      (`{principal_uid, action_uid, resource_uid, cedar_context, typed_fields,
+      entities_payload, bundle_canonical_hash, deny_on_any_policy_error}`)
     * **Value**: opaque cached evaluation entry owned by `CedarToolUseGate`
 
   ## Iron-Law check (`elixir:otp-thinking`)
@@ -55,19 +53,9 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate.DecisionCache do
   use GenServer
 
   @typedoc """
-  Cache key. Matches the `:ets` lookup tuple shape built by
-  `CedarToolUseGate.cache_key/3`.
+  Cache key. Structural digest binary built by `CedarToolUseGate.cache_key/3`.
   """
-  @type key ::
-          {principal_id :: String.t(), principal_kind :: atom(), chatgpt_account_id :: String.t(),
-           principal_groups :: [String.t()], tenant :: String.t(), model :: String.t(),
-           session_id :: String.t(), tool_name :: String.t(), upstream_domain :: String.t(),
-           upstream_route_id :: String.t(), upstream_zdr_pinned :: boolean(), transport :: atom(),
-           args_readable :: boolean(), args_unreadable_reason :: atom() | nil,
-           args_inlined :: boolean(), tool_args_size_bytes :: non_neg_integer(),
-           raw_args_hash :: binary(), decoded_args_hash :: binary() | nil,
-           tool_schema_hash :: binary() | nil, deny_on_any_policy_error :: boolean(),
-           cedar_bundle_hash :: binary()}
+  @type key :: binary()
 
   @typedoc """
   Cached value — opaque to the cache; the gate consumes its own union.

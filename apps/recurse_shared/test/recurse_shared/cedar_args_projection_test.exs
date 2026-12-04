@@ -52,7 +52,7 @@ defmodule Recurse.Shared.CedarArgsProjectionTest do
       assert str_proj.typed_tool_args["v"]["n"] == %{"t" => "string", "v" => "7e-1"}
     end
 
-    test "high-precision or out-of-range numbers are never rounded or turned into strings" do
+    test "high-precision or out-of-range numbers are never rounded or turned into strings and stay present as uncomparable placeholders" do
       {:ok, decoded} =
         ToolArgsDecode.decode(
           ~s({"lat": 37.7749295, "huge": 1e400, "u64": 18446744073709551616, "ok": 0.1234})
@@ -63,6 +63,9 @@ defmodule Recurse.Shared.CedarArgsProjectionTest do
       assert proj.typed_tool_args == %{
                "t" => "record",
                "v" => %{
+                 "lat" => %{"t" => "uncomparable"},
+                 "huge" => %{"t" => "uncomparable"},
+                 "u64" => %{"t" => "uncomparable"},
                  "ok" => %{"t" => "decimal", "v" => "0.1234"}
                }
              }
@@ -71,7 +74,7 @@ defmodule Recurse.Shared.CedarArgsProjectionTest do
       assert proj.null_paths == []
     end
 
-    test "null on record attributes is omitted and tracked in null_paths; null in array is tracked in uncomparable_paths without shifting array length" do
+    test "null on record attributes is omitted and tracked in null_paths; null in array projects as uncomparable placeholder preserving list length and sibling elements" do
       {:ok, decoded} =
         ToolArgsDecode.decode(
           ~s({"keep": "yes", "opt": null, "nested": {"x": null}, "arr": [1, null, 3], "clean_arr": [1, 2]})
@@ -84,6 +87,14 @@ defmodule Recurse.Shared.CedarArgsProjectionTest do
                "v" => %{
                  "keep" => %{"t" => "string", "v" => "yes"},
                  "nested" => %{"t" => "record", "v" => %{}},
+                 "arr" => %{
+                   "t" => "set",
+                   "v" => [
+                     %{"t" => "long", "v" => 1},
+                     %{"t" => "uncomparable"},
+                     %{"t" => "long", "v" => 3}
+                   ]
+                 },
                  "clean_arr" => %{
                    "t" => "set",
                    "v" => [%{"t" => "long", "v" => 1}, %{"t" => "long", "v" => 2}]

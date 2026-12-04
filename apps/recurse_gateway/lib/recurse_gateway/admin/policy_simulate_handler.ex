@@ -152,8 +152,16 @@ defmodule Recurse.Gateway.Admin.PolicySimulateHandler do
       {:ok, %{decision: cedar_decision, matched_policies: matched} = eval_res} ->
         errors = Map.get(eval_res, :errors, [])
 
+        uncomparable_paths = Map.get(merged_context, "tool_args_uncomparable_paths", [])
+
         {effective_decision, reasoning} =
-          resolve_simulation_decision(cedar_decision, matched, errors, sim_opts)
+          resolve_simulation_decision(
+            cedar_decision,
+            matched,
+            errors,
+            sim_opts,
+            uncomparable_paths
+          )
 
         run_id = Ecto.UUID.generate()
         emit_simulate(ctx, cedar_source, effective_decision, run_id)
@@ -238,15 +246,26 @@ defmodule Recurse.Gateway.Admin.PolicySimulateHandler do
     |> Map.put_new("tool_args_null_paths", proj.null_paths)
   end
 
-  defp resolve_simulation_decision(:allow, matched, errors, sim_opts) when errors != [] do
+  defp resolve_simulation_decision(:allow, matched, errors, sim_opts, uncomparable_paths)
+       when errors != [] do
     {permit_errors, non_permit_errors} = Enum.split_with(errors, &(&1.effect == "permit"))
 
     cond do
       non_permit_errors != [] ->
         ids = non_permit_errors |> Enum.map(& &1.policy_id) |> Enum.uniq() |> Enum.sort()
 
-        {:deny,
-         "withheld: forbid policy evaluation errored (#{Enum.join(ids, ", ")}); Cedar returned allow"}
+        reason =
+          case uncomparable_paths do
+            [_ | _] = paths ->
+              shown = paths |> Enum.take(8) |> Enum.join(", ")
+
+              "withheld: forbid policy (#{Enum.join(ids, ", ")}) could not compare uncomparable argument value(s) at #{shown}; Cedar returned allow"
+
+            _ ->
+              "withheld: forbid policy evaluation errored (#{Enum.join(ids, ", ")}); Cedar returned allow"
+          end
+
+        {:deny, reason}
 
       sim_opts.deny_on_any_policy_error and permit_errors != [] ->
         ids = permit_errors |> Enum.map(& &1.policy_id) |> Enum.uniq() |> Enum.sort()
@@ -259,7 +278,7 @@ defmodule Recurse.Gateway.Admin.PolicySimulateHandler do
     end
   end
 
-  defp resolve_simulation_decision(decision, matched, _errors, _sim_opts) do
+  defp resolve_simulation_decision(decision, matched, _errors, _sim_opts, _uncomparable_paths) do
     {decision, build_reasoning(decision, matched)}
   end
 

@@ -226,6 +226,17 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxyAnthropicS4Test do
     assert tool_body["details"]["policyEvaluationSource"] == "cedar"
     assert tool_body["details"]["argsInlined"] == true
     assert tool_body["details"]["rawBytesSource"] == "wire_bytes"
+    assert tool_body["details"]["clientDeclaredToolSchemaUsed"] == true
+
+    bash_schema =
+      request
+      |> JSON.decode!()
+      |> Recurse.Shared.CedarArgsProjection.extract_tool_schemas()
+      |> Map.fetch!("Bash")
+
+    assert tool_body["details"]["clientDeclaredToolSchemaHash"] ==
+             Recurse.Gateway.LlmProxy.CedarToolUseGate.tool_schema_hash(bash_schema)
+
     assert tool_body["details"]["decodedArgsRef"] in tool_body["policy"]["inputRefs"]
     refute Map.has_key?(tool_body, "result")
 
@@ -617,5 +628,14 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxyAnthropicS4Test do
     tool_body = EvidenceCapture.body(tool)
     assert tool_body["details"]["policyEvaluationSource"] == "cedar"
     assert tool_body["details"]["argsInlined"] == true
+    assert tool_body["details"]["clientDeclaredToolSchemaUsed"] == true
+
+    expected_schema_hash =
+      Recurse.Gateway.LlmProxy.CedarToolUseGate.tool_schema_hash(%{
+        "type" => "object",
+        "properties" => %{"amount" => %{"type" => "number"}}
+      })
+
+    assert tool_body["details"]["clientDeclaredToolSchemaHash"] == expected_schema_hash
   end
 end

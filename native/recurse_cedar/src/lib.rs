@@ -118,6 +118,8 @@ enum TypedCedarValue {
     Set(Vec<TypedCedarValue>),
     #[serde(rename = "record")]
     Record(BTreeMap<String, TypedCedarValue>),
+    #[serde(rename = "uncomparable")]
+    Uncomparable,
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,6 +161,11 @@ fn typed_value_to_expr(
             RestrictedExpression::new_record(pairs)
                 .map_err(|e| format!("context parse error: {e}"))
         }
+        TypedCedarValue::Uncomparable => RestrictedExpression::new_record([(
+            "__r5e_uncomparable".to_string(),
+            RestrictedExpression::new_bool(true),
+        )])
+        .map_err(|e| format!("context parse error: {e}")),
     }
 }
 
@@ -652,6 +659,159 @@ mod tests {
             .expect("errored permit policy");
         assert_eq!(permit_err.policy_id, "policy2");
         assert!(!permit_err.message.is_empty());
+    }
+
+    #[test]
+    fn uncomparable_placeholder_record_semantics_in_cedar() {
+        // 1. Unrelated tool (Read with lat=37.7749295 or x=1e400) -> ALLOW with 0 errors.
+        let baseline_ps =
+            PolicySet::from_str(r#"permit (principal, action == Action::"invoke_tool", resource);"#)
+                .unwrap();
+
+        let read_req = serde_json::json!({
+            "principal": r#"User::"alice""#,
+            "action": r#"Action::"invoke_tool""#,
+            "resource": r#"ToolUse::"Read""#,
+            "context": {},
+            "typed_context_fields": {
+                "tool_args": {
+                    "t": "record",
+                    "v": {
+                        "lat": {"t": "uncomparable"},
+                        "x": {"t": "uncomparable"}
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let read_out: EvalWithEntitiesOutput = serde_json::from_str(
+            &evaluate_policy_set_with_entities(&baseline_ps, &read_req, "[]").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read_out.decision, "allow");
+        assert!(read_out.errors.is_empty());
+
+        // 2. has-guarded forbid on amount.greaterThan(decimal("100.0")):
+        //    both scalar uncomparable (500.00001) and set containing uncomparable ([500, null])
+        //    keep `has amount == true` and raise a forbid evaluation error!
+        let amount_forbid_ps = PolicySet::from_str(
+            r#"
+            permit (principal, action == Action::"invoke_tool", resource);
+            forbid (principal, action == Action::"invoke_tool", resource == ToolUse::"transfer")
+            when {
+                context has tool_args
+                && context.tool_args has amount
+                && context.tool_args.amount.greaterThan(decimal("100.0"))
+            };
+            "#,
+        )
+        .unwrap();
+
+        let scalar_uncomp_req = serde_json::json!({
+            "principal": r#"User::"alice""#,
+            "action": r#"Action::"invoke_tool""#,
+            "resource": r#"ToolUse::"transfer""#,
+            "context": {},
+            "typed_context_fields": {
+                "tool_args": {
+                    "t": "record",
+                    "v": {"amount": {"t": "uncomparable"}}
+                }
+            }
+        })
+        .to_string();
+
+        let scalar_out: EvalWithEntitiesOutput = serde_json::from_str(
+            &evaluate_policy_set_with_entities(&amount_forbid_ps, &scalar_uncomp_req, "[]").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(scalar_out.decision, "allow");
+        assert_eq!(scalar_out.errors.len(), 1);
+        assert_eq!(scalar_out.errors[0].effect, "forbid");
+        assert_eq!(scalar_out.errors[0].policy_id, "policy1");
+
+        let array_uncomp_req = serde_json::json!({
+            "principal": r#"User::"alice""#,
+            "action": r#"Action::"invoke_tool""#,
+            "resource": r#"ToolUse::"transfer""#,
+            "context": {},
+            "typed_context_fields": {
+                "tool_args": {
+                    "t": "record",
+                    "v": {
+                        "amount": {
+                            "t": "set",
+                            "v": [
+                                {"t": "long", "v": 500},
+                                {"t": "uncomparable"}
+                            ]
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let array_out: EvalWithEntitiesOutput = serde_json::from_str(
+            &evaluate_policy_set_with_entities(&amount_forbid_ps, &array_uncomp_req, "[]").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(array_out.decision, "allow");
+        assert_eq!(array_out.errors.len(), 1);
+        assert_eq!(array_out.errors[0].effect, "forbid");
+        assert_eq!(array_out.errors[0].policy_id, "policy1");
+
+        // 3. In Cedar 4.9.1, `{"__r5e_uncomparable": true} == decimal("100.0")` is false
+        //    WITHOUT error, `!= decimal("100.0")` is true WITHOUT error, and set sibling
+        //    elements + placeholder record are preserved.
+        let eq_check_ps = PolicySet::from_str(
+            r#"
+            permit (principal, action == Action::"invoke_tool", resource)
+            when {
+                !(context.tool_args.amount == decimal("100.0"))
+                && context.tool_args.amount != decimal("100.0")
+                && context.tool_args.amount has __r5e_uncomparable
+                && context.tool_args.amount.__r5e_uncomparable == true
+                && context.tool_args.items.contains(1)
+                && context.tool_args.items.contains(3)
+                && context.tool_args.items.contains({"__r5e_uncomparable": true})
+                && !(context.tool_args.items.isEmpty())
+            };
+            "#,
+        )
+        .unwrap();
+
+        let eq_req = serde_json::json!({
+            "principal": r#"User::"alice""#,
+            "action": r#"Action::"invoke_tool""#,
+            "resource": r#"ToolUse::"check""#,
+            "context": {},
+            "typed_context_fields": {
+                "tool_args": {
+                    "t": "record",
+                    "v": {
+                        "amount": {"t": "uncomparable"},
+                        "items": {
+                            "t": "set",
+                            "v": [
+                                {"t": "long", "v": 1},
+                                {"t": "uncomparable"},
+                                {"t": "long", "v": 3}
+                            ]
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let eq_out: EvalWithEntitiesOutput = serde_json::from_str(
+            &evaluate_policy_set_with_entities(&eq_check_ps, &eq_req, "[]").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(eq_out.decision, "allow");
+        assert!(eq_out.errors.is_empty());
     }
 
     // -------------------------------------------------------------------------
