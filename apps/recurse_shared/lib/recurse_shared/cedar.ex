@@ -41,11 +41,19 @@ defmodule Recurse.Cedar do
   """
 
   alias Recurse.Cedar.Nif
+  alias Recurse.Cedar.PolicyCache
 
   @typedoc """
   32-byte SHA-256 digest of the canonical JCS-encoded policy set.
   """
   @type canonical_hash :: <<_::256>>
+
+  @typedoc """
+  Opaque BEAM resource reference wrapping a pre-parsed Rust `PolicySet`
+  (`ResourceArc<CompiledPolicySet>`). Safe to share across processes and
+  concurrent evaluations.
+  """
+  @type compiled_policy_set :: reference()
 
   @doc """
   Compute the `policy_canonical_hash` for a Cedar policy source string.
@@ -104,6 +112,58 @@ defmodule Recurse.Cedar do
   end
 
   @doc """
+  Parse a Cedar policy source string once into a `ResourceArc<CompiledPolicySet>`.
+
+  Callers that evaluate the same policy repeatedly should prefer
+  `get_or_compile_policy_set/1` or `get_or_compile_policy_set/2` so identical
+  policies share one cached compiled handle across processes.
+  """
+  @spec compile_policy_set(binary()) :: {:ok, compiled_policy_set()} | {:error, binary()}
+  def compile_policy_set(policy_source) when is_binary(policy_source) do
+    Nif.compile_policy_set(policy_source)
+  end
+
+  @doc """
+  Return a cached `ResourceArc<CompiledPolicySet>` for `policy_source`,
+  compiling once on cache miss.
+  """
+  @spec get_or_compile_policy_set(binary()) :: {:ok, compiled_policy_set()} | {:error, binary()}
+  def get_or_compile_policy_set(policy_source) when is_binary(policy_source) do
+    PolicyCache.get_or_compile(policy_source)
+  end
+
+  @doc """
+  Return a cached `ResourceArc<CompiledPolicySet>` keyed by a verified 32-byte
+  `policy_hash` (e.g. `canonical_hash/1`), compiling once on cache miss.
+  """
+  @spec get_or_compile_policy_set(canonical_hash(), binary()) ::
+          {:ok, compiled_policy_set()} | {:error, binary()}
+  def get_or_compile_policy_set(<<_::256>> = policy_hash, policy_source)
+      when is_binary(policy_source) do
+    PolicyCache.get_or_compile_by_hash(policy_hash, policy_source)
+  end
+
+  @doc """
+  Evaluate a Cedar request against a pre-parsed `compiled_policy_set` handle
+  and an explicit entity store.
+
+  Skips Cedar DSL parsing completely on the hot path while producing
+  byte-identical decisions and diagnostics to `evaluate_with_entities/3`.
+  """
+  @spec evaluate_compiled_with_entities(compiled_policy_set(), binary(), binary()) ::
+          {:ok, %{decision: :allow | :deny, matched_policies: [String.t()]}}
+          | {:error, binary()}
+  def evaluate_compiled_with_entities(compiled_policy_set, request_json, entities_json)
+      when is_reference(compiled_policy_set) and is_binary(request_json) and
+             is_binary(entities_json) do
+    with {:ok, json} <-
+           Nif.evaluate_compiled_with_entities(compiled_policy_set, request_json, entities_json),
+         {:ok, parsed} <- decode_evaluation(json) do
+      {:ok, parsed}
+    end
+  end
+
+  @doc """
   Evaluate a Cedar request against a policy set + an explicit entity store.
 
   Unlike `Recurse.Cedar.Scaffold.evaluate/2` (which authorizes against an
@@ -112,6 +172,10 @@ defmodule Recurse.Cedar do
   payload so that policies conditioned on entity attributes can evaluate
   correctly. This is the production seat F002's
   `Recurse.Gateway.Policy.Evaluator` calls into for FR-039 evaluation.
+
+  Hot evaluations transparently resolve `policy_source` through
+  `Recurse.Cedar.PolicyCache` (keyed by SHA-256 of the policy source) so
+  repeated calls reuse a pre-parsed `ResourceArc<CompiledPolicySet>`.
 
   Parameters:
 
@@ -133,8 +197,9 @@ defmodule Recurse.Cedar do
           | {:error, binary()}
   def evaluate_with_entities(policy_source, request_json, entities_json)
       when is_binary(policy_source) and is_binary(request_json) and is_binary(entities_json) do
-    with {:ok, json} <-
-           Nif.evaluate_with_entities(policy_source, request_json, entities_json),
+    with {:ok, compiled} <- PolicyCache.get_or_compile(policy_source),
+         {:ok, json} <-
+           Nif.evaluate_compiled_with_entities(compiled, request_json, entities_json),
          {:ok, parsed} <- decode_evaluation(json) do
       {:ok, parsed}
     end

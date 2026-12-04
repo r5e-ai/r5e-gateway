@@ -420,12 +420,14 @@ defmodule Recurse.Gateway.Policy.BundleLoader do
     started_mono = System.monotonic_time()
 
     with {:ok, provider_state} <- FilesystemPolicyProvider.init(provider_config),
-         {:ok, fetched} <- FilesystemPolicyProvider.fetch_active_bundle(provider_state) do
+         {:ok, fetched} <- FilesystemPolicyProvider.fetch_active_bundle(provider_state),
+         {:ok, compiled_handle} <-
+           Recurse.Cedar.get_or_compile_policy_set(fetched.canonical_hash, fetched.bytes) do
       ref = %PolicyBundleRef{
         bundle_id: Base.encode16(fetched.canonical_hash, case: :lower),
         canonical_hash: fetched.canonical_hash,
         loaded_at: fetched.loaded_at,
-        evaluator_handle: fetched.bytes,
+        evaluator_handle: compiled_handle,
         bundle_bytes: fetched.bytes
       }
 

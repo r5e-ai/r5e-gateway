@@ -409,7 +409,7 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
            encode_request(principal_uid, action_uid, resource_uid, cedar_context),
          {:ok, entities_json} <- encode_entities(context.principal, intent),
          {:ok, %{decision: decision, matched_policies: matched}} <-
-           Cedar.evaluate_with_entities(bundle.bundle_bytes, request_json, entities_json) do
+           evaluate_bundle(bundle, request_json, entities_json) do
       finalize_decision(decision, matched)
     else
       {:error, reason} ->
@@ -420,6 +420,15 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
 
         {:error, :cedar_eval_error}
     end
+  end
+
+  defp evaluate_bundle(%PolicyBundleRef{evaluator_handle: handle}, request_json, entities_json)
+       when is_reference(handle) do
+    Cedar.evaluate_compiled_with_entities(handle, request_json, entities_json)
+  end
+
+  defp evaluate_bundle(%PolicyBundleRef{bundle_bytes: bytes}, request_json, entities_json) do
+    Cedar.evaluate_with_entities(bytes, request_json, entities_json)
   end
 
   # Cedar request shape — mirrors Recurse.Cedar.evaluate_with_entities/3

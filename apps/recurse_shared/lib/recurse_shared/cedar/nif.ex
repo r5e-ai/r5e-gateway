@@ -39,11 +39,27 @@ defmodule Recurse.Cedar.Nif do
   def validate_policy_syntax(_source), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
+  Parse a Cedar policy source string once into a BEAM-managed `ResourceArc`
+  reference suitable for repeated `evaluate_compiled/2` and
+  `evaluate_compiled_with_entities/3` calls.
+  """
+  @spec compile_policy_set(binary()) :: {:ok, reference()} | {:error, binary()}
+  def compile_policy_set(_policy_source), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
   Scaffold request evaluation — returns "allow" or "deny". Feature 002+ wires
   the production entity store + schema.
   """
   @spec evaluate(binary(), binary()) :: {:ok, binary()} | {:error, binary()}
   def evaluate(_policy_source, _request_json), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Scaffold request evaluation against a pre-parsed `compile_policy_set/1`
+  resource handle.
+  """
+  @spec evaluate_compiled(reference(), binary()) :: {:ok, binary()} | {:error, binary()}
+  def evaluate_compiled(_compiled_policy_set, _request_json),
+    do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
   Evaluate a Cedar request against a policy set + explicit entity store.
@@ -57,5 +73,14 @@ defmodule Recurse.Cedar.Nif do
   @spec evaluate_with_entities(binary(), binary(), binary()) ::
           {:ok, binary()} | {:error, binary()}
   def evaluate_with_entities(_policy_source, _request_json, _entities_json),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Evaluate a Cedar request against a pre-parsed `compile_policy_set/1`
+  resource handle + explicit entity store.
+  """
+  @spec evaluate_compiled_with_entities(reference(), binary(), binary()) ::
+          {:ok, binary()} | {:error, binary()}
+  def evaluate_compiled_with_entities(_compiled_policy_set, _request_json, _entities_json),
     do: :erlang.nif_error(:nif_not_loaded)
 end

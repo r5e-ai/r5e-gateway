@@ -73,7 +73,7 @@ defmodule Recurse.Gateway.Policy.BundleLoaderTest do
       assert ref.bundle_bytes == @permissive_policy
       assert byte_size(ref.canonical_hash) == 32
       assert ref.bundle_id == Base.encode16(ref.canonical_hash, case: :lower)
-      assert ref.evaluator_handle == ref.bundle_bytes
+      assert is_reference(ref.evaluator_handle)
       assert %DateTime{} = ref.loaded_at
     end
 

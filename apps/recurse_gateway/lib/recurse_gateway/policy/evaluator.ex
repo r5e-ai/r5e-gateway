@@ -108,15 +108,20 @@ defmodule Recurse.Gateway.Policy.Evaluator do
          {:ok, request_json} <-
            encode_request(principal_entity, resource_entity, request, identity_ctx),
          {:ok, %{decision: decision, matched_policies: matched}} <-
-           Recurse.Cedar.evaluate_with_entities(
-             bundle_ref.bundle_bytes,
-             request_json,
-             entities_json
-           ) do
+           evaluate_bundle(bundle_ref, request_json, entities_json) do
       {decision, matched}
     else
       {:error, _reason} -> {:deny, [:cedar_error]}
     end
+  end
+
+  defp evaluate_bundle(%PolicyBundleRef{evaluator_handle: handle}, request_json, entities_json)
+       when is_reference(handle) do
+    Recurse.Cedar.evaluate_compiled_with_entities(handle, request_json, entities_json)
+  end
+
+  defp evaluate_bundle(%PolicyBundleRef{bundle_bytes: bytes}, request_json, entities_json) do
+    Recurse.Cedar.evaluate_with_entities(bytes, request_json, entities_json)
   end
 
   # F004: Cedar policies for the audit-console actions require

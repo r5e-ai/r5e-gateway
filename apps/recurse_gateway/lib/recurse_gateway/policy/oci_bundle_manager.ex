@@ -245,49 +245,40 @@ defmodule Recurse.Gateway.Policy.OciBundleManager do
     # pass `write_to_active?: false`.
     write_to_active? = Keyword.get(opts, :write_to_active?, true)
 
-    case provider_module.init(config) do
-      {:ok, provider_state} ->
-        case provider_module.fetch_active_bundle(provider_state) do
-          {:ok, bundle} ->
-            # Legacy persistent_term key — kept for backwards-compat
-            # with `active_bundle/0` callers (none in production today,
-            # but the public function shape is part of MR !119's
-            # contract). Canonical store is `Active`, populated below.
-            :persistent_term.put(pt_key, bundle)
+    with {:ok, provider_state} <- provider_module.init(config),
+         {:ok, bundle} <- provider_module.fetch_active_bundle(provider_state),
+         :ok <- maybe_write_to_active(write_to_active?, bundle) do
+      # Legacy persistent_term key — kept for backwards-compat
+      # with `active_bundle/0` callers (none in production today,
+      # but the public function shape is part of MR !119's
+      # contract). Canonical store is `Active`, populated above.
+      :persistent_term.put(pt_key, bundle)
 
-            if write_to_active?, do: :ok = write_to_active(bundle)
+      Logger.info(fn ->
+        "OciBundleManager initialized — digest=#{digest_hex(bundle.digest)} " <>
+          "ref=#{bundle.source_ref}"
+      end)
 
-            Logger.info(fn ->
-              "OciBundleManager initialized — digest=#{digest_hex(bundle.digest)} " <>
-                "ref=#{bundle.source_ref}"
-            end)
+      :telemetry.execute(
+        [:recurse, :policy, :oci_bundle, :load],
+        %{count: 1},
+        %{digest_hex: digest_hex(bundle.digest), source_ref: bundle.source_ref}
+      )
 
-            :telemetry.execute(
-              [:recurse, :policy, :oci_bundle, :load],
-              %{count: 1},
-              %{digest_hex: digest_hex(bundle.digest), source_ref: bundle.source_ref}
-            )
-
-            {:ok,
-             %{
-               provider_module: provider_module,
-               provider_state: provider_state,
-               config: config,
-               pubsub: pubsub,
-               persistent_term_key: pt_key,
-               write_to_active?: write_to_active?
-             }}
-
-          {:error, reason} ->
-            # Provider initialized but no active bundle materialized —
-            # treat as fail-closed boot.
-            {:stop, {:oci_bundle_load_failure, reason}}
-        end
-
+      {:ok,
+       %{
+         provider_module: provider_module,
+         provider_state: provider_state,
+         config: config,
+         pubsub: pubsub,
+         persistent_term_key: pt_key,
+         write_to_active?: write_to_active?
+       }}
+    else
       {:error, reason} ->
         # Constitution Principle III — fail-closed on policy. The gateway
         # MUST NOT come up if the configured bundle cannot be fetched +
-        # verified.
+        # verified + compiled.
         {:stop, {:oci_bundle_load_failure, reason}}
     end
   end
@@ -306,77 +297,62 @@ defmodule Recurse.Gateway.Policy.OciBundleManager do
 
     new_config = Map.put(old_config, :ref, new_ref)
 
-    case provider_module.init(new_config) do
-      {:ok, new_provider_state} ->
-        case provider_module.fetch_active_bundle(new_provider_state) do
-          {:ok, new_bundle} ->
-            old_bundle = current_bundle_or_nil(pt_key)
-            old_digest_hex = digest_hex(old_bundle && old_bundle.digest)
-            new_digest_hex = digest_hex(new_bundle.digest)
-            activated_at = DateTime.utc_now()
+    case fetch_and_activate(provider_module, new_config, write_to_active?) do
+      {:ok, new_provider_state, new_bundle} ->
+        old_bundle = current_bundle_or_nil(pt_key)
+        old_digest_hex = digest_hex(old_bundle && old_bundle.digest)
+        new_digest_hex = digest_hex(new_bundle.digest)
+        activated_at = DateTime.utc_now()
 
-            # Optional digest assertion — currently advisory only. Logged
-            # for forensics; future hardening may fail-closed on mismatch.
-            maybe_log_digest_assertion(opts, new_digest_hex)
+        # Optional digest assertion — currently advisory only. Logged
+        # for forensics; future hardening may fail-closed on mismatch.
+        maybe_log_digest_assertion(opts, new_digest_hex)
 
-            # Legacy persistent_term key — backwards-compat for
-            # `active_bundle/0` callers.
-            :persistent_term.put(pt_key, new_bundle)
+        # Legacy persistent_term key — backwards-compat for
+        # `active_bundle/0` callers.
+        :persistent_term.put(pt_key, new_bundle)
 
-            # Canonical store: write through `Active.update/1`. This
-            # atomically updates the persistent_term entry that all
-            # production Cedar callsites read AND broadcasts on the
-            # `policy_active:supersede` topic. Test isolation can opt
-            # out via `write_to_active?: false`.
-            if write_to_active?, do: :ok = write_to_active(new_bundle)
+        # Legacy supersede broadcast — kept for backwards-compat
+        # with `OciPolicyProvider.subscribe_supersede_notifications/2`
+        # subscribers. New subscribers should call
+        # `Recurse.Gateway.Policy.Active.subscribe/0`.
+        Phoenix.PubSub.broadcast(
+          pubsub,
+          @pubsub_topic,
+          {:bundle_superseded,
+           %{
+             old_digest: old_digest_hex,
+             new_digest: new_digest_hex,
+             source_ref: new_bundle.source_ref,
+             activated_at: activated_at
+           }}
+        )
 
-            # Legacy supersede broadcast — kept for backwards-compat
-            # with `OciPolicyProvider.subscribe_supersede_notifications/2`
-            # subscribers. New subscribers should call
-            # `Recurse.Gateway.Policy.Active.subscribe/0`.
-            Phoenix.PubSub.broadcast(
-              pubsub,
-              @pubsub_topic,
-              {:bundle_superseded,
-               %{
-                 old_digest: old_digest_hex,
-                 new_digest: new_digest_hex,
-                 source_ref: new_bundle.source_ref,
-                 activated_at: activated_at
-               }}
-            )
+        Logger.info(fn ->
+          "OciBundleManager activated new bundle — old_digest=#{old_digest_hex} " <>
+            "new_digest=#{new_digest_hex} ref=#{new_bundle.source_ref}"
+        end)
 
-            Logger.info(fn ->
-              "OciBundleManager activated new bundle — old_digest=#{old_digest_hex} " <>
-                "new_digest=#{new_digest_hex} ref=#{new_bundle.source_ref}"
-            end)
+        :telemetry.execute(
+          [:recurse, :policy, :oci_bundle, :activated],
+          %{count: 1},
+          %{
+            old_digest_hex: old_digest_hex,
+            new_digest_hex: new_digest_hex,
+            source_ref: new_bundle.source_ref
+          }
+        )
 
-            :telemetry.execute(
-              [:recurse, :policy, :oci_bundle, :activated],
-              %{count: 1},
-              %{
-                old_digest_hex: old_digest_hex,
-                new_digest_hex: new_digest_hex,
-                source_ref: new_bundle.source_ref
-              }
-            )
+        new_state = %{state | provider_state: new_provider_state, config: new_config}
 
-            new_state = %{state | provider_state: new_provider_state, config: new_config}
-
-            {:reply,
-             {:ok,
-              %{
-                old_digest: old_digest_hex,
-                new_digest: new_digest_hex,
-                ref: new_ref,
-                activated_at: activated_at
-              }}, new_state}
-
-          {:error, reason} ->
-            terminate_failed_provider(provider_module, new_provider_state)
-            log_and_telemetry_activate_failure(reason, new_ref)
-            {:reply, {:error, reason}, %{state | provider_state: old_provider_state}}
-        end
+        {:reply,
+         {:ok,
+          %{
+            old_digest: old_digest_hex,
+            new_digest: new_digest_hex,
+            ref: new_ref,
+            activated_at: activated_at
+          }}, new_state}
 
       {:error, reason} ->
         log_and_telemetry_activate_failure(reason, new_ref)
@@ -416,6 +392,29 @@ defmodule Recurse.Gateway.Policy.OciBundleManager do
   #   :source_ref             | —                       | :source_ref
   #   :manifest               | —                       | metadata.manifest
   #   :cedar_version          | —                       | metadata.cedar_version
+  defp fetch_and_activate(provider_module, new_config, write_to_active?) do
+    with {:ok, new_provider_state} <- provider_module.init(new_config) do
+      case fetch_and_write_active(provider_module, new_provider_state, write_to_active?) do
+        {:ok, new_bundle} ->
+          {:ok, new_provider_state, new_bundle}
+
+        {:error, reason} ->
+          terminate_failed_provider(provider_module, new_provider_state)
+          {:error, reason}
+      end
+    end
+  end
+
+  defp fetch_and_write_active(provider_module, provider_state, write_to_active?) do
+    with {:ok, bundle} <- provider_module.fetch_active_bundle(provider_state),
+         :ok <- maybe_write_to_active(write_to_active?, bundle) do
+      {:ok, bundle}
+    end
+  end
+
+  defp maybe_write_to_active(false, _bundle), do: :ok
+  defp maybe_write_to_active(true, bundle), do: write_to_active(bundle)
+
   defp write_to_active(%{
          digest: digest,
          canonical_hash: canonical_hash,
@@ -425,30 +424,40 @@ defmodule Recurse.Gateway.Policy.OciBundleManager do
          manifest: manifest,
          cedar_version: cedar_version
        }) do
-    bundle_ref = %PolicyBundleRef{
-      bundle_id: digest_hex(digest) || Base.encode16(canonical_hash, case: :lower),
-      canonical_hash: canonical_hash,
-      loaded_at: loaded_at,
-      evaluator_handle: bytes,
-      bundle_bytes: bytes
-    }
+    with {:ok, compiled_handle} <- compile_bundle_handle(canonical_hash, bytes) do
+      bundle_ref = %PolicyBundleRef{
+        bundle_id: digest_hex(digest) || Base.encode16(canonical_hash, case: :lower),
+        canonical_hash: canonical_hash,
+        loaded_at: loaded_at,
+        evaluator_handle: compiled_handle,
+        bundle_bytes: bytes
+      }
 
-    envelope = %Active{
-      source: :oci,
-      source_ref: source_ref,
-      loaded_at: loaded_at,
-      metadata: %{
-        digest: digest_hex(digest),
-        manifest: manifest,
-        cedar_version: cedar_version
-      },
-      bundle: bundle_ref
-    }
+      envelope = %Active{
+        source: :oci,
+        source_ref: source_ref,
+        loaded_at: loaded_at,
+        metadata: %{
+          digest: digest_hex(digest),
+          manifest: manifest,
+          cedar_version: cedar_version
+        },
+        bundle: bundle_ref
+      }
 
-    result = Active.update(envelope)
-    # Spec 012 S6b — archive after the swap (see BundleLoader); best-effort.
-    _ = Recurse.Gateway.Policy.BundleArchive.archive(envelope)
-    result
+      result = Active.update(envelope)
+      # Spec 012 S6b — archive after the swap (see BundleLoader); best-effort.
+      _ = Recurse.Gateway.Policy.BundleArchive.archive(envelope)
+      result
+    end
+  end
+
+  defp compile_bundle_handle(<<_::256>> = canonical_hash, bytes) when is_binary(bytes) do
+    Recurse.Cedar.get_or_compile_policy_set(canonical_hash, bytes)
+  end
+
+  defp compile_bundle_handle(_other_hash, bytes) when is_binary(bytes) do
+    Recurse.Cedar.get_or_compile_policy_set(bytes)
   end
 
   defp digest_hex(nil), do: nil
