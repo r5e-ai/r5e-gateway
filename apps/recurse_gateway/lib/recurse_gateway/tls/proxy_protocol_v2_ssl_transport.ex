@@ -426,6 +426,12 @@ defmodule Recurse.Gateway.Tls.ProxyProtocolV2SslTransport do
 
     trusted_peers = Config.parse_trusted_peers!(raw_trusted)
 
+    if trusted_peers == [] do
+      raise ArgumentError,
+            "proxy_protocol_v2?: true requires non-empty proxy_protocol_v2_trusted_peers " <>
+              "(set R5E_PROXY_PROTOCOL_V2_TRUSTED_PEERS to the load balancer IP/CIDR allowlist)"
+    end
+
     rest =
       Enum.reject(opts, fn
         {:proxy_protocol_v2_timeout, _} -> true

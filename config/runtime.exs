@@ -869,6 +869,16 @@ if tls_enabled? and not tls_certs_present? do
 end
 
 if tls_enabled? do
+  if proxy_v2? and
+       (is_nil(proxy_v2_trusted_peers) or
+          proxy_v2_trusted_peers
+          |> String.split(",", trim: true)
+          |> Enum.map(&String.trim/1)
+          |> Enum.reject(&(&1 == "")) == []) do
+    raise ArgumentError,
+          "R5E_PROXY_PROTOCOL_V2=true requires R5E_PROXY_PROTOCOL_V2_TRUSTED_PEERS to be set to a non-empty comma-separated IP/CIDR allowlist"
+  end
+
   http_tls_opts =
     [
       certfile: tls_certfile,
@@ -897,6 +907,16 @@ if llm_proxy_enabled? do
 
   llm_proxy_v2_trusted_peers =
     env.("R5E_LLM_PROXY_PROXY_PROTOCOL_V2_TRUSTED_PEERS") || proxy_v2_trusted_peers
+
+  if llm_proxy_v2? and
+       (is_nil(llm_proxy_v2_trusted_peers) or
+          llm_proxy_v2_trusted_peers
+          |> String.split(",", trim: true)
+          |> Enum.map(&String.trim/1)
+          |> Enum.reject(&(&1 == "")) == []) do
+    raise ArgumentError,
+          "R5E_LLM_PROXY_PROXY_PROTOCOL_V2=true requires R5E_LLM_PROXY_PROXY_PROTOCOL_V2_TRUSTED_PEERS (or R5E_PROXY_PROTOCOL_V2_TRUSTED_PEERS) to be set to a non-empty comma-separated IP/CIDR allowlist"
+  end
 
   llm_proxy_tls_opts =
     [

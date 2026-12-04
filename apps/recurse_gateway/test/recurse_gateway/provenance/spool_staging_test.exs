@@ -751,7 +751,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
     assert {:ok, ^second_req} = stored(ctx.handle, second_req)
   end
 
-  test "lose_identity shreds retired v1 identity and waiting epoch files when KMS key version is retired",
+  test "lose_identity preserves v1 identity and waiting epoch files on disk on :not_unwrappable and recovers after KMS fix + restart",
        ctx do
     keys_dir = Path.join(ctx.dir, "spool-keys")
     File.mkdir_p!(keys_dir)
@@ -801,19 +801,91 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
       })
     )
 
-    # Retire key version 1 in KMS so unlocking v1 identity returns :not_unwrappable.
+    # Simulate an accidental KMS min_decryption_version bump so unlocking v1 returns :not_unwrappable.
     :ok = FakeKeyService.rotate(ctx.fake)
     :ok = FakeKeyService.set_min_decryption_version(ctx.fake, 2)
 
-    start_runtime(ctx)
+    start_runtime(ctx, grace_seconds: 0)
 
-    refute File.exists?(v1_id_path)
-    refute File.exists?(v1_epoch_path)
+    # Non-destructive: identity & waiting epoch files MUST remain on disk even after a sweep,
+    # while ETS marks the epoch :lost and a fresh v2 identity lets new traffic proceed.
+    assert %{current: _} = SpoolKeys.sweep()
+    assert File.exists?(v1_id_path)
+    assert File.exists?(v1_epoch_path)
     assert {:error, :staged_content_lost} = SpoolKeys.fetch(v1_epoch)
 
-    # A fresh v2 ML-KEM-1024 identity is provisioned cleanly.
-    assert [v2_id_path] = Path.wildcard(Path.join(keys_dir, "identity-*.json"))
-    assert JSON.decode!(File.read!(v2_id_path))["v"] == 2
+    id_paths = Path.wildcard(Path.join(keys_dir, "identity-*.json"))
+    assert length(id_paths) == 2
+    assert Enum.any?(id_paths, fn p -> JSON.decode!(File.read!(p))["v"] == 2 end)
+
+    # Restore KMS decryption access for key version 1 and restart: the waiting v1 epoch recovers!
+    stop_runtime()
+    :ok = FakeKeyService.set_min_decryption_version(ctx.fake, 1)
+    start_runtime(ctx, grace_seconds: 60)
+
+    wait_until(fn -> SpoolKeys.fetch(v1_epoch) == {:ok, v1_dek} end)
+    assert {:ok, ^v1_dek} = SpoolKeys.fetch(v1_epoch)
+  end
+
+  test "retire_v1_identities scans epoch files on disk and fails safe when an unreadable epoch file exists",
+       ctx do
+    keys_dir = Path.join(ctx.dir, "spool-keys")
+    File.mkdir_p!(keys_dir)
+
+    {v1_pub, v1_priv} = Spool.identity_keypair()
+    v1_id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+
+    v1_ctx =
+      "urn:r5e:spool-identity:#{ctx.deployment}:#{v1_id}:" <>
+        Base.encode16(:crypto.hash(:sha256, v1_pub), case: :lower)
+
+    {:ok, v1_wrapped} = FakeKeyService.wrap(ctx.fake, v1_priv, v1_ctx)
+    v1_id_path = Path.join(keys_dir, "identity-#{v1_id}.json")
+
+    File.write!(
+      v1_id_path,
+      JSON.encode!(%{
+        "v" => 1,
+        "deployment" => ctx.deployment,
+        "identity" => v1_id,
+        "public" => Base.encode64(v1_pub),
+        "wrapped" => Base.encode64(v1_wrapped),
+        "keyService" => FakeKeyService.describe(ctx.fake),
+        "createdAt" => "2026-10-01T00:00:00Z"
+      })
+    )
+
+    # Corrupt/unreadable epoch file on disk (never loaded into state.epochs):
+    # retire_v1_identities MUST fail safe and leave v1_id_path untouched!
+    corrupt_epoch_path = Path.join(keys_dir, "epoch-deadbeefdeadbeefdeadbeefdeadbeef.json")
+    File.write!(corrupt_epoch_path, "{corrupt json")
+
+    start_runtime(ctx, grace_seconds: 0)
+
+    assert %{current: _} = SpoolKeys.sweep()
+    assert File.exists?(v1_id_path)
+
+    # Also test a valid on-disk epoch file referencing v1_id (not loaded in state.epochs, e.g. dropped/other deployment):
+    File.rm!(corrupt_epoch_path)
+    unloaded_epoch_path = Path.join(keys_dir, "epoch-0123456789abcdef0123456789abcdef.json")
+
+    File.write!(
+      unloaded_epoch_path,
+      JSON.encode!(%{
+        "v" => 1,
+        "deployment" => "other-or-pending",
+        "epoch" => "0123456789abcdef0123456789abcdef",
+        "identity" => v1_id
+      })
+    )
+
+    assert %{current: _} = SpoolKeys.sweep()
+    assert File.exists?(v1_id_path)
+
+    # Once no on-disk epoch file references v1_id (and none are unreadable), sweep retires v1_id cleanly.
+    File.rm!(unloaded_epoch_path)
+    assert %{current: _} = SpoolKeys.sweep()
+    refute File.exists?(v1_id_path)
   end
 
   test "without a key service the spool stays as it was" do

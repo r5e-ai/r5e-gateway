@@ -431,7 +431,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.Shared do
         if extendable_json_prefix?(cont) do
           {:partial, raw}
         else
-          {:error, {:unexpected_sequence, pos, raw}}
+          {:error, {:unexpected_sequence, pos}}
         end
 
       _other ->

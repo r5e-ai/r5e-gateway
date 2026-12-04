@@ -178,6 +178,15 @@ defmodule Recurse.Gateway.TlsPqIntegrationTest do
       assert_raise ArgumentError, ~r/invalid IP address/, fn ->
         Config.parse_trusted_peers!("not-an-ip/24")
       end
+
+      for empty_peers <- [nil, "", " , ", []] do
+        assert_raise ArgumentError, ~r/requires non-empty proxy_protocol_v2_trusted_peers/, fn ->
+          Config.ssl_transport_options(
+            proxy_protocol_v2?: true,
+            proxy_protocol_v2_trusted_peers: empty_peers
+          )
+        end
+      end
     end
   end
 
@@ -510,7 +519,8 @@ defmodule Recurse.Gateway.TlsPqIntegrationTest do
                  2_000
                )
 
-      # 3. Untrusted peer (127.0.0.1 outside trusted CIDR 10.0.0.0/8) MUST fail closed
+      # 3. Untrusted peer (127.0.0.1 outside trusted CIDR 10.0.0.0/8) MUST close immediately
+      #    before reading any PROXY header bytes (no hang / timeout)
       untrusted_opts =
         Config.bandit_opts(
           plug: InspectPlug,
@@ -520,7 +530,7 @@ defmodule Recurse.Gateway.TlsPqIntegrationTest do
           certfile: certfile,
           keyfile: keyfile,
           proxy_protocol_v2?: true,
-          proxy_protocol_v2_timeout: 2_000,
+          proxy_protocol_v2_timeout: 5_000,
           proxy_protocol_v2_trusted_peers: "10.0.0.0/8",
           alpn_preferred_protocols: ["http/1.1"],
           startup_log: false
@@ -534,25 +544,14 @@ defmodule Recurse.Gateway.TlsPqIntegrationTest do
       {:ok, spoof_tcp} =
         :gen_tcp.connect({127, 0, 0, 1}, untrusted_port, [:binary, active: false], 5_000)
 
-      _ = :gen_tcp.send(spoof_tcp, header)
-
-      assert {:error, _reason} =
-               :ssl.connect(
-                 spoof_tcp,
-                 [
-                   :binary,
-                   active: false,
-                   versions: [:"tlsv1.3"],
-                   verify: :verify_none,
-                   supported_groups: [:secp384r1mlkem1024]
-                 ],
-                 2_000
-               )
-
+      # Even without sending a single byte, server immediately closes the untrusted socket.
+      t0 = System.monotonic_time(:millisecond)
+      assert {:error, :closed} = :gen_tcp.recv(spoof_tcp, 0, 1_000)
+      assert System.monotonic_time(:millisecond) - t0 < 500
       _ = :gen_tcp.close(spoof_tcp)
 
-      # 4. Empty trusted peers MUST fail closed (preventing spoofing by default)
-      empty_trusted_opts =
+      # 4. Empty trusted peers MUST raise loudly at config/boot time (both Config and transport)
+      assert_raise ArgumentError, ~r/requires non-empty proxy_protocol_v2_trusted_peers/, fn ->
         Config.bandit_opts(
           plug: InspectPlug,
           port: 0,
@@ -565,31 +564,59 @@ defmodule Recurse.Gateway.TlsPqIntegrationTest do
           alpn_preferred_protocols: ["http/1.1"],
           startup_log: false
         )
+      end
 
-      {:ok, empty_srv} =
-        start_supervised({Bandit, empty_trusted_opts}, id: :proxy_v2_empty_bandit)
+      assert_raise ArgumentError, ~r/requires non-empty proxy_protocol_v2_trusted_peers/, fn ->
+        ProxyProtocolV2SslTransport.listen(0,
+          certfile: certfile,
+          keyfile: keyfile,
+          proxy_protocol_v2_trusted_peers: []
+        )
+      end
+    end
 
-      {:ok, {_ip, empty_port}} = ThousandIsland.listener_info(empty_srv)
+    test "closes PROXY Protocol v2 connections promptly when trusted peer times out sending header",
+         %{certfile: certfile, keyfile: keyfile} do
+      timeout_opts =
+        Config.bandit_opts(
+          plug: InspectPlug,
+          port: 0,
+          ip: {127, 0, 0, 1},
+          scheme: :https,
+          certfile: certfile,
+          keyfile: keyfile,
+          proxy_protocol_v2?: true,
+          proxy_protocol_v2_timeout: 150,
+          proxy_protocol_v2_trusted_peers: "127.0.0.1/32",
+          alpn_preferred_protocols: ["http/1.1"],
+          startup_log: false
+        )
 
-      {:ok, empty_tcp} =
-        :gen_tcp.connect({127, 0, 0, 1}, empty_port, [:binary, active: false], 5_000)
+      {:ok, timeout_srv} =
+        start_supervised({Bandit, timeout_opts}, id: :proxy_v2_timeout_bandit)
 
-      _ = :gen_tcp.send(empty_tcp, header)
+      {:ok, {_ip, timeout_port}} = ThousandIsland.listener_info(timeout_srv)
 
-      assert {:error, _reason} =
-               :ssl.connect(
-                 empty_tcp,
-                 [
-                   :binary,
-                   active: false,
-                   versions: [:"tlsv1.3"],
-                   verify: :verify_none,
-                   supported_groups: [:secp384r1mlkem1024]
-                 ],
-                 2_000
-               )
+      # Case A: trusted peer connects and sends zero bytes -> closed after ~150ms
+      {:ok, silent_tcp} =
+        :gen_tcp.connect({127, 0, 0, 1}, timeout_port, [:binary, active: false], 5_000)
 
-      _ = :gen_tcp.close(empty_tcp)
+      t0 = System.monotonic_time(:millisecond)
+      assert {:error, :closed} = :gen_tcp.recv(silent_tcp, 0, 1_500)
+      elapsed_silent = System.monotonic_time(:millisecond) - t0
+      assert elapsed_silent >= 100 and elapsed_silent < 1_200
+      _ = :gen_tcp.close(silent_tcp)
+
+      # Case B: trusted peer sends only a partial PROXY v2 signature prefix -> closed after ~150ms
+      {:ok, partial_tcp} =
+        :gen_tcp.connect({127, 0, 0, 1}, timeout_port, [:binary, active: false], 5_000)
+
+      :ok = :gen_tcp.send(partial_tcp, <<0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D>>)
+      t1 = System.monotonic_time(:millisecond)
+      assert {:error, :closed} = :gen_tcp.recv(partial_tcp, 0, 1_500)
+      elapsed_partial = System.monotonic_time(:millisecond) - t1
+      assert elapsed_partial >= 100 and elapsed_partial < 1_200
+      _ = :gen_tcp.close(partial_tcp)
     end
 
     test "plain TCP Bandit listener yields nil ConnectionInfo cleanly" do

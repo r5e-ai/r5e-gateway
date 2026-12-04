@@ -31,12 +31,20 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
   service cannot be reached), used to open the earlier epochs' keys, and
   dropped again.
 
-  If the key service cannot be reached the very first time a deployment
-  starts, no identity can be written. The gateway still records: the
-  current epoch's key is then held in memory only, and sealed to disk as
-  soon as an identity can be made. Content written in that window and
-  not yet shipped is lost if the gateway stops before then; this is
-  logged. It is the only window in which a stop loses waiting content.
+  If the key service cannot be reached when a new `v2` identity must be
+  written, the gateway still records: the current epoch's key is held in
+  memory only and sealed to disk as soon as a `v2` identity can be made.
+  Content written during any memory-only window and not yet shipped is lost
+  if the gateway stops before sealing completes; every such window is logged:
+
+    * First boot of a deployment while the key service is unreachable.
+    * Upgrading from a legacy `v1` X25519 identity to a `v2` ML-KEM-1024
+      identity while the key service is unreachable (`v1` identities are
+      read-only and are never sealed to).
+    * Replacement `v2` identity creation failing after an existing identity
+      fails public-key verification or becomes `:not_unwrappable` while the
+      key service is unreachable.
+    * Disk write failure when sealing a new epoch key file to disk.
 
   ## Retiring
 
@@ -52,11 +60,12 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
   whose administrator can end even that by retiring the key version.
   Operators should drain waiting spool content before disabling a KMS key
   version or raising OpenBao Transit's `min_decryption_version`: when the
-  key service reports `:key_not_available` at startup, this process treats
-  that spool identity as permanently gone (`lose_identity`), wipes its
-  wrapped identity and waiting epoch keys so the stream does not wedge,
-  and will not recover those epochs even if the key version is later
-  re-enabled.
+  key service reports `:key_not_available` / `:not_unwrappable` at startup,
+  this process marks that spool identity and its waiting epochs `:lost` in
+  memory/ETS, provisions a fresh `v2` identity so new traffic does not
+  wedge, and logs loudly — while preserving the wrapped identity and
+  waiting epoch key files on disk so operators can recover waiting epochs
+  after restoring the KMS key configuration and restarting the gateway.
 
   ## What is in memory
 
@@ -603,8 +612,9 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
 
           {:error, :not_unwrappable} ->
             Logger.error(
-              "evidence: the key service can no longer unlock spool identity #{id} " <>
-                "(its key was retired); content waiting under it cannot be read"
+              "evidence: the key service cannot unlock spool identity #{id} " <>
+                "(:not_unwrappable); marking waiting epochs lost in memory while preserving " <>
+                "identity and epoch key files on disk for recovery after KMS configuration is restored and the gateway restarts"
             )
 
             lose_identity(state, id)
@@ -622,28 +632,21 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
 
   defp lost?(identity), do: Map.get(identity, :lost?, false)
 
-  # Epochs whose keys are only on disk under this identity can no longer
-  # be opened. Those begun in this run still have their keys in memory
+  # Epochs whose keys are only on disk under this identity cannot be opened
+  # in this run. Those begun in this run still have their keys in memory
   # and are sealed again to another identity by `reseal_epochs/1`.
-  # Shreds the lost identity file (including retired v1 identity files) and
-  # any waiting sealed epoch files that cannot be opened.
+  #
+  # Never destructively shred `identity-*.json` or waiting `epoch-*.json`
+  # files here: a transient KMS misconfiguration (for example raising
+  # `min_decryption_version` too early) must remain recoverable once the
+  # operator fixes KMS and restarts the gateway.
   defp lose_identity(state, id) do
     identity = Map.get(state.identities, id)
 
-    if is_map(identity) and is_binary(identity[:file]) do
-      shred(identity.file)
-    end
-
     identities =
       case identity do
-        %{version: 1} ->
-          Map.delete(state.identities, id)
-
-        %{} ->
-          Map.put(state.identities, id, Map.merge(identity, %{lost?: true, file: nil}))
-
-        nil ->
-          state.identities
+        %{} -> Map.put(state.identities, id, Map.put(identity, :lost?, true))
+        nil -> state.identities
       end
 
     epochs =
@@ -653,8 +656,7 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
             acc
           else
             :ets.insert(@table, {{:epoch, epoch}, :lost})
-            if e.file, do: shred(e.file)
-            Map.put(acc, epoch, %{e | file: nil, doc: nil})
+            Map.put(acc, epoch, Map.put(e, :lost?, true))
           end
 
         _other, acc ->
@@ -1033,7 +1035,8 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
       Enum.reduce(state.epochs, state, fn
         {epoch, %{since: since} = e}, state
         when epoch != state.current and is_integer(since) ->
-          if since + state.grace_seconds <= scan_started and not MapSet.member?(used, epoch) do
+          if not Map.get(e, :lost?, false) and since + state.grace_seconds <= scan_started and
+               not MapSet.member?(used, epoch) do
             :ets.delete(@table, {:epoch, epoch})
             if e.file, do: shred(e.file)
             %{state | epochs: Map.delete(state.epochs, epoch)}
@@ -1049,18 +1052,57 @@ defmodule Recurse.Gateway.Provenance.SpoolKeys do
   end
 
   defp retire_v1_identities(state) do
-    referenced =
-      state.epochs
-      |> Map.values()
-      |> Enum.map(& &1.identity)
-      |> Enum.reject(&is_nil/1)
-      |> MapSet.new()
+    case disk_epoch_identities(state.keys_dir) do
+      {:ok, disk_referenced} ->
+        mem_referenced =
+          state.epochs
+          |> Map.values()
+          |> Enum.map(& &1.identity)
+          |> Enum.reject(&is_nil/1)
+          |> MapSet.new()
 
-    Enum.reduce(state.identities, state, &maybe_retire_v1_identity(&1, &2, referenced))
+        referenced = MapSet.union(mem_referenced, disk_referenced)
+        Enum.reduce(state.identities, state, &maybe_retire_v1_identity(&1, &2, referenced))
+
+      :unsafe ->
+        # Never retire a legacy v1 identity if any epoch file on disk cannot
+        # be read or parsed; fail safe so waiting content stays recoverable.
+        state
+    end
+  end
+
+  defp disk_epoch_identities(keys_dir) do
+    case File.ls(keys_dir) do
+      {:ok, names} ->
+        names
+        |> Enum.filter(&(String.starts_with?(&1, "epoch-") and String.ends_with?(&1, ".json")))
+        |> collect_disk_epoch_identities(keys_dir)
+
+      {:error, _} ->
+        :unsafe
+    end
+  end
+
+  defp collect_disk_epoch_identities(names, keys_dir) do
+    Enum.reduce_while(names, {:ok, MapSet.new()}, fn name, {:ok, acc} ->
+      case read_epoch_identity(Path.join(keys_dir, name)) do
+        {:ok, id} -> {:cont, {:ok, MapSet.put(acc, id)}}
+        :error -> {:halt, :unsafe}
+      end
+    end)
+  end
+
+  defp read_epoch_identity(path) do
+    with {:ok, text} <- File.read(path),
+         {:ok, %{"identity" => id}} when is_binary(id) and id != "" <- JSON.decode(text) do
+      {:ok, id}
+    else
+      _ -> :error
+    end
   end
 
   defp maybe_retire_v1_identity({id, %{version: 1} = identity}, acc, referenced) do
-    if MapSet.member?(referenced, id) do
+    if lost?(identity) or MapSet.member?(referenced, id) do
       acc
     else
       if is_binary(identity[:file]), do: shred(identity.file)

@@ -189,6 +189,12 @@ defmodule Recurse.Gateway.Tls.Config do
       if proxy_v2? do
         trusted_peers = parse_trusted_peers!(Keyword.get(opts, :proxy_protocol_v2_trusted_peers))
 
+        if trusted_peers == [] do
+          raise ArgumentError,
+                "proxy_protocol_v2?: true requires non-empty proxy_protocol_v2_trusted_peers " <>
+                  "(set R5E_PROXY_PROTOCOL_V2_TRUSTED_PEERS to the load balancer IP/CIDR allowlist)"
+        end
+
         base
         |> maybe_put(:proxy_protocol_v2_timeout, Keyword.get(opts, :proxy_protocol_v2_timeout))
         |> Keyword.put(:proxy_protocol_v2_trusted_peers, trusted_peers)
