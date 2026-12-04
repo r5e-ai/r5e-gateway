@@ -342,16 +342,11 @@ defmodule Recurse.Provenance.Definitions do
       a different kind
     * `{:error, :signature_count_differs}` — the record does not carry
       exactly as many signatures as the document's `signatures`
+    * `{:error, :invalid_definition}` — the supplied bytes matched `schema_ref`
+      but are not a structurally valid, coherent kind definition document
     * `:unavailable` — the document is neither a base one nor returned
-      by `fetch_bytes`, or is not a definition document this build reads
-
-  `signers` is the key ids that signed the record, in signer order. With
-  it, the count is checked and so is every `matchesSigner` rule. Before a
-  record is signed there are none to give; pass `nil` and those two
-  checks are left for whoever reads the signed record.
-
-  `fetch_bytes` is asked for any document that is not a base one. What
-  it returns is used only if it hashes to the reference asked for.
+      by `fetch_bytes`, or uses an unknown future schema keyword this build
+      cannot enforce
   """
   @spec check(String.t(), Ref.t(), term(), fetch_bytes(), [String.t()] | nil, keyword()) ::
           :ok
@@ -359,6 +354,7 @@ defmodule Recurse.Provenance.Definitions do
              [violation()]
              | :core_definition_mismatch
              | :definition_is_for_another_kind
+             | :invalid_definition
              | :signature_count_differs
              | :algorithm_not_allowed_for_role
              | :body_does_not_match_definition}
@@ -745,19 +741,13 @@ defmodule Recurse.Provenance.Definitions do
   defp prepare_once(schema_ref, bytes) do
     case :persistent_term.get({__MODULE__, :document, schema_ref}, nil) do
       nil ->
-        with {:ok, %{"format" => @document_format, "kind" => kind_path, "schema" => schema} = doc}
-             when is_binary(kind_path) and is_map(schema) <- Canonical.decode_json(bytes),
-             # Nothing a definition declares is ignored: a schema with a
-             # rule this build does not know is not one it can check.
-             :ok <- coherent(schema),
-             count when is_integer(count) and count >= 1 and count <= 16 <-
-               Map.get(doc, "signatures", 1),
-             :ok <- GrammarSchema.signer_positions_fit(schema, count) do
-          loaded = {:ok, kind_path, %{plan: Validate.prepare(schema), signatures: count}}
-          :persistent_term.put({__MODULE__, :document, schema_ref}, loaded)
-          loaded
-        else
-          _ -> :unavailable
+        case parse_and_check_definition(bytes) do
+          {:ok, _, _} = loaded ->
+            :persistent_term.put({__MODULE__, :document, schema_ref}, loaded)
+            loaded
+
+          other ->
+            other
         end
 
       loaded ->
@@ -765,10 +755,28 @@ defmodule Recurse.Provenance.Definitions do
     end
   end
 
+  defp parse_and_check_definition(bytes) do
+    with {:ok, %{"format" => @document_format, "kind" => kind_path, "schema" => schema} = doc}
+         when is_binary(kind_path) and is_map(schema) <- Canonical.decode_json(bytes),
+         # Unknown future schema keywords remain :unavailable (forward compat),
+         # whereas structurally invalid / incoherent definitions whose bytes
+         # hash-match schema_ref fail closed with {:error, :invalid_definition}.
+         :ok <- coherent(schema),
+         count when is_integer(count) and count >= 1 and count <= 16 <-
+           Map.get(doc, "signatures", 1),
+         :ok <- GrammarSchema.signer_positions_fit(schema, count) do
+      {:ok, kind_path, %{plan: Validate.prepare(schema), signatures: count}}
+    else
+      :unsupported -> :unavailable
+      _ -> {:error, :invalid_definition}
+    end
+  end
+
   defp coherent(schema) do
     case GrammarSchema.check_coherence(schema, "$") do
       :ok -> :ok
-      _ -> :error
+      {:error, {:unsupported_schema_keys, _, _}} -> :unsupported
+      {:error, _} -> :error
     end
   rescue
     _ -> :error

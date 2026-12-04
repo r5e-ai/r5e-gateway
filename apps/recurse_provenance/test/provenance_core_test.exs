@@ -245,14 +245,72 @@ defmodule Recurse.Provenance.CoreTest do
       assert {:error, [{"/body.verdict", "enum_mismatch"}]} =
                Evidence.validate(bad, definitions: installed)
 
-      # A definition with a rule this build cannot enforce is not used.
-      for extra <- [%{"keyBytes" => true}, %{"somethingNew" => 1}] do
-        document = definition |> JSON.decode!() |> update_in(["schema"], &Map.merge(&1, extra))
-        bytes = RecurseVerify.Canonical.encode(document)
-        cited = Map.put(evidence, "schemaRef", Ref.bytes(bytes))
+      # A definition with an unknown future schema keyword this build does not
+      # recognize remains :body_unsupported (incomplete / definition_not_available).
+      unknown_doc =
+        definition |> JSON.decode!() |> update_in(["schema"], &Map.put(&1, "somethingNew", 1))
 
-        assert {:ok, :body_unsupported} =
-                 Evidence.validate(cited, definitions: fn _ -> {:ok, bytes} end)
+      unknown_bytes = RecurseVerify.Canonical.encode(unknown_doc)
+      unknown_cited = Map.put(evidence, "schemaRef", Ref.bytes(unknown_bytes))
+
+      assert {:ok, :body_unsupported} =
+               Evidence.validate(unknown_cited, definitions: fn _ -> {:ok, unknown_bytes} end)
+
+      # A structurally malformed / incoherent extension definition whose bytes
+      # hash-match schemaRef fails closed (never masked as :body_unsupported /
+      # incomplete definition_not_available).
+      for malformed_bytes <- [
+            definition
+            |> JSON.decode!()
+            |> update_in(["schema"], &Map.put(&1, "keyBytes", true))
+            |> RecurseVerify.Canonical.encode(),
+            "not valid json at all",
+            RecurseVerify.Canonical.encode(%{
+              "format" => "r5e.kind-definition/v1",
+              "kind" => "acme.example/v1/SafetyReview",
+              "schema" => %{"type" => "object"},
+              "signatures" => 99
+            })
+          ] do
+        malformed_ref = Ref.bytes(malformed_bytes)
+        malformed_cited = Map.put(evidence, "schemaRef", malformed_ref)
+
+        assert {:error, [{"/definition", "invalid_definition"}]} =
+                 Evidence.validate(malformed_cited,
+                   definitions: fn ^malformed_ref -> {:ok, malformed_bytes} end
+                 )
+
+        # End-to-end through Export.verify: reports :failed ("invalid_definition"),
+        # NOT :incomplete ("definition_not_available").
+        ext_profile = profile(signer)
+        {:ok, signed} = Envelope.sign(malformed_cited, signer)
+
+        {:ok, bundle} =
+          Recurse.Provenance.Export.build(
+            records: [signed.envelope],
+            blobs: [
+              {Recurse.Provenance.Profile.encode(ext_profile), nil},
+              {malformed_bytes, nil}
+            ],
+            keys: [
+              %{key_id: signer.key_id, algorithm: signer.algorithm, public_key: signer.public_key}
+            ]
+          )
+
+        report =
+          Recurse.Provenance.Export.verify(bundle |> JSON.encode!() |> JSON.decode!(),
+            trusted_profiles: [Recurse.Provenance.Profile.ref(ext_profile)]
+          )
+
+        assert report.summary.failed > 0
+
+        assert Enum.any?(
+                 report.findings,
+                 &(&1.check == :body and &1.result == :failed and &1.code == "invalid_definition" and
+                     &1.about == malformed_ref)
+               )
+
+        refute Enum.any?(report.findings, &(&1.code == "definition_not_available"))
       end
 
       # Bytes that do not hash to the cited reference are not the definition.

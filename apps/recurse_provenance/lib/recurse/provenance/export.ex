@@ -1032,6 +1032,10 @@ defmodule Recurse.Provenance.Export do
         f = finding(2, ref, :body, :failed, "core_definition_mismatch", schema_ref)
         record_body_state(state, ref, f, true, ext_pair, false)
 
+      {:error, [{"/definition", _} | _]} ->
+        f = finding(2, ref, :body, :failed, "invalid_definition", schema_ref)
+        record_body_state(state, ref, f, false, ext_pair, false)
+
       {:error, [{"/signatures", _} | _]} ->
         f = finding(2, ref, :body, :failed, "signature_count_differs_from_definition")
         multi_sig? = declared_multi_signature?(schema_ref, definitions, suite)
@@ -1088,6 +1092,7 @@ defmodule Recurse.Provenance.Export do
   end
 
   defp body_code("/causes" <> _), do: "causes_not_sorted_and_unique"
+  defp body_code("/definition" <> _), do: "invalid_definition"
   defp body_code("/schemaRef" <> _), do: "definition_is_for_another_kind"
   defp body_code("/session" <> _), do: "session_differs_from_body"
   defp body_code("/signatures" <> _), do: "signature_count_differs_from_definition"

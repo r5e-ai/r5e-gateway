@@ -934,4 +934,30 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
     assert Key.verify("ml-dsa-87", "message", signature, public)
     assert Envelope.payload_type() =~ "provenance-evidence"
   end
+
+  test "Signer.from_secrets refuses P-384 (es384) document key for gateway signer under default cnsa2-v1" do
+    {public, private} = :crypto.generate_key(:ecdh, :secp384r1)
+
+    # SubjectPublicKeyInfo for secp384r1 (P-384): id-ecPublicKey + secp384r1 OID, then 97-byte uncompressed point.
+    ec_spki =
+      {:SubjectPublicKeyInfo,
+       {:AlgorithmIdentifier, {1, 2, 840, 10045, 2, 1}, {:namedCurve, {1, 3, 132, 0, 34}}},
+       public}
+
+    der = :public_key.der_encode(:SubjectPublicKeyInfo, ec_spki)
+    pem = :public_key.pem_encode([{:SubjectPublicKeyInfo, der, :not_encrypted}])
+
+    defmodule FakeP384Secrets do
+      def active_signing_key(_), do: {:ok, %{key_id: "local-p384", key_version: 1}}
+      def public_key(%{pem: pem}, _), do: {:ok, pem}
+
+      def sign(%{private: private}, _, message),
+        do: {:ok, :crypto.sign(:ecdsa, :sha384, message, [private, :secp384r1])}
+    end
+
+    assert {:ok, "es384", ^public} = Signer.public_key_bytes(pem)
+
+    assert {:error, {:algorithm_not_allowed_for_gateway, "es384", ["ml-dsa-87"]}} =
+             Signer.from_secrets(FakeP384Secrets, %{pem: pem, private: private})
+  end
 end

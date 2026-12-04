@@ -122,6 +122,9 @@ defmodule Recurse.Provenance.Evidence do
       {:error, :definition_is_for_another_kind} ->
         {:error, [{"/schemaRef", "definition_is_for_another_kind"}]}
 
+      {:error, :invalid_definition} ->
+        {:error, [{"/definition", "invalid_definition"}]}
+
       {:error, :signature_count_differs} ->
         {:error, [{"/signatures", "signature_count_differs_from_definition"}]}
 

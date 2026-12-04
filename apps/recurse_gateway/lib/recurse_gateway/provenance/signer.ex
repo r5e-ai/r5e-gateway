@@ -19,6 +19,7 @@ defmodule Recurse.Gateway.Provenance.Signer do
     with {:ok, handle} <- module.active_signing_key(state),
          {:ok, pem} <- module.public_key(state, handle),
          {:ok, algorithm, public_key} <- public_key_bytes(pem),
+         :ok <- check_gateway_algorithm(algorithm, suite),
          {:ok, key_id} <- key_id(algorithm, public_key, suite) do
       {:ok,
        %{
@@ -51,6 +52,16 @@ defmodule Recurse.Gateway.Provenance.Signer do
     end
   rescue
     _ -> {:error, :unreadable_public_key}
+  end
+
+  defp check_gateway_algorithm(algorithm, suite) do
+    resolved = Suite.resolve(suite)
+
+    if algorithm in resolved.non_root_algs do
+      :ok
+    else
+      {:error, {:algorithm_not_allowed_for_gateway, algorithm, resolved.non_root_algs}}
+    end
   end
 
   defp key_id(algorithm, public_key, suite) do

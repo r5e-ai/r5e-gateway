@@ -118,6 +118,9 @@ defmodule Recurse.Provenance.Capture do
       {:error, :definition_is_for_another_kind} ->
         {:error, :definition_is_for_another_kind}
 
+      {:error, :invalid_definition} ->
+        {:error, :invalid_definition}
+
       {:error, :core_definition_mismatch} ->
         {:error, :core_definition_mismatch}
 

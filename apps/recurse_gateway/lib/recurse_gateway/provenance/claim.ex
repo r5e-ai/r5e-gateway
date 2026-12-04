@@ -100,6 +100,10 @@ defmodule Recurse.Gateway.Provenance.Claim do
   defp begin(info) do
     with [published | _] <- Map.get(info, :publications, []),
          {:ok, signer} <- bootstrap(info, :make),
+         # Write the one-time claim code atomically before ChainStarted enters
+         # the store so any caller observing `state: "unclaimed"` via
+         # `Claim.describe/0` always finds `claim.code` already on disk.
+         :ok <- ensure_code(info),
          {:ok, envelope} <- chain_started(info, signer, published),
          {:ok, _receipt} <-
            Pipeline.accept(
@@ -109,8 +113,7 @@ defmodule Recurse.Gateway.Provenance.Claim do
              profile(info, signer),
              "start"
            ),
-         :ok <- Pipeline.flush(Runtime.pipeline()),
-         :ok <- ensure_code(info) do
+         :ok <- Pipeline.flush(Runtime.pipeline()) do
       Logger.info(
         "evidence: this deployment's chain has started and is waiting to be claimed; " <>
           "the claim code is in #{Path.join(info.dir, @code_file)}"
