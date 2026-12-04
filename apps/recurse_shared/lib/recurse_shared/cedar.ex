@@ -143,6 +143,22 @@ defmodule Recurse.Cedar do
     PolicyCache.get_or_compile_by_hash(policy_hash, policy_source)
   end
 
+  @typedoc """
+  Per-policy evaluation error surfaced from Cedar `response.diagnostics().errors()`,
+  annotated with the policy's effect (`"forbid"`, `"permit"`, or `"unknown"`).
+  """
+  @type policy_error :: %{
+          policy_id: String.t(),
+          effect: String.t(),
+          message: String.t()
+        }
+
+  @type eval_result :: %{
+          decision: :allow | :deny,
+          matched_policies: [String.t()],
+          errors: [policy_error()]
+        }
+
   @doc """
   Evaluate a Cedar request against a pre-parsed `compiled_policy_set` handle
   and an explicit entity store.
@@ -151,8 +167,7 @@ defmodule Recurse.Cedar do
   byte-identical decisions and diagnostics to `evaluate_with_entities/3`.
   """
   @spec evaluate_compiled_with_entities(compiled_policy_set(), binary(), binary()) ::
-          {:ok, %{decision: :allow | :deny, matched_policies: [String.t()]}}
-          | {:error, binary()}
+          {:ok, eval_result()} | {:error, binary()}
   def evaluate_compiled_with_entities(compiled_policy_set, request_json, entities_json)
       when is_reference(compiled_policy_set) and is_binary(request_json) and
              is_binary(entities_json) do
@@ -183,18 +198,18 @@ defmodule Recurse.Cedar do
       `permissive_all.cedar`).
     * `request_json` — JSON string of shape
       `{"principal": "Type::\"id\"", "action": "Type::\"id\"",
-         "resource": "Type::\"id\"", "context": {...}}`.
+         "resource": "Type::\"id\"", "context": {...},
+         "typed_context_fields": {...}}`.
     * `entities_json` — Cedar entity-JSON array; each element is
       `{"uid": {"type": "...", "id": "..."}, "attrs": {...}, "parents": []}`.
 
-  Returns `{:ok, %{decision: :allow | :deny, matched_policies: [String.t()]}}`
+  Returns `{:ok, %{decision: :allow | :deny, matched_policies: [String.t()], errors: [policy_error()]}}`
   on success, or `{:error, reason}` if parsing or evaluation fails.
   `matched_policies` is sorted ascending (deduped) so equal authorizations
   hash equal.
   """
   @spec evaluate_with_entities(binary(), binary(), binary()) ::
-          {:ok, %{decision: :allow | :deny, matched_policies: [String.t()]}}
-          | {:error, binary()}
+          {:ok, eval_result()} | {:error, binary()}
   def evaluate_with_entities(policy_source, request_json, entities_json)
       when is_binary(policy_source) and is_binary(request_json) and is_binary(entities_json) do
     with {:ok, compiled} <- PolicyCache.get_or_compile(policy_source),
@@ -207,11 +222,11 @@ defmodule Recurse.Cedar do
 
   defp decode_evaluation(json) do
     case JSON.decode(json) do
-      {:ok, %{"decision" => "allow", "matched_policies" => matched}} when is_list(matched) ->
-        {:ok, %{decision: :allow, matched_policies: matched}}
-
-      {:ok, %{"decision" => "deny", "matched_policies" => matched}} when is_list(matched) ->
-        {:ok, %{decision: :deny, matched_policies: matched}}
+      {:ok, %{"decision" => decision_str, "matched_policies" => matched} = map}
+      when decision_str in ["allow", "deny"] and is_list(matched) ->
+        decision = if decision_str == "allow", do: :allow, else: :deny
+        errors = parse_policy_errors(Map.get(map, "errors", []))
+        {:ok, %{decision: decision, matched_policies: matched, errors: errors}}
 
       {:ok, other} ->
         {:error, "unexpected evaluation response shape: #{inspect(other)}"}
@@ -220,6 +235,19 @@ defmodule Recurse.Cedar do
         {:error, "evaluation response decode error: #{inspect(reason)}"}
     end
   end
+
+  defp parse_policy_errors(errors) when is_list(errors) do
+    Enum.flat_map(errors, fn
+      %{"policy_id" => pid, "effect" => eff, "message" => msg}
+      when is_binary(pid) and is_binary(eff) and is_binary(msg) ->
+        [%{policy_id: pid, effect: eff, message: msg}]
+
+      _ ->
+        []
+    end)
+  end
+
+  defp parse_policy_errors(_), do: []
 end
 
 defmodule Recurse.Cedar.Scaffold do

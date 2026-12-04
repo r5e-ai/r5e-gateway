@@ -418,35 +418,49 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesTest do
   end
 
   describe "totality (Invariant I-001)" do
-    test "malformed JSON in arguments delta does not raise; intent is dropped" do
-      events = [
-        ~s({"type":"response.created","response":{"id":"r1"}}),
-        ~s({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"f1","call_id":"c1","name":"shell","arguments":""}}),
-        ~s({"type":"response.function_call.arguments.delta","item_id":"f1","call_id":"c1","delta":"{\\"cmd\\": \\"unclosed string"}),
-        ~s({"type":"response.function_call.completed","item_id":"f1","call_id":"c1"})
+    test "malformed, duplicate-key, deep, out-of-bounds, and missing arguments emit unreadable intents and are never dropped" do
+      depth_129 = String.duplicate(~s({"a":), 128) <> "{}" <> String.duplicate("}", 128)
+
+      cases = [
+        {"malformed", ~s({"cmd": "unclosed string), :malformed_json},
+        {"dup_key", ~s({"cmd":"ls","cmd":"rm -rf /"}), :duplicate_key},
+        {"depth_129", depth_129, :max_depth_exceeded},
+        {"exp_1001", ~s({"n":1e1001}), :number_out_of_bounds},
+        {"lone_surrogate", ~s({"a":"\\uD800"}), :invalid_utf8_or_surrogate},
+        {"missing", "", :missing_bytes}
       ]
 
-      bytes = render_sse(events)
+      for {tag, delta, expected_reason} <- cases do
+        delta_events =
+          if delta == "" do
+            []
+          else
+            [
+              ~s({"type":"response.function_call.arguments.delta","item_id":"f_#{tag}","call_id":"c_#{tag}","delta":#{JSON.encode!(delta)}})
+            ]
+          end
 
-      # Even though the JSON in the arguments is unclosed, parser must
-      # NOT raise; emits :too_large path which still constructs an
-      # intent with raw_json hashed.
-      assert {intents, _, summary} = parse_all_sse(bytes)
-      # We allow either: (a) the intent is dropped (impl chooses
-      # graceful degrade) OR (b) the intent emits with :too_large
-      # tool_args. Both are valid per I-001 — the contract requires
-      # non-raising behaviour, not a specific recovery shape.
-      case intents do
-        [] ->
-          assert summary.intent_count == 0
+        events =
+          [
+            ~s({"type":"response.created","response":{"id":"r_#{tag}"}}),
+            ~s({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"f_#{tag}","call_id":"c_#{tag}","name":"shell","arguments":""}})
+          ] ++
+            delta_events ++
+            [
+              ~s({"type":"response.function_call.completed","item_id":"f_#{tag}","call_id":"c_#{tag}"})
+            ]
 
-        [%ToolUseIntent{tool_args: :too_large} = i] ->
-          # raw_json bytes were hashed
-          assert byte_size(i.tool_args_hash) == 32
+        {intents, directives, summary} = parse_all_sse(render_sse(events))
 
-        [%ToolUseIntent{tool_args: args}] when is_map(args) ->
-          # Permissive partial parse path — also fine
-          assert true
+        assert [%ToolUseIntent{} = intent] = intents, "expected intent for #{tag}"
+        assert intent.call_id == "c_#{tag}"
+        assert intent.tool_name == "shell"
+        assert intent.tool_args_readable == false
+        assert intent.tool_args_unreadable_reason == expected_reason
+        assert intent.raw_json == delta
+        assert byte_size(intent.raw_args_hash) == 32
+        assert summary.intent_count == 1
+        assert {:cedar_eval, "c_#{tag}"} in directives
       end
     end
 

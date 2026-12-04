@@ -328,7 +328,7 @@ defmodule Recurse.Gateway.Importers.ClaudeCodeSession.EntryClassifier do
 
   defp stable_json_hash(value) do
     bytes =
-      case Recurse.Shared.Rfc8785.encode(value) do
+      case Recurse.Shared.ToolArgsDecode.encode_term_to_json(value) do
         {:ok, canonical} -> canonical
         {:error, _} -> JSON.encode!(value)
       end

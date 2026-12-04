@@ -585,7 +585,7 @@ defmodule Recurse.Gateway.Extractors.ClaudeCodeJsonl do
   defp mcp_argument_body(input) when is_map(input) and map_size(input) == 0, do: nil
 
   defp mcp_argument_body(input) when is_map(input) do
-    case Recurse.Shared.Rfc8785.encode(input) do
+    case Recurse.Shared.ToolArgsDecode.encode_term_to_json(input) do
       {:ok, json} -> json
       {:error, _} -> nil
     end

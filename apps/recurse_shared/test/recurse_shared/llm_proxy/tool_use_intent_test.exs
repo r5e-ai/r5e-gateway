@@ -2,12 +2,20 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
   @moduledoc """
   Unit tests for the canonical `Recurse.Shared.LlmProxy.ToolUseIntent` struct.
 
-  Covers contract invariants from `specs/009-llm-api-proxy/contracts/tool_use_intent.md`:
+  Covers contract invariants under `r5e.args-decode/v1`
+  (`Recurse.Shared.ToolArgsDecode`):
 
-    * I-001 — `tool_args_hash` is SHA-256 over RFC 8785 (JCS) canonical bytes
-      for decoded args (with non-raising fallback to exact raw wire bytes on
-      duplicate keys, malformed/non-JSON, or oversized payloads), and SHA-256
-      over the raw JSON bytes for `:too_large`.
+    * I-001 — Two fingerprints + exact raw bytes:
+      - `raw_args_hash` is the digest of the exact raw provider wire bytes
+        preserved verbatim in `raw_json`.
+      - `decoded_args_hash` is the digest of
+        `RecurseVerify.Canonical.encode(decoded_envelope)` when
+        `tool_args_readable == true`, and `nil` when `tool_args_readable == false`.
+      - `tool_args_hash` equals `decoded_args_hash` when readable and
+        `raw_args_hash` when unreadable or `:too_large`.
+      - Unreadable wire inputs ALWAYS construct a `ToolUseIntent` with
+        `tool_args_readable: false`, a stable `tool_args_unreadable_reason`, and
+        a plain-language `tool_args_unreadable_explanation`.
     * I-003 — `call_id` is preserved verbatim from input (no local generation).
     * `:too_large` sentinel handling (raw-JSON path).
     * `parallel_index` nil-vs-int passthrough.
@@ -16,7 +24,7 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
   use ExUnit.Case, async: true
 
   alias Recurse.Shared.LlmProxy.ToolUseIntent
-  alias Recurse.Shared.Rfc8785
+  alias Recurse.Shared.ToolArgsDecode
 
   @valid_span %{
     start_byte_offset: 0,
@@ -25,7 +33,7 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
   }
 
   describe "new/1 — happy path" do
-    test "constructs struct with required fields and computes 32-byte hash" do
+    test "constructs struct with required fields and computes both fingerprints" do
       assert {:ok, intent} =
                ToolUseIntent.new(%{
                  call_id: "call_abc123",
@@ -38,10 +46,16 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
                call_id: "call_abc123",
                tool_name: "shell",
                tool_args: %{"cmd" => "ls -la"},
+               tool_args_readable: true,
+               tool_args_unreadable_reason: nil,
+               tool_args_unreadable_explanation: nil,
                parallel_index: nil
              } = intent
 
       assert byte_size(intent.tool_args_hash) == 32
+      assert byte_size(intent.raw_args_hash) == 32
+      assert intent.decoded_args_hash == intent.tool_args_hash
+      assert intent.decoded_envelope["profile"] == "r5e.args-decode/v1"
       assert intent.tool_args_size_bytes > 0
       assert %DateTime{} = intent.extracted_at
     end
@@ -76,8 +90,8 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
     end
   end
 
-  describe "I-001: tool_args_hash invariant (RFC 8785 canonicalization)" do
-    test "hash equals SHA-256 of RFC 8785 canonical bytes for decoded-map args" do
+  describe "I-001: r5e.args-decode/v1 two-fingerprint invariant" do
+    test "decoded_args_hash matches RecurseVerify.Canonical hash of r5e.args-decode/v1 envelope" do
       args = %{"cmd" => "rm -rf /", "force" => true}
 
       {:ok, intent} =
@@ -88,10 +102,14 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
           provider_event_span: @valid_span
         })
 
-      expected_bytes = Rfc8785.encode!(args)
-      assert intent.tool_args_hash == :crypto.hash(:sha256, expected_bytes)
-      assert intent.tool_args_size_bytes == byte_size(expected_bytes)
-      assert intent.raw_json == nil
+      {:ok, expected} = ToolArgsDecode.decode_term(args)
+      assert intent.tool_args_readable == true
+      assert intent.decoded_args_hash == expected.decoded_hash
+      assert intent.tool_args_hash == expected.decoded_hash
+      assert intent.decoded_canonical_bytes == expected.canonical_bytes
+      assert is_binary(intent.raw_json)
+      assert intent.raw_args_hash == ToolArgsDecode.hash_bytes(intent.raw_json)
+      assert intent.tool_args_size_bytes == byte_size(intent.raw_json)
     end
 
     test "structurally-equivalent maps hash equally regardless of construction order" do
@@ -113,6 +131,7 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
           provider_event_span: @valid_span
         })
 
+      assert i1.decoded_args_hash == i2.decoded_args_hash
       assert i1.tool_args_hash == i2.tool_args_hash
     end
 
@@ -163,7 +182,6 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
           ToolUseIntent.new(%{
             call_id: "c-asc-#{n}",
             tool_name: "t",
-            tool_args: args,
             raw_json: raw_asc,
             provider_event_span: @valid_span
           })
@@ -172,15 +190,15 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
           ToolUseIntent.new(%{
             call_id: "c-desc-#{n}",
             tool_name: "t",
-            tool_args: args,
             raw_json: raw_desc,
             provider_event_span: @valid_span
           })
 
-        assert from_map.tool_args_hash == from_asc.tool_args_hash, "drifted for n=#{n}"
-        assert from_asc.tool_args_hash == from_desc.tool_args_hash, "drifted for n=#{n}"
+        assert from_map.decoded_args_hash == from_asc.decoded_args_hash, "drifted for n=#{n}"
+        assert from_asc.decoded_args_hash == from_desc.decoded_args_hash, "drifted for n=#{n}"
         assert from_asc.raw_json == raw_asc
         assert from_desc.raw_json == raw_desc
+        refute from_asc.raw_args_hash == from_desc.raw_args_hash
       end
     end
 
@@ -190,13 +208,10 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
       raw_pretty =
         "{\n  \"b\" : {\n    \"d\" : [ 1 , 2 , 3 ] ,\n    \"c\" : true\n  } ,\n  \"a\" : 1\n}"
 
-      decoded = JSON.decode!(raw_compact)
-
       {:ok, i1} =
         ToolUseIntent.new(%{
           call_id: "c1",
           tool_name: "t",
-          tool_args: decoded,
           raw_json: raw_compact,
           provider_event_span: @valid_span
         })
@@ -205,73 +220,64 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
         ToolUseIntent.new(%{
           call_id: "c2",
           tool_name: "t",
-          tool_args: decoded,
           raw_json: raw_pretty,
           provider_event_span: @valid_span
         })
 
-      assert i1.tool_args_hash == i2.tool_args_hash
+      assert i1.decoded_args_hash == i2.decoded_args_hash
       assert i1.raw_json == raw_compact
       assert i2.raw_json == raw_pretty
       assert i2.tool_args_size_bytes == byte_size(raw_pretty)
+      refute i1.raw_args_hash == i2.raw_args_hash
     end
 
-    test "handles arbitrary LLM floats and official RFC 8785 number test vectors without raising" do
-      vectors = [
-        {"0.7", ~s({"v":0.7})},
-        {"-0.0", ~s({"v":0})},
-        {"1.0", ~s({"v":1})},
-        {"1e20", ~s({"v":100000000000000000000})},
-        {"1e21", ~s({"v":1e+21})},
-        {"1e-6", ~s({"v":0.000001})},
-        {"1e-7", ~s({"v":1e-7})},
-        {"1e-21", ~s({"v":1e-21})},
-        {"1e+21", ~s({"v":1e+21})},
-        {"100000000000000000000", ~s({"v":100000000000000000000})},
-        {"0.000001", ~s({"v":0.000001})},
-        {"0.0000001", ~s({"v":1e-7})},
-        {"1.0e-7", ~s({"v":1e-7})}
-      ]
+    test "normalizes equivalent decimals and distinguishes numeric 0.7 from string \"7e-1\"" do
+      for {a, b} <- [
+            {~s({"v": 1}), ~s({"v": 100e-2})},
+            {~s({"v": -0.0}), ~s({"v": 0e99})},
+            {~s({"v": 0.7}), ~s({"v": 7.0e-1})},
+            {~s({"v": 1000000000000000000000}), ~s({"v": 1e21})}
+          ] do
+        {:ok, ia} =
+          ToolUseIntent.new(%{
+            call_id: "c1",
+            tool_name: "t",
+            raw_json: a,
+            provider_event_span: @valid_span
+          })
 
-      for {literal, expected_canonical} <- vectors do
-        raw = ~s({"v": #{literal}})
-        decoded = JSON.decode!(raw)
+        {:ok, ib} =
+          ToolUseIntent.new(%{
+            call_id: "c2",
+            tool_name: "t",
+            raw_json: b,
+            provider_event_span: @valid_span
+          })
 
-        assert {:ok, intent} =
-                 ToolUseIntent.new(%{
-                   call_id: "c-float",
-                   tool_name: "set_params",
-                   tool_args: decoded,
-                   raw_json: raw,
-                   provider_event_span: @valid_span
-                 })
-
-        assert intent.tool_args_hash == :crypto.hash(:sha256, expected_canonical),
-               "float vector #{literal} expected #{expected_canonical}"
-
-        assert intent.raw_json == raw
+        assert ia.tool_args_readable == true
+        assert ib.tool_args_readable == true
+        assert ia.decoded_args_hash == ib.decoded_args_hash
       end
 
-      # Equivalent representations hash identically.
-      {:ok, i_a} =
+      {:ok, num_intent} =
         ToolUseIntent.new(%{
-          call_id: "c1",
+          call_id: "c-num",
           tool_name: "t",
-          tool_args: %{"v" => 1.0e-7},
-          raw_json: ~s({"v":0.0000001}),
+          raw_json: ~s({"n": 0.7}),
           provider_event_span: @valid_span
         })
 
-      {:ok, i_b} =
+      {:ok, str_intent} =
         ToolUseIntent.new(%{
-          call_id: "c2",
+          call_id: "c-str",
           tool_name: "t",
-          tool_args: %{"v" => 1.0e-7},
-          raw_json: ~s({"v":1.0e-7}),
+          raw_json: ~s({"n": "7e-1"}),
           provider_event_span: @valid_span
         })
 
-      assert i_a.tool_args_hash == i_b.tool_args_hash
+      refute num_intent.decoded_args_hash == str_intent.decoded_args_hash
+      assert num_intent.decoded_envelope["numberPaths"] == ["/n"]
+      assert str_intent.decoded_envelope["numberPaths"] == []
     end
 
     test "handles 64-bit integers beyond ±(2^53 - 1) without raising or colliding" do
@@ -283,7 +289,6 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
         ToolUseIntent.new(%{
           call_id: "c1",
           tool_name: "lookup",
-          tool_args: JSON.decode!(raw_a),
           raw_json: raw_a,
           provider_event_span: @valid_span
         })
@@ -292,7 +297,6 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
         ToolUseIntent.new(%{
           call_id: "c2",
           tool_name: "lookup",
-          tool_args: JSON.decode!(raw_a_reordered),
           raw_json: raw_a_reordered,
           provider_event_span: @valid_span
         })
@@ -301,25 +305,23 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
         ToolUseIntent.new(%{
           call_id: "c3",
           tool_name: "lookup",
-          tool_args: JSON.decode!(raw_b),
           raw_json: raw_b,
           provider_event_span: @valid_span
         })
 
-      assert ia1.tool_args_hash == ia2.tool_args_hash
-      refute ia1.tool_args_hash == ib.tool_args_hash
+      assert ia1.decoded_args_hash == ia2.decoded_args_hash
+      refute ia1.decoded_args_hash == ib.decoded_args_hash
+      assert ia1.decoded_envelope["numberPaths"] == ["/id"]
     end
 
-    test "duplicate object keys fall back safely to exact raw wire bytes without raising or aliasing" do
+    test "duplicate object keys produce unreadable intent preserving exact raw wire bytes" do
       dup_raw = ~s({"cmd":"ls","cmd":"rm -rf /"})
       single_last = ~s({"cmd":"rm -rf /"})
-      single_first = ~s({"cmd":"ls"})
 
       assert {:ok, dup_intent} =
                ToolUseIntent.new(%{
                  call_id: "c-dup",
                  tool_name: "shell",
-                 tool_args: %{"cmd" => "rm -rf /"},
                  raw_json: dup_raw,
                  provider_event_span: @valid_span
                })
@@ -328,38 +330,45 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
                ToolUseIntent.new(%{
                  call_id: "c-last",
                  tool_name: "shell",
-                 tool_args: %{"cmd" => "rm -rf /"},
                  raw_json: single_last,
                  provider_event_span: @valid_span
                })
 
-      assert {:ok, first_intent} =
-               ToolUseIntent.new(%{
-                 call_id: "c-first",
-                 tool_name: "shell",
-                 tool_args: %{"cmd" => "ls"},
-                 raw_json: single_first,
-                 provider_event_span: @valid_span
-               })
-
-      assert dup_intent.tool_args_hash == :crypto.hash(:sha256, dup_raw)
+      assert dup_intent.tool_args_readable == false
+      assert dup_intent.tool_args_unreadable_reason == :duplicate_key
+      assert is_binary(dup_intent.tool_args_unreadable_explanation)
+      assert dup_intent.decoded_args_hash == nil
+      assert dup_intent.raw_args_hash == ToolArgsDecode.hash_bytes(dup_raw)
+      assert dup_intent.tool_args_hash == dup_intent.raw_args_hash
       assert dup_intent.raw_json == dup_raw
       refute dup_intent.tool_args_hash == last_intent.tool_args_hash
-      refute dup_intent.tool_args_hash == first_intent.tool_args_hash
     end
 
-    test "malformed, non-JSON, and oversized raw_json fall back safely to raw wire bytes without raising" do
-      for raw <- ["not json at all", ~s({"unclosed": 1), <<0xFF, 0xFE, 0xFD>>] do
+    test "malformed, non-UTF-8, missing, and oversized raw_json produce unreadable intents without raising" do
+      cases = [
+        {"", :missing_bytes},
+        {"not json at all", :malformed_json},
+        {~s({"unclosed": 1), :malformed_json},
+        {<<0xFF, 0xFE, 0xFD>>, :invalid_utf8_or_surrogate},
+        {~s([1, 2, 3]), :not_object},
+        {~s({"n": 1e1001}), :number_out_of_bounds}
+      ]
+
+      for {raw, expected_reason} <- cases do
         assert {:ok, intent} =
                  ToolUseIntent.new(%{
                    call_id: "c-bad",
                    tool_name: "custom",
-                   tool_args: %{"input" => raw},
                    raw_json: raw,
                    provider_event_span: @valid_span
                  })
 
-        assert intent.tool_args_hash == :crypto.hash(:sha256, raw)
+        assert intent.tool_args_readable == false
+        assert intent.tool_args_unreadable_reason == expected_reason
+        assert is_binary(intent.tool_args_unreadable_explanation)
+        assert intent.raw_args_hash == ToolArgsDecode.hash_bytes(raw)
+        assert intent.tool_args_hash == intent.raw_args_hash
+        assert intent.decoded_args_hash == nil
         assert intent.raw_json == raw
       end
 
@@ -369,13 +378,14 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
                ToolUseIntent.new(%{
                  call_id: "c-big",
                  tool_name: "upload",
-                 tool_args: JSON.decode!(oversized_raw),
                  raw_json: oversized_raw,
-                 max_canonicalize_bytes: 64,
+                 max_raw_bytes: 64,
                  provider_event_span: @valid_span
                })
 
-      assert intent.tool_args_hash == :crypto.hash(:sha256, oversized_raw)
+      assert intent.tool_args_readable == false
+      assert intent.tool_args_unreadable_reason == :size_limit_exceeded
+      assert intent.tool_args_hash == ToolArgsDecode.hash_bytes(oversized_raw)
       assert intent.raw_json == oversized_raw
     end
   end
@@ -394,13 +404,13 @@ defmodule Recurse.Shared.LlmProxy.ToolUseIntentTest do
         })
 
       assert intent.tool_args == :too_large
+      assert intent.tool_args_readable == false
+      assert intent.tool_args_unreadable_reason == :size_limit_exceeded
       assert intent.raw_json == raw
-      # Hash MUST be over the original raw JSON, not JSON.encode!(:too_large),
-      # which would silently collide across all oversize blobs.
-      assert intent.tool_args_hash == :crypto.hash(:sha256, raw)
+      assert intent.raw_args_hash == ToolArgsDecode.hash_bytes(raw)
+      assert intent.tool_args_hash == ToolArgsDecode.hash_bytes(raw)
       assert intent.tool_args_size_bytes == byte_size(raw)
-      # Sanity: the wrong-shape hash MUST differ.
-      refute intent.tool_args_hash == :crypto.hash(:sha256, JSON.encode!(:too_large))
+      refute intent.tool_args_hash == ToolArgsDecode.hash_bytes(JSON.encode!(:too_large))
     end
 
     test "rejects :too_large without :raw_json" do

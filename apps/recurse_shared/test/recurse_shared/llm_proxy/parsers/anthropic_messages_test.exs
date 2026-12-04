@@ -840,4 +840,85 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessagesTest do
       assert summary.model == nil
     end
   end
+
+  describe "unreadable tool_use arguments are never dropped" do
+    test "non-streaming JSON tool_use blocks with unreadable inputs still emit intents and can be denied" do
+      depth_129 = String.duplicate(~s({"a":), 128) <> "{}" <> String.duplicate("}", 128)
+
+      cases = [
+        {"huge_ieee_exp", ~s({"x": 1E400}), true, nil},
+        {"exp_over_1000", ~s({"x": 1e1001}), false, :number_out_of_bounds},
+        {"depth_129", depth_129, false, :max_depth_exceeded},
+        {"dup_key", ~s({"cmd":"ls","cmd":"rm -rf /"}), false, :duplicate_key},
+        {"non_object_input", ~s([1,2,3]), false, :not_object},
+        {"lone_surrogate", ~s({"a":"\\uD800"}), false, :invalid_utf8_or_surrogate}
+      ]
+
+      for {tag, raw_input, expected_readable, expected_reason} <- cases do
+        body =
+          ~s({"id":"msg_#{tag}","type":"message","role":"assistant","model":"claude-x","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_#{tag}","name":"Bash","input":#{raw_input}}]})
+
+        allowed = run(body)
+
+        assert [intent] = allowed.intents, "expected intent for #{tag}"
+        assert intent.call_id == "toolu_#{tag}"
+        assert intent.tool_name == "Bash"
+        assert intent.tool_args_readable == expected_readable
+        assert intent.tool_args_unreadable_reason == expected_reason
+        assert intent.raw_json == raw_input
+
+        denied = run(body, verdicts: %{"toolu_#{tag}" => :deny})
+        refute denied.out =~ ~s("type":"tool_use")
+        assert denied.out =~ "denied toolu_#{tag}"
+        assert denied.out =~ ~s("stop_reason":"end_turn")
+      end
+    end
+
+    test "non-streaming JSON tool_use block missing input field emits unreadable :missing_bytes intent" do
+      body =
+        ~s({"id":"msg_missing","type":"message","role":"assistant","model":"claude-x","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_missing","name":"Bash"}]})
+
+      result = run(body)
+      assert [intent] = result.intents
+      assert intent.call_id == "toolu_missing"
+      assert intent.tool_args_readable == false
+      assert intent.tool_args_unreadable_reason == :missing_bytes
+
+      denied = run(body, verdicts: %{"toolu_missing" => :deny})
+      refute denied.out =~ ~s("type":"tool_use")
+      assert denied.out =~ "denied toolu_missing"
+    end
+
+    test "streaming tool_use blocks with unreadable deltas still emit intents and never pass through unevaluated" do
+      depth_129 = String.duplicate(~s({"a":), 128) <> "{}" <> String.duplicate("}", 128)
+
+      cases = [
+        {"malformed", ~s({"cmd": "unterminated), :malformed_json},
+        {"dup_key", ~s({"cmd":"ls","cmd":"rm -rf /"}), :duplicate_key},
+        {"depth_129", depth_129, :max_depth_exceeded},
+        {"exp_1001", ~s({"n":1e1001}), :number_out_of_bounds},
+        {"lone_surrogate", ~s({"a":"\\uD800"}), :invalid_utf8_or_surrogate}
+      ]
+
+      for {tag, partial, expected_reason} <- cases do
+        escaped_partial = JSON.encode!(partial)
+
+        stream =
+          @message_start <>
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_s_#{tag}\",\"name\":\"Bash\",\"input\":{}}}\n\n" <>
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":#{escaped_partial}}}\n\n" <>
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" <>
+            @message_delta <>
+            @message_stop
+
+        result = run(stream, verdicts: %{"toolu_s_#{tag}" => :deny})
+        assert [intent] = result.intents, "expected streaming intent for #{tag}"
+        assert intent.tool_args_readable == false
+        assert intent.tool_args_unreadable_reason == expected_reason
+        assert intent.raw_json == partial
+        refute result.out =~ "input_json_delta"
+        assert result.out =~ "<<DENIAL toolu_s_#{tag}>>"
+      end
+    end
+  end
 end

@@ -176,14 +176,14 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
     assert {:ok, "the prompt"} = Store.get_blob(Repo, Ref.bytes("the prompt"))
   end
 
-  test "preserves exact raw provider wire bytes as ToolCall content attachment", %{info: info} do
+  test "preserves exact raw wire bytes and decoded r5e.args-decode/v1 envelope with honest inputRefs",
+       %{info: info} do
     raw_wire = ~s({  "temperature" : 0.70 ,  "path" : "README.md"  })
 
     {:ok, read_intent} =
       ToolUseIntent.new(%{
         call_id: "call-raw-wire",
         tool_name: "Read",
-        tool_args: JSON.decode!(raw_wire),
         raw_json: raw_wire,
         provider_event_span: %{start_byte_offset: 0, end_byte_offset: 100, event_indices: [0]}
       })
@@ -192,10 +192,116 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
              AttestationEmitter.emit_call_attestation(call_state([{read_intent, {:allow}}]))
 
     [_model_call, tool_call, _response] = stream_records(info)
+    body = tool_call.evidence["body"]
+    details = body["details"]
 
-    assert tool_call.evidence["body"]["contentRef"] == Ref.bytes(raw_wire)
-    assert tool_call.evidence["body"]["size"] == byte_size(raw_wire)
-    assert {:ok, ^raw_wire} = Store.get_blob(Repo, Ref.bytes(raw_wire))
+    raw_ref = Ref.bytes(raw_wire)
+    decoded_ref = Ref.bytes(read_intent.decoded_canonical_bytes)
+
+    assert body["contentRef"] == raw_ref
+    assert body["size"] == byte_size(raw_wire)
+    assert details["argsDecodeProfile"] == "r5e.args-decode/v1"
+    assert details["argsReadable"] == true
+    assert details["argsInlined"] == true
+    assert details["decodedArgsRef"] == decoded_ref
+    refute Map.has_key?(details, "argsUnreadableReason")
+
+    assert body["policy"]["inputRefs"] == [raw_ref, decoded_ref]
+    assert {:ok, ^raw_wire} = Store.get_blob(Repo, raw_ref)
+    assert {:ok, decoded_blob} = Store.get_blob(Repo, decoded_ref)
+    assert decoded_blob == read_intent.decoded_canonical_bytes
+  end
+
+  test "above inline threshold: records decodedArgsRef in details without overstating policy.inputRefs",
+       %{info: info} do
+    raw_wire = ~s({"path":"README.md","note":"#{String.duplicate("a", 128)}"})
+
+    {:ok, intent} =
+      ToolUseIntent.new(%{
+        call_id: "call-above-threshold",
+        tool_name: "Read",
+        raw_json: raw_wire,
+        provider_event_span: %{start_byte_offset: 0, end_byte_offset: 200, event_indices: [0]}
+      })
+
+    assert {:ok, _call_ref} =
+             AttestationEmitter.emit_call_attestation(
+               call_state([{intent, {:allow}}], %{args_inline_threshold_bytes: 32})
+             )
+
+    [_model_call, tool_call, _response] = stream_records(info)
+    body = tool_call.evidence["body"]
+    details = body["details"]
+
+    raw_ref = Ref.bytes(raw_wire)
+    decoded_ref = Ref.bytes(intent.decoded_canonical_bytes)
+
+    assert details["argsReadable"] == true
+    assert details["argsInlined"] == false
+    assert details["decodedArgsRef"] == decoded_ref
+    # Decoded args were NOT supplied to the evaluator, so inputRefs MUST NOT claim decodedArgsRef!
+    assert body["policy"]["inputRefs"] == [raw_ref]
+  end
+
+  test "unreadable tool args and errored-forbid withholding record full provenance details", %{
+    info: info
+  } do
+    dup_wire = ~s({"cmd":"ls","cmd":"rm -rf /"})
+
+    {:ok, unreadable_intent} =
+      ToolUseIntent.new(%{
+        call_id: "call-dup",
+        tool_name: "Bash",
+        raw_json: dup_wire,
+        provider_event_span: %{start_byte_offset: 0, end_byte_offset: 50, event_indices: [0]}
+      })
+
+    {:ok, errored_forbid_intent} =
+      ToolUseIntent.new(%{
+        call_id: "call-err-forbid",
+        tool_name: "Read",
+        raw_json: ~s({"path":"README.md"}),
+        provider_event_span: %{start_byte_offset: 50, end_byte_offset: 100, event_indices: [1]}
+      })
+
+    errored_denial = %{
+      rule_id: "gateway.errored_forbid_policy",
+      reason: "Withheld tool call because forbid policy evaluation errored (policy1).",
+      suggested_alternative: nil,
+      cedar_decision: :allow,
+      gateway_disposition: :deny,
+      errored_forbid_policies: ["policy1"]
+    }
+
+    assert {:ok, _call_ref} =
+             AttestationEmitter.emit_call_attestation(
+               call_state([
+                 {unreadable_intent,
+                  {:deny,
+                   %{
+                     rule_id: "default_deny_unreadable_args",
+                     reason: unreadable_intent.tool_args_unreadable_explanation,
+                     suggested_alternative: nil
+                   }}},
+                 {errored_forbid_intent, {:deny, errored_denial}}
+               ])
+             )
+
+    [_model_call, tc_unreadable, tc_errored, _response] = stream_records(info)
+
+    assert tc_unreadable.evidence["body"]["contentRef"] == Ref.bytes(dup_wire)
+    assert tc_unreadable.evidence["body"]["policy"]["inputRefs"] == [Ref.bytes(dup_wire)]
+    assert tc_unreadable.evidence["body"]["details"]["argsReadable"] == false
+    assert tc_unreadable.evidence["body"]["details"]["argsUnreadableReason"] == "duplicate_key"
+    assert tc_unreadable.evidence["body"]["details"]["argsInlined"] == false
+    refute Map.has_key?(tc_unreadable.evidence["body"]["details"], "decodedArgsRef")
+    assert {:ok, ^dup_wire} = Store.get_blob(Repo, Ref.bytes(dup_wire))
+
+    assert tc_errored.evidence["body"]["policy"]["outcome"] == "deny"
+    assert tc_errored.evidence["body"]["result"]["outcome"] == "denied"
+    assert tc_errored.evidence["body"]["details"]["cedarDecision"] == "allow"
+    assert tc_errored.evidence["body"]["details"]["cedarErroredForbidPolicies"] == "policy1"
+    assert tc_errored.evidence["body"]["details"]["gatewayDisposition"] == "deny"
   end
 
   test "details are flat named scalars: nested maps become dotted names", %{info: info} do
@@ -488,7 +594,9 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
     ]
 
     blobs = for ref <- blob_refs, do: {elem(Store.get_blob(Repo, ref), 1), nil}
-    args_ref = Enum.at(entries, 1).evidence["body"]["contentRef"]
+    tool_body = Enum.at(entries, 1).evidence["body"]
+    args_ref = tool_body["contentRef"]
+    decoded_ref = tool_body["details"]["decodedArgsRef"]
 
     {:ok, bundle} =
       Export.build(
@@ -496,7 +604,10 @@ defmodule Recurse.Gateway.Provenance.CallEvidenceTest do
         blobs: blobs,
         keys: [%{key_id: signer.key_id, algorithm: "es256", public_key: signer.public_key}],
         seals: [seal.ref],
-        omissions: [%{ref: args_ref, reason: "unavailable"}]
+        omissions: [
+          %{ref: args_ref, reason: "unavailable"},
+          %{ref: decoded_ref, reason: "unavailable"}
+        ]
       )
 
     report =

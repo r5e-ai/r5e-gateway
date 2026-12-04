@@ -5,7 +5,9 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate.DecisionCache do
 
   ## Cache shape
 
-    * **Key**: `{principal_id, tool_name, tool_args_hash, cedar_bundle_hash}`
+    * **Key**: `{tenant, model, session_id, principal_groups, principal_id,
+      tool_name, args_readable, args_unreadable_reason, args_inlined,
+      args_fingerprint, cedar_bundle_hash, deny_on_any_policy_error, tool_schema}`
     * **Value**: the `evaluate/2` return value — `{:allow}` |
       `{:deny, %{...}}` | `{:error, atom()}`
 
@@ -51,11 +53,15 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate.DecisionCache do
   use GenServer
 
   @typedoc """
-  Cache key. Matches the `:ets` lookup tuple shape.
+  Cache key. Matches the `:ets` lookup tuple shape built by
+  `CedarToolUseGate.cache_key/3`.
   """
   @type key ::
-          {principal_id :: String.t(), tool_name :: String.t(), tool_args_hash :: binary(),
-           cedar_bundle_hash :: binary()}
+          {tenant :: String.t(), model :: String.t(), session_id :: String.t(),
+           principal_groups :: [String.t()], principal_id :: String.t(), tool_name :: String.t(),
+           args_readable :: boolean(), args_unreadable_reason :: atom() | nil,
+           args_inlined :: boolean(), args_fingerprint :: binary(), cedar_bundle_hash :: binary(),
+           deny_on_any_policy_error :: boolean(), tool_schema :: map() | nil}
 
   @typedoc """
   Cached value — opaque to the cache; the gate consumes its own union.

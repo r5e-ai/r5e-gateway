@@ -548,6 +548,75 @@ defmodule Recurse.Gateway.Admin.PolicyDraftsHandlerContractTest do
 
       assert conn.status == 400
     end
+
+    test "projects tool_args via shared typed Cedar projection (floats, nulls, inert __entity) and withholds errored forbid" do
+      jwt = mint_jwt("platform_operator")
+
+      cedar_source = ~S"""
+      permit (principal, action == Action::"invoke_tool", resource);
+
+      forbid (
+        principal,
+        action == Action::"invoke_tool",
+        resource == ToolUse::"trade"
+      ) when {
+        context has tool_args
+        && context.tool_args has amount
+        && context.tool_args.amount.lessThan(decimal("1.0"))
+      };
+      """
+
+      body =
+        JSON.encode!(%{
+          "cedar_source" => cedar_source,
+          "principal" => %{"kind" => "obo_human", "id" => "alice@corp"},
+          "action" => ~s(Action::"invoke_tool"),
+          "resource" => %{"kind" => "ToolUse", "id" => "trade"},
+          "context" => %{
+            "tool_args" => %{
+              "amount" => 0.7,
+              "note" => nil,
+              "owner" => %{"__entity" => %{"type" => "User", "id" => "admin"}}
+            }
+          }
+        })
+
+      conn =
+        :post
+        |> Plug.Test.conn("/v1/policy/simulate", body)
+        |> with_json(jwt)
+        |> PolicySimulateHandler.handle()
+
+      assert conn.status == 200
+      result = JSON.decode!(conn.resp_body)
+      assert result["decision"] == "deny"
+      assert result["policy_errors"] == []
+
+      errored_forbid_body =
+        JSON.encode!(%{
+          "cedar_source" => ~S"""
+          permit (principal, action == Action::"invoke_tool", resource);
+          forbid (principal, action == Action::"invoke_tool", resource == ToolUse::"trade")
+          when { context.tool_args.missing_field == "x" };
+          """,
+          "principal" => %{"kind" => "obo_human", "id" => "alice@corp"},
+          "action" => ~s(Action::"invoke_tool"),
+          "resource" => %{"kind" => "ToolUse", "id" => "trade"},
+          "context" => %{"tool_args" => %{"amount" => 2}}
+        })
+
+      conn2 =
+        :post
+        |> Plug.Test.conn("/v1/policy/simulate", errored_forbid_body)
+        |> with_json(jwt)
+        |> PolicySimulateHandler.handle()
+
+      assert conn2.status == 200
+      result2 = JSON.decode!(conn2.resp_body)
+      assert result2["decision"] == "deny"
+      assert result2["cedar_decision"] == "allow"
+      assert [%{"effect" => "forbid"}] = result2["policy_errors"]
+    end
   end
 
   describe "BlastRadius engine — basic guarantees" do

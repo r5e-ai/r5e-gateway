@@ -15,16 +15,19 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
 
     1. Builds a Cedar context from the intent + per-call gate context
        (principal, model, tenant, session id, prompt hash, etc.). Per
-       R-004, `tool_args` is inlined as JSON when under the
-       configured size threshold; otherwise only `tool_args_hash`
-       is exposed and policies must rely on hash allowlists.
-    2. Looks up the cached decision (key:
-       `{principal_id, tool_name, tool_args_hash, cedar_bundle_hash}`)
-       to skip the Cedar NIF on parallel/repeat tool calls.
+       R-004, `tool_args` is projected via `Recurse.Shared.CedarArgsProjection`
+       and supplied through typed Rust constructors (`typed_context_fields`)
+       when readable and under the configured size threshold; otherwise only
+       fingerprints and readability metadata are exposed.
+    2. Looks up the cached decision using `cache_key/3`
+       (`{tenant, model, session_id, principal_groups, principal_id, tool_name,
+       args_readable, args_unreadable_reason, args_inlined, args_fingerprint,
+       cedar_bundle_hash, deny_on_any_policy_error, tool_schema}`) to skip the
+       Cedar NIF on identical repeat tool calls without cross-scoping leakage.
     3. On miss: invokes the Cedar Rustler NIF
        (`Recurse.Cedar.evaluate_with_entities/3`) against the
-       call-start bundle snapshot.
-    4. Returns `{:allow}`, `{:deny, %{rule_id, reason, suggested_alternative}}`,
+       call-start bundle snapshot and inspects per-policy evaluation errors.
+    4. Returns `{:allow}`, `{:deny, %{rule_id, reason, suggested_alternative, ...}}`,
        or `{:error, reason_atom}` per the contract.
 
   ## Bundle-snapshot semantic (T041)
@@ -91,7 +94,9 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
   alias Recurse.Gateway.LlmProxy.CedarToolUseGate.DecisionCache
   alias Recurse.Gateway.LlmProxy.TokenEstimator
   alias Recurse.Gateway.PolicyBundleRef
+  alias Recurse.Shared.CedarArgsProjection
   alias Recurse.Shared.LlmProxy.ToolUseIntent
+  alias Recurse.Shared.ToolArgsDecode
 
   require Logger
 
@@ -140,6 +145,8 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
           optional(:upstream_route_id) => String.t(),
           optional(:upstream_zdr_pinned) => boolean(),
           optional(:args_inline_threshold_bytes) => pos_integer(),
+          optional(:deny_on_any_policy_error) => boolean(),
+          optional(:tool_schema) => map() | nil,
           optional(:cache) => keyword()
         }
 
@@ -151,9 +158,21 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
         }
 
   @type deny_reason :: %{
-          rule_id: String.t(),
-          reason: String.t(),
-          suggested_alternative: String.t() | nil
+          required(:rule_id) => String.t(),
+          required(:reason) => String.t(),
+          required(:suggested_alternative) => String.t() | nil,
+          optional(:cedar_decision) => :allow | :deny,
+          optional(:gateway_disposition) => :deny,
+          optional(:errored_forbid_policies) => [String.t()],
+          optional(:errored_permit_policies) => [String.t()],
+          optional(:policy_errors) => [Cedar.policy_error()]
+        }
+
+  @type eval_meta :: %{
+          source: :cache | :live | :pre_cedar,
+          cached: boolean(),
+          args_inlined: boolean(),
+          args_readable: boolean()
         }
 
   @type decision :: {:allow} | {:deny, deny_reason()} | {:error, atom()}
@@ -177,25 +196,135 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
   per Constitution Principle III — the proxy must close the call.
   """
   @spec evaluate(ToolUseIntent.t(), gate_context()) :: decision()
-  def evaluate(%ToolUseIntent{} = intent, %{bundle: %PolicyBundleRef{} = bundle} = context) do
+  def evaluate(intent, context) do
+    {decision, _meta} = evaluate_with_meta(intent, context)
+    decision
+  end
+
+  @doc """
+  Evaluate a single `ToolUseIntent` and return `{decision, meta}` where `meta`
+  explicitly distinguishes cached reuse (`source: :cache, cached: true`) from a
+  live Cedar evaluation (`source: :live, cached: false`) or pre-Cedar rejection
+  (`source: :pre_cedar, cached: false`).
+  """
+  @spec evaluate_with_meta(ToolUseIntent.t(), gate_context()) :: {decision(), eval_meta()}
+  def evaluate_with_meta(%ToolUseIntent{} = intent, %{bundle: %PolicyBundleRef{} = bundle} = ctx) do
+    args_inlined = args_inlined?(intent, ctx)
+    args_readable = intent.tool_args_readable == true
+
     if valid_tool_name?(intent.tool_name) do
-      evaluate_cached(intent, context, bundle)
+      {decision, source} = evaluate_cached(intent, ctx, bundle)
+      emit_evaluation_telemetry(intent, decision, source, args_inlined)
+
+      {decision,
+       %{
+         source: source,
+         cached: source == :cache,
+         args_inlined: args_inlined,
+         args_readable: args_readable
+       }}
     else
       Logger.info(fn ->
         "cedar_tool_use_gate: tool name outside the safe charset " <>
           "(#{describe_shape(intent.tool_name)}); denied without evaluation"
       end)
 
-      {:deny,
+      decision =
+        {:deny,
+         %{
+           rule_id: @invalid_tool_name_rule,
+           reason: "invalid_tool_name",
+           suggested_alternative: nil
+         }}
+
+      emit_evaluation_telemetry(intent, decision, :pre_cedar, args_inlined)
+
+      {decision,
        %{
-         rule_id: @invalid_tool_name_rule,
-         reason: "invalid_tool_name",
-         suggested_alternative: nil
+         source: :pre_cedar,
+         cached: false,
+         args_inlined: args_inlined,
+         args_readable: args_readable
        }}
     end
   end
 
-  def evaluate(_intent, _context), do: {:error, :no_bundle}
+  def evaluate_with_meta(_intent, _context) do
+    {{:error, :no_bundle},
+     %{source: :pre_cedar, cached: false, args_inlined: false, args_readable: false}}
+  end
+
+  @doc """
+  Build the hardened `DecisionCache` key for `{intent, context, bundle}`.
+
+  Includes tenant, model, session_id, sorted principal groups, principal id,
+  tool name, argument readability + unreadable reason, whether arguments were
+  inlined, the appropriate args fingerprint (`decoded_args_hash` when inlined
+  and readable, `raw_args_hash` otherwise), the Cedar bundle hash,
+  `deny_on_any_policy_error`, and any `tool_schema`.
+  """
+  @spec cache_key(ToolUseIntent.t(), gate_context(), PolicyBundleRef.t()) :: DecisionCache.key()
+  def cache_key(%ToolUseIntent{} = intent, %{} = context, %PolicyBundleRef{} = bundle) do
+    args_readable = intent.tool_args_readable == true
+    args_unreadable_reason = intent.tool_args_unreadable_reason
+    args_inlined = args_inlined?(intent, context)
+
+    args_fingerprint =
+      if args_inlined and args_readable and is_binary(intent.decoded_args_hash) do
+        intent.decoded_args_hash
+      else
+        intent.raw_args_hash || intent.tool_args_hash
+      end
+
+    {
+      context.tenant,
+      context.model,
+      context.session_id,
+      context.principal |> extract_groups() |> Enum.sort(),
+      context.principal.id,
+      intent.tool_name,
+      args_readable,
+      args_unreadable_reason,
+      args_inlined,
+      args_fingerprint,
+      bundle.canonical_hash,
+      Map.get(context, :deny_on_any_policy_error, false) == true,
+      Map.get(context, :tool_schema)
+    }
+  end
+
+  @doc """
+  Returns `true` when `intent`'s decoded arguments are inlined into Cedar
+  evaluation under `context`'s threshold.
+  """
+  @spec args_inlined?(ToolUseIntent.t(), map()) :: boolean()
+  def args_inlined?(%ToolUseIntent{} = intent, %{} = context) do
+    threshold =
+      Map.get(context, :args_inline_threshold_bytes, @default_args_inline_threshold_bytes)
+
+    should_inline_args?(intent, threshold)
+  end
+
+  @doc """
+  Returns `true` when `intent` is readable and its raw byte size does not exceed
+  `threshold`.
+  """
+  @spec should_inline_args?(ToolUseIntent.t(), pos_integer()) :: boolean()
+  def should_inline_args?(%ToolUseIntent{tool_args: :too_large}, _threshold), do: false
+
+  def should_inline_args?(
+        %ToolUseIntent{
+          tool_args_readable: true,
+          tool_args: args,
+          tool_args_size_bytes: size
+        },
+        threshold
+      )
+      when is_map(args) and is_integer(size) and is_integer(threshold) and threshold > 0 do
+    size <= threshold
+  end
+
+  def should_inline_args?(_intent, _threshold), do: false
 
   @doc """
   `true` when `name` matches `#{inspect(@tool_name_re)}` — the charset the
@@ -246,41 +375,82 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
 
   defp evaluate_cached(intent, context, bundle) do
     cache_opts = Map.get(context, :cache, [])
+    key = cache_key(intent, context, bundle)
 
-    cache_key =
-      {context.principal.id, intent.tool_name, intent.tool_args_hash, bundle.canonical_hash}
-
-    case DecisionCache.get(cache_key, cache_opts) do
+    case DecisionCache.get(key, cache_opts) do
       {:hit, value} ->
-        value
+        {value, :cache}
 
       :miss ->
-        decision = evaluate_uncached(intent, context, bundle)
-        # Errors are transient (NIF / encode failures); caching one would
-        # pin a fail-closed answer for the TTL after the cause is gone.
-        unless match?({:error, _}, decision),
-          do: DecisionCache.put(cache_key, decision, cache_opts)
+        {decision, cacheable?} = evaluate_uncached(intent, context, bundle)
 
-        decision
+        if cacheable? and not match?({:error, _}, decision) do
+          DecisionCache.put(key, decision, cache_opts)
+        end
+
+        {decision, :live}
     end
   end
+
+  defp emit_evaluation_telemetry(intent, decision, source, args_inlined) do
+    :telemetry.execute(
+      [:recurse, :llm_proxy, :cedar_gate, :evaluation],
+      %{count: 1},
+      %{
+        source: source,
+        cached: source == :cache,
+        decision: decision_tag(decision),
+        tool_name: intent.tool_name,
+        args_readable: intent.tool_args_readable == true,
+        args_inlined: args_inlined
+      }
+    )
+  end
+
+  defp decision_tag({:allow}), do: :allow
+  defp decision_tag({:deny, _}), do: :deny
+  defp decision_tag({:error, _}), do: :error
 
   @doc """
   Build the Cedar context map a Cedar policy sees as `context`. Extracted
   per Principle VII so `StreamingProxy` and `WebSocketBridge` share the
   same construction (and tests can introspect it without invoking
-  Cedar). Threshold logic + hash inlining live here.
+  Cedar). Threshold logic + projection metadata live here.
   """
   @spec build_cedar_context(ToolUseIntent.t(), gate_context()) :: map()
   def build_cedar_context(%ToolUseIntent{} = intent, %{} = context) do
-    threshold =
-      Map.get(context, :args_inline_threshold_bytes, @default_args_inline_threshold_bytes)
+    {base, typed_fields} = build_cedar_request_inputs(intent, context)
 
-    inline? = should_inline_args?(intent, threshold)
+    if Map.has_key?(typed_fields, "tool_args") do
+      Map.put(base, "tool_args", intent.tool_args)
+    else
+      base
+    end
+  end
+
+  defp build_cedar_request_inputs(%ToolUseIntent{} = intent, %{} = context) do
+    inline? = args_inlined?(intent, context)
+
+    {typed_fields, uncomparable_paths, null_paths} =
+      project_inlined_args(intent, context, inline?)
+
+    raw_hash = intent.raw_args_hash || intent.tool_args_hash
+
+    decoded_hash_hex =
+      if is_binary(intent.decoded_args_hash),
+        do: Base.encode16(intent.decoded_args_hash, case: :lower),
+        else: ""
 
     base = %{
       "tool_args_hash" => Base.encode16(intent.tool_args_hash, case: :lower),
+      "raw_args_hash" => Base.encode16(raw_hash, case: :lower),
+      "decoded_args_hash" => decoded_hash_hex,
       "tool_args_size_bytes" => intent.tool_args_size_bytes,
+      "tool_args_readable" => intent.tool_args_readable == true,
+      "tool_args_unreadable_reason" => unreadable_reason_string(intent),
+      "tool_args_inlined" => inline?,
+      "tool_args_uncomparable_paths" => uncomparable_paths,
+      "tool_args_null_paths" => null_paths,
       "model" => context.model,
       "tenant" => context.tenant,
       "session_id" => context.session_id,
@@ -299,12 +469,33 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
       "parallel_tool_call_index" => parallel_index_or(-1, context, intent)
     }
 
-    if inline? do
-      Map.put(base, "tool_args", intent.tool_args)
-    else
-      base
+    {base, typed_fields}
+  end
+
+  defp project_inlined_args(_intent, _context, false), do: {%{}, [], []}
+
+  defp project_inlined_args(%ToolUseIntent{decoded_envelope: %{} = env}, context, true) do
+    proj = CedarArgsProjection.project(env, tool_schema: Map.get(context, :tool_schema))
+    {%{"tool_args" => proj.typed_tool_args}, proj.uncomparable_paths, proj.null_paths}
+  end
+
+  defp project_inlined_args(%ToolUseIntent{tool_args: %{} = args}, context, true) do
+    case CedarArgsProjection.project_term(args, tool_schema: Map.get(context, :tool_schema)) do
+      {:ok, proj, _decoded} ->
+        {%{"tool_args" => proj.typed_tool_args}, proj.uncomparable_paths, proj.null_paths}
+
+      {:error, _reason, _explanation} ->
+        {%{}, [], []}
     end
   end
+
+  defp project_inlined_args(_intent, _context, true), do: {%{}, [], []}
+
+  defp unreadable_reason_string(%ToolUseIntent{tool_args_unreadable_reason: reason})
+       when is_atom(reason) and not is_nil(reason),
+       do: Atom.to_string(reason)
+
+  defp unreadable_reason_string(_intent), do: ""
 
   @doc """
   Capture the current Cedar bundle snapshot. Returns
@@ -341,6 +532,22 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
   end
 
   def resolve_args_inline_threshold(_), do: @default_args_inline_threshold_bytes
+
+  @doc """
+  Resolve the optional per-tenant `deny_on_any_policy_error` posture. Defaults
+  to `false` (errored `forbid` policies withhold; errored `permit` policies
+  surface diagnostics without overriding an allow). Tenants may opt into
+  strict denial on any policy error via
+  `LlmProviderConfig.metadata["deny_on_any_policy_error"] == true` or
+  `LlmProviderConfig.metadata["cedar_deny_on_any_policy_error"] == true`.
+  """
+  @spec resolve_deny_on_any_policy_error(map() | nil) :: boolean()
+  def resolve_deny_on_any_policy_error(metadata) when is_map(metadata) do
+    Map.get(metadata, "deny_on_any_policy_error") == true or
+      Map.get(metadata, "cedar_deny_on_any_policy_error") == true
+  end
+
+  def resolve_deny_on_any_policy_error(_), do: false
 
   @doc """
   Default args-inline threshold. Documented for tests + callers that
@@ -400,17 +607,18 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
   # ---------------------------------------------------------------------------
 
   defp evaluate_uncached(intent, context, bundle) do
-    cedar_context = build_cedar_context(intent, context)
+    {cedar_context, typed_fields} = build_cedar_request_inputs(intent, context)
     principal_uid = principal_uid(context.principal)
     resource_uid = ~s[ToolUse::"#{cedar_escape(intent.tool_name)}"]
     action_uid = ~s[Action::"invoke_tool"]
 
     with {:ok, request_json} <-
-           encode_request(principal_uid, action_uid, resource_uid, cedar_context),
+           encode_request(principal_uid, action_uid, resource_uid, cedar_context, typed_fields),
          {:ok, entities_json} <- encode_entities(context.principal, intent),
-         {:ok, %{decision: decision, matched_policies: matched}} <-
+         {:ok, %{decision: decision, matched_policies: matched} = eval_result} <-
            evaluate_bundle(bundle, request_json, entities_json) do
-      finalize_decision(decision, matched)
+      errors = Map.get(eval_result, :errors, [])
+      finalize_decision(decision, matched, errors, intent, context)
     else
       {:error, reason} ->
         Logger.warning(fn ->
@@ -418,7 +626,7 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
             "tool=#{inspect(intent.tool_name)} principal=#{inspect(context.principal.id)}"
         end)
 
-        {:error, :cedar_eval_error}
+        {{:error, :cedar_eval_error}, false}
     end
   end
 
@@ -432,15 +640,22 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
   end
 
   # Cedar request shape — mirrors Recurse.Cedar.evaluate_with_entities/3
-  # documented JSON.
-  defp encode_request(principal_uid, action_uid, resource_uid, context) do
-    {:ok,
-     JSON.encode!(%{
-       "principal" => principal_uid,
-       "action" => action_uid,
-       "resource" => resource_uid,
-       "context" => context
-     })}
+  # documented JSON. User `tool_args` is always sent in `typed_context_fields`
+  # and never parsed through `Context::from_json_value`.
+  defp encode_request(principal_uid, action_uid, resource_uid, context, typed_fields) do
+    payload = %{
+      "principal" => principal_uid,
+      "action" => action_uid,
+      "resource" => resource_uid,
+      "context" => context
+    }
+
+    payload =
+      if map_size(typed_fields) > 0,
+        do: Map.put(payload, "typed_context_fields", typed_fields),
+        else: payload
+
+    {:ok, JSON.encode!(payload)}
   rescue
     e -> {:error, {:request_encode_error, Exception.message(e)}}
   end
@@ -471,21 +686,122 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
     e -> {:error, {:entities_encode_error, Exception.message(e)}}
   end
 
-  defp finalize_decision(:allow, _matched), do: {:allow}
+  defp finalize_decision(:allow, _matched, [], _intent, _context), do: {{:allow}, true}
 
-  defp finalize_decision(:deny, matched) do
+  defp finalize_decision(:allow, _matched, errors, intent, context) when is_list(errors) do
+    {permit_errors, non_permit_errors} = Enum.split_with(errors, &(&1.effect == "permit"))
+
+    if non_permit_errors != [] do
+      forbid_ids =
+        non_permit_errors
+        |> Enum.map(& &1.policy_id)
+        |> Enum.uniq()
+        |> Enum.sort()
+
+      emit_policy_error_diagnostic(intent, :deny, forbid_ids, [], errors)
+
+      Logger.warning(fn ->
+        "cedar_tool_use_gate: withholding tool call due to errored forbid policy " <>
+          "tool=#{inspect(intent.tool_name)} errored_forbid_policies=#{inspect(forbid_ids)}"
+      end)
+
+      {{:deny,
+        %{
+          rule_id: "gateway.errored_forbid_policy",
+          reason:
+            "Withheld tool call because forbid policy evaluation errored " <>
+              "(#{Enum.join(forbid_ids, ", ")}); Cedar returned allow, gateway disposition is deny.",
+          suggested_alternative: nil,
+          cedar_decision: :allow,
+          gateway_disposition: :deny,
+          errored_forbid_policies: forbid_ids,
+          policy_errors: errors
+        }}, true}
+    else
+      handle_permit_only_errors(permit_errors, errors, intent, context)
+    end
+  end
+
+  defp finalize_decision(:deny, matched, errors, intent, _context) do
+    fallback_rule =
+      if intent.tool_args_readable == false, do: "default_deny_unreadable_args", else: "unknown"
+
     rule_id =
       matched
       |> Enum.reject(&(&1 in [:cedar_error, "cedar_error"]))
       |> Enum.find(&is_binary/1)
-      |> Kernel.||("unknown")
+      |> Kernel.||(fallback_rule)
 
-    {:deny,
-     %{
-       rule_id: rule_id,
-       reason: "denied_by_cedar_policy",
-       suggested_alternative: nil
-     }}
+    deny_reason =
+      if intent.tool_args_readable == false do
+        intent.tool_args_unreadable_explanation ||
+          ToolArgsDecode.explain(intent.tool_args_unreadable_reason || :malformed_json)
+      else
+        "denied_by_cedar_policy"
+      end
+
+    {{:deny,
+      %{
+        rule_id: rule_id,
+        reason: deny_reason,
+        suggested_alternative: nil,
+        cedar_decision: :deny,
+        gateway_disposition: :deny,
+        policy_errors: errors
+      }}, true}
+  end
+
+  defp handle_permit_only_errors(permit_errors, errors, intent, context) do
+    permit_ids =
+      permit_errors
+      |> Enum.map(& &1.policy_id)
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    deny_on_any? = Map.get(context, :deny_on_any_policy_error, false) == true
+    disposition = if deny_on_any?, do: :deny, else: :allow
+
+    emit_policy_error_diagnostic(intent, disposition, [], permit_ids, errors)
+
+    Logger.warning(fn ->
+      "cedar_tool_use_gate: permit policy evaluation reported errors " <>
+        "tool=#{inspect(intent.tool_name)} errored_permit_policies=#{inspect(permit_ids)} " <>
+        "disposition=#{disposition}"
+    end)
+
+    if deny_on_any? do
+      {{:deny,
+        %{
+          rule_id: "gateway.policy_evaluation_error",
+          reason:
+            "Withheld tool call because policy evaluation reported errors " <>
+              "(#{Enum.join(permit_ids, ", ")}) and deny_on_any_policy_error is enabled.",
+          suggested_alternative: nil,
+          cedar_decision: :allow,
+          gateway_disposition: :deny,
+          errored_permit_policies: permit_ids,
+          policy_errors: errors
+        }}, true}
+    else
+      # Do not cache an allow with permit diagnostics so every repeat call still
+      # surfaces the policy error telemetry diagnostic.
+      {{:allow}, false}
+    end
+  end
+
+  defp emit_policy_error_diagnostic(intent, disposition, forbid_ids, permit_ids, errors) do
+    :telemetry.execute(
+      [:recurse, :llm_proxy, :cedar_gate, :policy_error_diagnostic],
+      %{count: length(errors)},
+      %{
+        tool_name: intent.tool_name,
+        cedar_decision: :allow,
+        gateway_disposition: disposition,
+        errored_forbid_policies: forbid_ids,
+        errored_permit_policies: permit_ids,
+        errors: errors
+      }
+    )
   end
 
   # ---------------------------------------------------------------------------
@@ -505,15 +821,6 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate do
     do: Enum.map(groups, &to_string/1)
 
   defp extract_groups(_), do: []
-
-  # `:too_large` sentinel intents NEVER inline (regardless of threshold).
-  defp should_inline_args?(%ToolUseIntent{tool_args: :too_large}, _threshold), do: false
-
-  defp should_inline_args?(%ToolUseIntent{tool_args_size_bytes: size}, threshold)
-       when is_integer(size),
-       do: size <= threshold
-
-  defp should_inline_args?(_intent, _threshold), do: false
 
   # Per-intent override beats per-context default when both present.
   defp parallel_index_or(default, context, intent) do

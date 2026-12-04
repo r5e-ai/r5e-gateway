@@ -124,6 +124,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
   alias Recurse.Shared.LlmProxy.Parsers.Parser
   alias Recurse.Shared.LlmProxy.Parsers.Shared
   alias Recurse.Shared.LlmProxy.ToolUseIntent
+  alias Recurse.Shared.ToolArgsDecode
 
   require Logger
 
@@ -447,16 +448,14 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
       true ->
         body = state.json_body <> chunk
 
-        case Shared.json_buffer_new()
-             |> Shared.json_buffer_push(body)
-             |> Shared.json_buffer_try_decode() do
-          {:ok, message} when is_map(message) ->
-            handle_json_message(%{state | json_body: body}, message)
+        case ToolArgsDecode.parse_anthropic_json_message(body) do
+          {:ok, message, raw_tool_inputs} when is_map(message) ->
+            handle_json_message(%{state | json_body: body}, message, raw_tool_inputs)
 
-          {:partial, _} ->
+          :partial ->
             {%{state | json_body: body}, [], []}
 
-          _ ->
+          :error ->
             state = record_unhandled(state, "stream:unparsed", %{})
             {%{state | mode: :passthrough, json_body: ""}, [], forward_if_nonempty(body)}
         end
@@ -768,10 +767,22 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
     call_id = string_or_nil(Map.get(content_block, "id"))
     tool_name = string_or_nil(Map.get(content_block, "name"))
 
-    initial_input =
-      case Map.get(content_block, "input") do
-        input when is_map(input) and map_size(input) > 0 -> JSON.encode!(input)
-        _ -> ""
+    {initial_input, initial_empty_object?} =
+      case Map.fetch(content_block, "input") do
+        {:ok, input} when is_map(input) and map_size(input) == 0 ->
+          {"", true}
+
+        {:ok, input} when is_map(input) ->
+          {JSON.encode!(input), false}
+
+        {:ok, nil} ->
+          {"", false}
+
+        {:ok, other} ->
+          {JSON.encode!(other), false}
+
+        :error ->
+          {"", false}
       end
 
     block = %{
@@ -780,6 +791,8 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
       call_id: call_id,
       tool_name: tool_name,
       json_buffer: Shared.json_buffer_new() |> Shared.json_buffer_push(initial_input),
+      initial_empty_object?: initial_empty_object?,
+      saw_input_delta?: false,
       frames: [raw],
       verdict: :pending,
       registration_index: state.tool_use_opened,
@@ -809,6 +822,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
     block = %{
       block
       | json_buffer: buffer,
+        saw_input_delta?: true,
         frames: [raw | block.frames],
         event_indices: [state.event_index - 1 | block.event_indices]
     }
@@ -866,27 +880,31 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
   defp build_intent(state, block) do
     raw = Shared.json_buffer_raw(block.json_buffer)
 
-    {tool_args, raw_json} =
-      case Shared.json_buffer_try_decode(block.json_buffer) do
-        {:ok, args} when is_map(args) -> {args, raw}
-        _ when raw == "" -> {%{}, nil}
-        _ -> {:too_large, raw}
+    effective_raw =
+      cond do
+        raw != "" ->
+          raw
+
+        Map.get(block, :initial_empty_object?, false) and
+            not Map.get(block, :saw_input_delta?, false) ->
+          "{}"
+
+        true ->
+          ""
       end
 
-    input =
-      %{
-        call_id: block.call_id,
-        tool_name: block.tool_name,
-        tool_args: tool_args,
-        parallel_index: resolve_parallel_index(block, state),
-        provider_event_span: %{
-          start_byte_offset: block.start_byte_offset,
-          end_byte_offset: state.byte_offset,
-          event_indices: Enum.reverse(block.event_indices),
-          block_index: block.index
-        }
+    input = %{
+      call_id: block.call_id,
+      tool_name: block.tool_name,
+      raw_json: effective_raw,
+      parallel_index: resolve_parallel_index(block, state),
+      provider_event_span: %{
+        start_byte_offset: block.start_byte_offset,
+        end_byte_offset: state.byte_offset,
+        event_indices: Enum.reverse(block.event_indices),
+        block_index: block.index
       }
-      |> then(fn m -> if raw_json, do: Map.put(m, :raw_json, raw_json), else: m end)
+    }
 
     case ToolUseIntent.new(input) do
       {:ok, intent} -> {:ok, intent}
@@ -1029,7 +1047,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
   # JSON (non-streaming) mode
   # ---------------------------------------------------------------------------
 
-  defp handle_json_message(state, %{"type" => "message"} = message) do
+  defp handle_json_message(state, %{"type" => "message"} = message, raw_tool_inputs) do
     content = List.wrap(Map.get(message, "content"))
 
     summary =
@@ -1054,7 +1072,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
       content
       |> Enum.with_index()
       |> Enum.reduce({state, []}, fn {block, index}, {st, acc} ->
-        classify_json_block(st, block, index, tool_use_count, acc)
+        classify_json_block(st, block, index, tool_use_count, raw_tool_inputs, acc)
       end)
 
     if intents == [] do
@@ -1066,7 +1084,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
     end
   end
 
-  defp handle_json_message(state, %{"type" => type} = body) do
+  defp handle_json_message(state, %{"type" => type} = body, _raw_tool_inputs) do
     # `{"type":"error",...}` (HTTP 4xx/5xx) or anything else: one
     # recognised-or-not top-level object, forwarded as is.
     state = %{state | events_total: 1, event_index: 1}
@@ -1090,7 +1108,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
      [{:forward, state.json_body}]}
   end
 
-  defp handle_json_message(state, body) do
+  defp handle_json_message(state, body, _raw_tool_inputs) do
     state = %{state | events_total: 1, event_index: 1}
     state = record_unhandled(state, "event:untyped_object", body)
 
@@ -1103,19 +1121,24 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
          %{"type" => @client_tool_block} = block,
          index,
          tool_use_count,
+         raw_tool_inputs,
          acc
        ) do
     call_id = string_or_nil(Map.get(block, "id"))
     tool_name = string_or_nil(Map.get(block, "name"))
-    input = Map.get(block, "input")
-    args = if is_map(input), do: input, else: %{}
+
+    raw_input =
+      case Map.get(raw_tool_inputs, index, :missing) do
+        {:present, slice} when is_binary(slice) -> slice
+        :missing -> ""
+      end
 
     parallel_index = if tool_use_count > 1, do: state.tool_use_opened, else: nil
 
     intent_input = %{
       call_id: call_id,
       tool_name: tool_name,
-      tool_args: args,
+      raw_json: raw_input,
       parallel_index: parallel_index,
       provider_event_span: %{
         start_byte_offset: 0,
@@ -1156,7 +1179,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
     end
   end
 
-  defp classify_json_block(state, %{"type" => type} = block, index, _count, acc)
+  defp classify_json_block(state, %{"type" => type} = block, index, _count, _raw_inputs, acc)
        when is_binary(type) do
     state =
       cond do
@@ -1180,7 +1203,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
     {state, acc}
   end
 
-  defp classify_json_block(state, _block, _index, _count, acc),
+  defp classify_json_block(state, _block, _index, _count, _raw_inputs, acc),
     do: {record_unhandled(state, "block:untyped", %{}), acc}
 
   # Rewrite the decoded message: denied tool_use blocks become text
@@ -1212,7 +1235,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.AnthropicMessages do
         do: Map.put(message, "stop_reason", "end_turn"),
         else: message
 
-    JSON.encode!(message)
+    ToolArgsDecode.encode_message_with_raw_slices(message)
   end
 
   # ---------------------------------------------------------------------------

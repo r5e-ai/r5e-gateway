@@ -84,9 +84,7 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGatePropertyTest do
 
   defp start_isolated_cache!(test_name) do
     name =
-      String.to_atom(
-        "Recurse.GW.PropCache.#{test_name}.#{System.unique_integer([:positive])}"
-      )
+      String.to_atom("Recurse.GW.PropCache.#{test_name}.#{System.unique_integer([:positive])}")
 
     table_name = DecisionCache.default_table_name(name)
     {:ok, _pid} = DecisionCache.start_link(name: name, table_name: table_name)
@@ -120,14 +118,16 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGatePropertyTest do
       bundle = bundle_ref_for(@forbid_shell_bundle)
       cache = start_isolated_cache!("pt001-determinism")
 
-      check all tool_name <- member_of(["shell", "search", "memory_lookup", "calc"]),
-                args <-
-                  fixed_map(%{
-                    "command" => string(:alphanumeric, max_length: 20)
-                  }),
-                principal_id <-
-                  member_of(["alice", "bob", "carol", "dave"]),
-                max_runs: 200 do
+      check all(
+              tool_name <- member_of(["shell", "search", "memory_lookup", "calc"]),
+              args <-
+                fixed_map(%{
+                  "command" => string(:alphanumeric, max_length: 20)
+                }),
+              principal_id <-
+                member_of(["alice", "bob", "carol", "dave"]),
+              max_runs: 200
+            ) do
         intent = build_intent(tool_name, args)
         ctx = gate_context(bundle, principal_id, cache)
 
@@ -150,11 +150,14 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGatePropertyTest do
       bundle = bundle_ref_for(@permissive_bundle)
       cache = start_isolated_cache!("pt001-permissive")
 
-      check all tool_name <- string(:alphanumeric, min_length: 1, max_length: 30),
-                args_keys <- list_of(string(:alphanumeric, min_length: 1, max_length: 10), max_length: 5),
-                args_values <- list_of(string(:alphanumeric, max_length: 20), max_length: 5),
-                principal_id <- string(:alphanumeric, min_length: 1, max_length: 30),
-                max_runs: 100 do
+      check all(
+              tool_name <- string(:alphanumeric, min_length: 1, max_length: 30),
+              args_keys <-
+                list_of(string(:alphanumeric, min_length: 1, max_length: 10), max_length: 5),
+              args_values <- list_of(string(:alphanumeric, max_length: 20), max_length: 5),
+              principal_id <- string(:alphanumeric, min_length: 1, max_length: 30),
+              max_runs: 100
+            ) do
         # Build a map from the two lists; use min-length to pair them.
         n = min(length(args_keys), length(args_values))
 
@@ -176,15 +179,15 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGatePropertyTest do
     property "cache-hit decision matches cache-miss decision for identical inputs" do
       bundle = bundle_ref_for(@forbid_shell_bundle)
 
-      check all tool_name <- member_of(["shell", "search", "memory_lookup"]),
-                principal_id <- member_of(["alice", "bob", "carol"]),
-                max_runs: 100 do
+      check all(
+              tool_name <- member_of(["shell", "search", "memory_lookup"]),
+              principal_id <- member_of(["alice", "bob", "carol"]),
+              max_runs: 100
+            ) do
         # Use a fresh cache per check-iteration so the first call is
         # always a miss and the second is always a hit.
         cache =
-          start_isolated_cache!(
-            "pt002-fresh-#{System.unique_integer([:positive])}"
-          )
+          start_isolated_cache!("pt002-fresh-#{System.unique_integer([:positive])}")
 
         intent = build_intent(tool_name, %{"x" => "y"})
         ctx = gate_context(bundle, principal_id, cache)
@@ -207,9 +210,11 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGatePropertyTest do
       bundle = bundle_ref_for(@forbid_shell_bundle)
       cache = start_isolated_cache!("pt002-independent")
 
-      check all p1 <- member_of(["alice", "bob"]),
-                p2 <- member_of(["carol", "dave"]),
-                max_runs: 50 do
+      check all(
+              p1 <- member_of(["alice", "bob"]),
+              p2 <- member_of(["carol", "dave"]),
+              max_runs: 50
+            ) do
         intent_shell = build_intent("shell", %{"x" => "y"})
         intent_search = build_intent("search", %{"x" => "y"})
 
@@ -225,8 +230,7 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGatePropertyTest do
   end
 
   defp wait_for_cache(cache, ctx, intent, bundle, attempts) when attempts > 0 do
-    key =
-      {ctx.principal.id, intent.tool_name, intent.tool_args_hash, bundle.canonical_hash}
+    key = CedarToolUseGate.cache_key(intent, ctx, bundle)
 
     case DecisionCache.get(key, cache) do
       {:hit, _} ->

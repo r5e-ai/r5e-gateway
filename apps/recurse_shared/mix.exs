@@ -35,6 +35,10 @@ defmodule RecurseShared.MixProject do
 
   defp deps do
     [
+      # Sole canonical JSON encoder (SETTLED 5.18 / KS-2) shared with
+      # `recurse_provenance` and the independent verifier.
+      {:recurse_verify,
+       path: System.get_env("R5E_CORE_VERIFIER_PATH", "../../vendor/recurse_verify")},
       # NIF bridge for Cedar (FR-039) + SPIFFE (D7).
       {:rustler, "~> 0.38"},
       # JWT / DSSE signing.

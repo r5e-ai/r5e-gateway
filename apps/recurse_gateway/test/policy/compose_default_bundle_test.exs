@@ -114,6 +114,42 @@ defmodule Recurse.Gateway.Policy.ComposeDefaultBundleTest do
       assert {:ok, %{decision: :allow}} =
                Recurse.Cedar.evaluate_with_entities(bundle, request, entities("Read"))
     end
+
+    test "unreadable tool_args default-deny under the starter/default bundle and are customer-overridable",
+         %{bundle: bundle} do
+      unreadable_ctx = %{
+        "tool_args_readable" => false,
+        "tool_args_unreadable_reason" => "duplicate_key",
+        "tool_args_inlined" => false
+      }
+
+      request = request_json("CustomOpaqueTool", unreadable_ctx)
+
+      assert {:ok, %{decision: :deny}} =
+               Recurse.Cedar.evaluate_with_entities(
+                 bundle,
+                 request,
+                 entities("CustomOpaqueTool")
+               )
+
+      overridden =
+        bundle <>
+          ~S"""
+
+          permit (
+            principal,
+            action == Action::"invoke_tool",
+            resource == ToolUse::"CustomOpaqueTool"
+          );
+          """
+
+      assert {:ok, %{decision: :allow}} =
+               Recurse.Cedar.evaluate_with_entities(
+                 overridden,
+                 request,
+                 entities("CustomOpaqueTool")
+               )
+    end
   end
 
   describe "audit plane (platform_roles.cedar role model)" do

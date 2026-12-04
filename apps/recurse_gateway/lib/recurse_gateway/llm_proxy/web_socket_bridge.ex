@@ -444,6 +444,12 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
       # The policy snapshot the gate actually evaluated for this call
       # (`:no_bundle` when none was loaded), for the evidence record.
       policy_bundle: state.cedar_bundle,
+      args_inline_threshold_bytes:
+        Map.get(
+          base,
+          :args_inline_threshold_bytes,
+          CedarToolUseGate.default_args_inline_threshold_bytes()
+        ),
       upstream_status_code: state.upstream_status || 0,
       error_kind: error_kind_for(state),
       intents: state.intents_seen,
@@ -1105,6 +1111,7 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
 
   defp build_gate_context_base(%LlmProviderConfig{} = cfg, tenant_id, bundle, principal) do
     threshold = CedarToolUseGate.resolve_args_inline_threshold(cfg.metadata)
+    deny_on_any_error = CedarToolUseGate.resolve_deny_on_any_policy_error(cfg.metadata)
 
     %{
       principal: %{
@@ -1125,6 +1132,7 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
       started_at: DateTime.utc_now(),
       bundle: bundle,
       args_inline_threshold_bytes: threshold,
+      deny_on_any_policy_error: deny_on_any_error,
       parallel_tool_call_index: nil
     }
   end

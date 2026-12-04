@@ -80,15 +80,22 @@
 // 1. Tool calls (LLM proxy)
 // ===========================================================================
 
-// Baseline: allow any tool call not forbidden below. Scoped to
-// `invoke_tool` on purpose. This bundle also governs the audit plane
+// Baseline: allow any tool call with readable arguments not forbidden below.
+// Scoped to `invoke_tool` on purpose. This bundle also governs the audit plane
 // (section 3), where an unscoped `permit (principal, action, resource)`
 // would hand every role every console action.
+//
+// Tool calls whose arguments could not be decoded (`tool_args_readable == false`)
+// do not match this baseline permit and therefore default-deny under Cedar's
+// deny-by-default semantics. Customers can explicitly override that default for
+// a specific server or tool by adding a targeted `permit` rule.
 permit (
   principal,
   action == Action::"invoke_tool",
   resource
-);
+) unless {
+  context has tool_args_readable && context.tool_args_readable == false
+};
 
 // ---------------------------------------------------------------------------
 // Fail closed: a shell tool whose arguments were not inlined (over the size
