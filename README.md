@@ -2,24 +2,22 @@
 
 r5e is a governance gateway for AI agents. Model calls and tool calls pass through it, policy written in Cedar is enforced in the response stream before the agent can act, and what happened is recorded as signed evidence that someone else can check without access to the gateway.
 
-Evidence is recorded in the Provenance v2 format: signed records in streams, sealed in epochs, with content held by reference and each kind of record described by a published definition.
+Evidence is recorded in the Provenance v2 format under Amendment A12 (`r5e.suite/cnsa2-v1`: NIST FIPS 204 `ml-dsa-87`, `sha384`, and `ml-kem-1024` spool encryption / PQ TLS 1.3): signed records in streams, sealed in epochs, with content held by reference and each kind of record described by a published definition.
 
-This is the gateway that started r5e's own chain, `r5e-api`. The first records of that chain are in [`genesis/`](genesis/) and can be verified with the code here.
+This is the gateway that started r5e's own chain, `r5e-api`. The founding pre-A12 records of that chain are archived in [`genesis/`](genesis/) and can be verified offline with `--profile r5e-api`.
 
 ## Verify the start of r5e's chain
 
-You need the toolchain in `.tool-versions` (Elixir 1.20, Erlang/OTP 29, and Rust for one native dependency).
+You need the toolchain in `.tool-versions` (Elixir 1.20, Erlang/OTP 29 with OpenSSL 3.5+, and Rust for one native dependency).
 
 ```
 cd apps/recurse_provenance
-MIX_ENV=test mix recurse.provenance.verify ../../genesis/block-0-r5e-api.json \
-  --chain evidence:sha256:7c45caf3de9a3014b662d67c44705b6fdb180c06492abbb9e4a216828ef686c5 \
-  --publisher key:es256:sha256:2685eeac8d06dd75811f6b14fb45bde55c657957e3adface2ff8b0379c31cc33=r5e.io
+MIX_ENV=test mix recurse.provenance.verify ../../genesis/block-0-r5e-api.json --profile r5e-api
 ```
 
 It ends with `122 held, 0 failed, 0 could not be checked`. Add `--report FILE` to write the full report; its SHA-256 is `c379ee8e555219daad6e2e0c3c7cf2ab0009a2823ea6f75eb914aaef3365d9ed`. The Python and Rust verifiers, written separately from the specification, produce the same bytes.
 
-Nothing is trusted unless you say so. `--chain` names the chain you expect, and `--publisher` names whose definitions you accept and for which domain. Leave them out and the same file is reported as sound but not established.
+Nothing is trusted unless you say so. `--profile r5e-api` selects the historical pre-A12 suite together with the founding `r5e-api` chain and `r5e.io` publisher pins. For new `r5e.suite/cnsa2-v1` bundles, pass `--chain` (and optional `--publisher KEY=domain` for extension namespaces) directly; omit trust pins and a bundle is reported as structurally sound but not established.
 
 | File | What it is |
 |---|---|
