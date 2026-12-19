@@ -10,7 +10,7 @@ defmodule Recurse.Gateway.Importers.JsonlReader do
     source_label = Keyword.get(opts, :source_label, "JSONL")
 
     path
-    |> File.stream!([], :line)
+    |> File.stream!(:line, [])
     |> Stream.with_index(1)
     |> Stream.flat_map(&decode_line(&1, source_label))
   end
@@ -21,7 +21,7 @@ defmodule Recurse.Gateway.Importers.JsonlReader do
     if line == "" do
       []
     else
-      case Jason.decode(line) do
+      case JSON.decode(line) do
         {:ok, %{} = entry} ->
           [entry]
 
@@ -34,7 +34,7 @@ defmodule Recurse.Gateway.Importers.JsonlReader do
 
         {:error, error} ->
           Logger.warning(
-            "skipping malformed #{source_label} line #{line_number}: #{Exception.message(error)}"
+            "skipping malformed #{source_label} line #{line_number}: #{inspect(error)}"
           )
 
           []

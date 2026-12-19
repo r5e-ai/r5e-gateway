@@ -65,7 +65,10 @@ defmodule Recurse.Gateway.Attestation.FirstCommitter do
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
-    GenServer.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, __MODULE__))
+    GenServer.start_link(__MODULE__, opts,
+      name: Keyword.get(opts, :name, __MODULE__),
+      hibernate_after: 30_000
+    )
   end
 
   @doc """
@@ -80,6 +83,7 @@ defmodule Recurse.Gateway.Attestation.FirstCommitter do
 
   @impl GenServer
   def init(opts) do
+    Process.set_label(:recurse_first_committer)
     pubsub = Keyword.get(opts, :pubsub, Recurse.PubSub)
     topic = Keyword.get(opts, :topic, @topic)
     :ok = Phoenix.PubSub.subscribe(pubsub, topic)

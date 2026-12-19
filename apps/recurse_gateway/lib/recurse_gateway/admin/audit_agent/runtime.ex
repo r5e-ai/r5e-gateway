@@ -39,10 +39,11 @@ defmodule Recurse.Gateway.Admin.AuditAgent.Runtime do
 
   ## Iron Law check (`elixir:phoenix-thinking`, `elixir:elixir-thinking`)
 
-    1. Mutable state across calls? Per-call only — the rate-limit slot
-       is a `:persistent_term`-rooted ETS table created lazily; the
-       conversation-token budget is read from the Repo (no in-memory
-       cache).
+    1. Mutable state across calls? Per-call only — the rate-limit table
+       is owned by `Recurse.Gateway.EtsTables` under
+       `RecurseGateway.Supervisor` so it outlives ephemeral HTTP request
+       processes; the conversation-token budget is read from the Repo
+       (no in-memory cache).
     2. Concurrent execution? Tools run synchronously on the SSE handler
        process; the runtime does not spawn.
     3. Fault isolation? Yes for tool crashes — wrapped in `try/rescue`
@@ -223,7 +224,10 @@ defmodule Recurse.Gateway.Admin.AuditAgent.Runtime do
     end
   end
 
-  defp do_validate_object(input, %{"additionalProperties" => false, "properties" => props} = schema) do
+  defp do_validate_object(
+         input,
+         %{"additionalProperties" => false, "properties" => props} = schema
+       ) do
     extra = Map.keys(input) -- Map.keys(props)
 
     case extra do
@@ -318,7 +322,10 @@ defmodule Recurse.Gateway.Admin.AuditAgent.Runtime do
     case result do
       {:ok, output} ->
         run_ids = extract_attested_run_ids(output)
-        run_id = emit_tool_attestation(tool_mod, input, output, run_ids, outcome, ctx, conversation_id)
+
+        run_id =
+          emit_tool_attestation(tool_mod, input, output, run_ids, outcome, ctx, conversation_id)
+
         {:ok, output, run_id}
 
       {:error, :agent_token_budget_exceeded} ->
@@ -495,18 +502,10 @@ defmodule Recurse.Gateway.Admin.AuditAgent.Runtime do
   end
 
   defp ensure_table_started! do
-    case :ets.whereis(@rate_limit_table) do
-      :undefined ->
-        try do
-          :ets.new(@rate_limit_table, [:public, :named_table, :duplicate_bag])
-          :ok
-        rescue
-          ArgumentError -> :ok
-        end
-
-      _ ->
-        :ok
-      end
+    Recurse.Gateway.EtsTables.ensure_table!(
+      @rate_limit_table,
+      [:public, :named_table, :duplicate_bag, read_concurrency: true]
+    )
   end
 
   @doc """
@@ -515,7 +514,9 @@ defmodule Recurse.Gateway.Admin.AuditAgent.Runtime do
   @spec reset_rate_limit_table_for_tests!() :: :ok
   def reset_rate_limit_table_for_tests! do
     case :ets.whereis(@rate_limit_table) do
-      :undefined -> :ok
+      :undefined ->
+        :ok
+
       _ ->
         :ets.delete_all_objects(@rate_limit_table)
         :ok

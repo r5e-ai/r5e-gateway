@@ -18,9 +18,10 @@ defmodule Recurse.Gateway.PolicyBundleRef do
     * `:bundle_id` — opaque identifier (currently the hex-encoded canonical hash).
     * `:canonical_hash` — 32-byte SHA-256 of `JCS(PolicySet::to_json())` per FR-039.
     * `:loaded_at` — `DateTime.t()` stamped at load time (UTC).
-    * `:evaluator_handle` — opaque handle the Evaluator uses (currently the
-      Cedar source bytes; future impls may substitute a pre-compiled
-      handle without changing the public shape).
+    * `:evaluator_handle` — pre-compiled Cedar `ResourceArc<CompiledPolicySet>`
+      handle populated at bundle activation (or raw Cedar source bytes when
+      constructed directly by legacy/test callers; evaluators fall back cleanly
+      through `Recurse.Cedar.PolicyCache`).
     * `:bundle_bytes` — Cedar policy source as read from disk.
   """
 

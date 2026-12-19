@@ -62,8 +62,6 @@ defmodule Recurse.Gateway.DataPlane.McpServerHandler do
     * Constitution Principle III — every data-plane mutation attestable.
   """
 
-  require Logger
-
   alias Recurse.Gateway.Admin.BrowserAuth.UiReceipts
   alias Recurse.Gateway.Identity.IdentityContextBuilder
   alias Recurse.Gateway.McpRegistry.Loader

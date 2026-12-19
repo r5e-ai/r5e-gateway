@@ -1146,7 +1146,7 @@ defmodule Recurse.Gateway.Provenance.Retention do
   end
 
   defp ticket_message(payload, expires),
-    do: @ticket_context <> <<0>> <> :crypto.hash(:sha256, payload) <> <<expires::unsigned-64>>
+    do: @ticket_context <> <<0>> <> :crypto.hash(:sha384, payload) <> <<expires::unsigned-64>>
 
   defp strict64(text) when is_binary(text) do
     case Base.decode64(text) do

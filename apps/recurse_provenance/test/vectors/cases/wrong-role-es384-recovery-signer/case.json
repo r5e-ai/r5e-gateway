@@ -1,0 +1,14 @@
+{
+  "description": "Recovery RootsChanged signed by ES384 fails Layer 1 signature and Layer 2 body with algorithm_not_allowed_for_role.",
+  "minStartSeq": null,
+  "name": "wrong-role-es384-recovery-signer",
+  "trustedChain": "evidence:sha384:b64e9fe218a9c99077aa605bf4d06e62aa2f235fb25ab111bfa31a6b441062fa3792e3e868ad24a482844b96ef077680",
+  "trustedProfiles": [
+    "bytes:sha384:244d39d47193de7dee9f331b3a1d5bc6f8574a8f4c2b36ec0307605059f46244b2260a473d44e370516c3ac3834b64d3",
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

@@ -1,0 +1,14 @@
+{
+  "description": "Badge with ES384 subject (Signer 2 / subjectKey) fails Layer 1 signature and Layer 2 body with algorithm_not_allowed_for_role.",
+  "minStartSeq": null,
+  "name": "wrong-role-es384-badge-subject",
+  "trustedChain": null,
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:81ade095f25a9eb93cb17c5fccee07d1ab388c1127963937d6fa8a686d6a42c6f7cc0ae31e0a6fdbd0b9ece9f2b3a0da"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

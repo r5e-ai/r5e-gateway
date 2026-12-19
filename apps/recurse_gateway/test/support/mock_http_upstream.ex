@@ -162,7 +162,7 @@ defmodule Recurse.Gateway.Test.MockHttpUpstream do
   defp chunk_bytes(bytes, size) when byte_size(bytes) <= size, do: [bytes]
 
   defp chunk_bytes(bytes, size) do
-    <<head::binary-size(size), rest::binary>> = bytes
+    <<head::binary-size(^size), rest::binary>> = bytes
     [head | chunk_bytes(rest, size)]
   end
 

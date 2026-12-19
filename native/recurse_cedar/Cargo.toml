@@ -24,7 +24,7 @@ path = "src/lib.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
-rustler = "0.37"
+rustler = "0.38"
 # Cedar — three-component pin per research D2 / FR-039. Update `cedar_version` in Tier
 # Configuration + re-bake stability fixture (T044) when bumping this line.
 cedar-policy = "=4.9.1"

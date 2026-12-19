@@ -123,8 +123,8 @@ defmodule Recurse.Gateway.Storage.OutboxReconciler do
     {name, init_opts} = Keyword.pop(opts, :name, __MODULE__)
 
     case name do
-      nil -> GenServer.start_link(__MODULE__, init_opts)
-      name -> GenServer.start_link(__MODULE__, init_opts, name: name)
+      nil -> GenServer.start_link(__MODULE__, init_opts, hibernate_after: 30_000)
+      name -> GenServer.start_link(__MODULE__, init_opts, name: name, hibernate_after: 30_000)
     end
   end
 
@@ -137,6 +137,8 @@ defmodule Recurse.Gateway.Storage.OutboxReconciler do
 
   @impl true
   def init(opts) do
+    Process.set_label(:recurse_outbox_reconciler)
+
     configured_poll =
       opts[:poll_interval_ms] ||
         Application.get_env(:recurse_gateway, :outbox_reconciler, [])

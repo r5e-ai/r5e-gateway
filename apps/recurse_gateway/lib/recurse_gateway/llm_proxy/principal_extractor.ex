@@ -246,7 +246,7 @@ defmodule Recurse.Gateway.LlmProxy.PrincipalExtractor do
   # Claude Code: `metadata.user_id` is a JSON-encoded string.
   defp from_claude_code_metadata(%{"metadata" => %{"user_id" => user_id}})
        when is_binary(user_id) and user_id != "" do
-    with {:ok, %{"account_uuid" => account} = meta} <- Jason.decode(user_id),
+    with {:ok, %{"account_uuid" => account} = meta} <- JSON.decode(user_id),
          :ok <- check_account_uuid(account) do
       account = String.downcase(account)
 
@@ -353,7 +353,7 @@ defmodule Recurse.Gateway.LlmProxy.PrincipalExtractor do
 
   defp decode_segment(segment) do
     with {:ok, json_bytes} <- url_decode(segment),
-         {:ok, claims} when is_map(claims) <- Jason.decode(json_bytes) do
+         {:ok, claims} when is_map(claims) <- JSON.decode(json_bytes) do
       {:ok, claims}
     else
       _ -> {:error, :malformed_jwt}

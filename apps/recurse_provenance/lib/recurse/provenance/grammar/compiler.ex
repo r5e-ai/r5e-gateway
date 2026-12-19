@@ -477,8 +477,7 @@ defmodule Recurse.Provenance.Grammar.Compiler do
 
     value = %{"format" => @manifest_format, "package" => pkg, "imports" => imports}
     bytes = RecurseVerify.Canonical.encode(value)
-    digest = :sha256 |> :crypto.hash(bytes) |> Base.encode16(case: :lower)
-    {:ok, %{value: value, bytes: bytes, ref: "bytes:sha256:" <> digest}}
+    {:ok, %{value: value, bytes: bytes, ref: Recurse.Provenance.Ref.bytes(bytes)}}
   rescue
     # Canonical JSON has no form for a float or a non-JSON term. A package
     # read from HUML never holds one; a package built by hand might.

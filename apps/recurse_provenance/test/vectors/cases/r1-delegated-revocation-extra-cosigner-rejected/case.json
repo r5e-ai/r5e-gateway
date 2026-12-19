@@ -1,0 +1,15 @@
+{
+  "description": "Delegated non-root Revocation carrying >1 signature is rejected (no_standing) and does not revoke target.",
+  "minStartSeq": null,
+  "name": "r1-delegated-revocation-extra-cosigner-rejected",
+  "trustedChain": "evidence:sha384:1ec63cf64b2c621dab8fe80c0e43fb58e3e7d5dae8f5a97c0763aeb2a2aff56522b66d0f8c926e5fb22bbb660113b246",
+  "trustedProfiles": [
+    "bytes:sha384:5b50e789e40195ead7b57da7d1dd791f97ee24fb40d466f2097f1437b941a7db2f9b1b42cbc35106ae32197e196dc3de",
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:c4b8150eeed9df15226d3bef81569fbee5abdf8dc924ff4009f54fafff932596509fd08a1e467b01ed1d5b642d1acff5"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

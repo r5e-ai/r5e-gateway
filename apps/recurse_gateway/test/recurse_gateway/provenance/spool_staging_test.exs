@@ -36,7 +36,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
       fake: fake,
       handle: handle,
       dir: Path.join(tmp_dir, "evidence"),
-      signer: Key.generate("es256"),
+      signer: Key.generate("ml-dsa-87"),
       deployment: "spool-#{System.unique_integer([:positive])}"
     }
   end
@@ -103,7 +103,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
   defp chunks(bin, n) when byte_size(bin) <= n, do: [bin]
 
   defp chunks(bin, n) do
-    <<piece::binary-size(n), rest::binary>> = bin
+    <<piece::binary-size(^n), rest::binary>> = bin
     [piece | chunks(rest, n)]
   end
 
@@ -127,8 +127,8 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
         transport: :https_sse,
         api_format: :anthropic_messages,
         request_path: "/v1/messages",
-        prompt_hash: :crypto.hash(:sha256, request),
-        response_hash: :crypto.hash(:sha256, response),
+        prompt_hash: :crypto.hash(:sha384, request),
+        response_hash: :crypto.hash(:sha384, response),
         request_payload: spooled(request),
         response_payload: spooled(response),
         prompt_token_count: 100,
@@ -197,17 +197,17 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
   test "the record states the plain size of an encrypted spooled body", ctx do
     start_runtime(ctx)
     request = body(200_001)
-    sha = :crypto.hash(:sha256, request)
+    sha = :crypto.hash(:sha384, request)
     {:sealed_file, path, ^sha, 200_001} = spooled(request)
     assert {:ok, 200_001} = SpoolStaging.plain_size(path)
-    assert File.stat!(path).size > 200_001
+    assert File.stat!(path).size < 200_001
   end
 
   test "spooled bytes that do not match the hash taken on the wire are recorded as not held",
        ctx do
     info = start_runtime(ctx)
     request = body(80_000)
-    state = call_state(request, "r", %{prompt_hash: :crypto.hash(:sha256, "what the wire saw")})
+    state = call_state(request, "r", %{prompt_hash: :crypto.hash(:sha384, "what the wire saw")})
     {:sealed_file, spool_path, _, _} = state.request_payload
 
     assert {:ok, call_ref} = Call.record(state)
@@ -315,7 +315,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
     assert {:error, :not_shipped} = Runtime.flush()
 
     target =
-      Path.join([ctx.dir, "content", Base.encode16(:crypto.hash(:sha256, request), case: :lower)])
+      Path.join([ctx.dir, "content", Base.encode16(:crypto.hash(:sha384, request), case: :lower)])
 
     bytes = File.read!(target)
     <<head::binary-size(100), b, tail::binary>> = bytes
@@ -338,9 +338,9 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
     dek = :crypto.strong_rand_bytes(32)
     plain = :crypto.strong_rand_bytes(200_000)
     ref = Ref.bytes(plain)
-    path = Path.join(tmp_dir, Base.encode16(:crypto.hash(:sha256, plain), case: :lower))
+    path = Path.join(tmp_dir, Base.encode16(:crypto.hash(:sha384, plain), case: :lower))
     key_for = fn ^epoch -> {:ok, dek} end
-    open = fn -> Spool.open_reader(path, :crypto.hash(:sha256, plain), key_for) end
+    open = fn -> Spool.open_reader(path, :crypto.hash(:sha384, plain), key_for) end
     held? = fn -> Repo.exists?(from(b in "evidence_blobs", where: b.ref == ^ref)) end
 
     sealed = IO.iodata_to_binary(Spool.seal(plain, epoch, dek))
@@ -450,7 +450,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
 
     # An outage longer than the margin: the waiting file is as old as the
     # orphan. Not everything is shipped, so nothing is collected.
-    waiting = Path.join(content, Base.encode16(:crypto.hash(:sha256, request), case: :lower))
+    waiting = Path.join(content, Base.encode16(:crypto.hash(:sha384, request), case: :lower))
     File.touch!(waiting, old)
     assert {:error, _} = SpoolKeys.collect()
     assert File.exists?(orphan)
@@ -474,7 +474,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
     source = Path.join(SpoolKeys.spool_dir(), "a-long-call")
     {:ok, writer} = Spool.create(source, epoch, dek)
     {:ok, writer} = Spool.append(writer, "sent twenty minutes before the answer finished")
-    {:ok, %{sha256: sha}} = Spool.finish(writer)
+    {:ok, %{sha384: sha}} = Spool.finish(writer)
     File.touch!(source, System.os_time(:second) - 1200)
 
     target = Path.join([ctx.dir, "content", Base.encode16(sha, case: :lower)])
@@ -493,7 +493,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
     source = Path.join(SpoolKeys.spool_dir(), "streamed-digest")
     {:ok, writer} = Spool.create(source, epoch, dek)
     {:ok, writer} = Spool.append(writer, plain)
-    {:ok, %{sha256: expected}} = Spool.finish(writer)
+    {:ok, %{sha384: expected}} = Spool.finish(writer)
 
     assert {:ok, ^expected} =
              Recurse.Provenance.Staging.hash_file(SpoolStaging.new(ctx.dir), source, nil)
@@ -501,11 +501,391 @@ defmodule Recurse.Gateway.Provenance.SpoolStagingTest do
     # A tampered byte in the last chunk is refused rather than hashed.
     bytes = File.read!(source)
     last = byte_size(bytes) - 1
-    <<prefix::binary-size(last), b>> = bytes
+    <<prefix::binary-size(^last), b>> = bytes
     File.write!(source, <<prefix::binary, Bitwise.bxor(b, 1)>>)
 
     assert {:error, {:staged_content_unreadable, :tag_mismatch}} =
              Recurse.Provenance.Staging.hash_file(SpoolStaging.new(ctx.dir), source, nil)
+  end
+
+  test "fresh startup uses ML-KEM-1024 v2 identities/epochs and R5ES2 spool files, and upgrades legacy v1 X25519/R5ES1 seamlessly",
+       ctx do
+    # 1. Seed a legacy v1 X25519 identity, v1 epoch, and R5ES1 file on disk before boot.
+    keys_dir = Path.join(ctx.dir, "spool-keys")
+    content_dir = Path.join(ctx.dir, "content")
+    File.mkdir_p!(keys_dir)
+    File.mkdir_p!(content_dir)
+
+    {v1_pub, v1_priv} = Spool.identity_keypair()
+    v1_id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+
+    v1_ctx =
+      "urn:r5e:spool-identity:#{ctx.deployment}:#{v1_id}:" <>
+        Base.encode16(:crypto.hash(:sha256, v1_pub), case: :lower)
+
+    {:ok, v1_wrapped} = FakeKeyService.wrap(ctx.fake, v1_priv, v1_ctx)
+
+    File.write!(
+      Path.join(keys_dir, "identity-#{v1_id}.json"),
+      JSON.encode!(%{
+        "v" => 1,
+        "deployment" => ctx.deployment,
+        "identity" => v1_id,
+        "public" => Base.encode64(v1_pub),
+        "wrapped" => Base.encode64(v1_wrapped),
+        "keyService" => FakeKeyService.describe(ctx.fake),
+        "createdAt" => "2026-10-01T00:00:00Z"
+      })
+    )
+
+    v1_epoch = :crypto.strong_rand_bytes(16)
+    v1_dek = :crypto.strong_rand_bytes(32)
+    v1_epoch_hex = Base.encode16(v1_epoch, case: :lower)
+
+    {:ok, %{ephemeral: e_pub, sealed: s_dek}} =
+      Spool.seal_epoch(v1_dek, v1_epoch, ctx.deployment, v1_pub)
+
+    File.write!(
+      Path.join(keys_dir, "epoch-#{v1_epoch_hex}.json"),
+      JSON.encode!(%{
+        "v" => 1,
+        "deployment" => ctx.deployment,
+        "epoch" => v1_epoch_hex,
+        "identity" => v1_id,
+        "ephemeral" => Base.encode64(e_pub),
+        "sealed" => Base.encode64(s_dek),
+        "createdAt" => "2026-10-01T00:00:01Z"
+      })
+    )
+
+    legacy_plain = "legacy R5ES1 payload " <> body(70_000)
+    legacy_sha = :crypto.hash(:sha256, legacy_plain)
+    legacy_path = Path.join(content_dir, Base.encode16(legacy_sha, case: :lower))
+    File.write!(legacy_path, IO.iodata_to_binary(Spool.seal_v1(legacy_plain, v1_epoch, v1_dek)))
+
+    # 2. Boot runtime: unlocks legacy v1 identity + epoch AND creates fresh v2 ML-KEM-1024 identity + epoch.
+    start_runtime(ctx)
+
+    # Legacy v1 epoch is unlocked and its R5ES1 file opens seamlessly through SpoolStaging.
+    assert {:ok, ^v1_dek} = SpoolKeys.fetch(v1_epoch)
+
+    assert {:ok, {:reader, ^legacy_path, open}} =
+             SpoolStaging.content(SpoolStaging.new(ctx.dir), legacy_path)
+
+    {:ok, source, read, close} = open.()
+
+    recovered =
+      try do
+        Stream.unfold(source, fn s ->
+          case read.(s) do
+            {:ok, piece, next} -> {piece, next}
+            :eof -> nil
+          end
+        end)
+        |> Enum.into(<<>>)
+      after
+        close.()
+      end
+
+    assert recovered == legacy_plain
+
+    # New identity & current epoch on disk are pure FIPS 203 ML-KEM-1024 v2.
+    {:ok, v2_epoch, _v2_dek} = SpoolKeys.current()
+    assert v2_epoch != v1_epoch
+    v2_epoch_hex = Base.encode16(v2_epoch, case: :lower)
+
+    v2_epoch_doc =
+      Path.join(keys_dir, "epoch-#{v2_epoch_hex}.json") |> File.read!() |> JSON.decode!()
+
+    assert v2_epoch_doc["v"] == 2
+    assert v2_epoch_doc["alg"] == "ml-kem-1024"
+    assert byte_size(Base.decode64!(v2_epoch_doc["ciphertext"])) == 1_568
+
+    v2_id_doc =
+      Path.join(keys_dir, "identity-#{v2_epoch_doc["identity"]}.json")
+      |> File.read!()
+      |> JSON.decode!()
+
+    assert v2_id_doc["v"] == 2
+    assert v2_id_doc["alg"] == "ml-kem-1024"
+    assert byte_size(Base.decode64!(v2_id_doc["public"])) == 1_568
+    assert byte_size(Base.decode64!(v2_id_doc["sealedPrivate"])) == 3_184
+  end
+
+  test "v1->v2 upgrade during transient KMS outage stays memory-only (never wraps new epochs under v1 X25519) and recovers cleanly to ML-KEM-1024",
+       ctx do
+    keys_dir = Path.join(ctx.dir, "spool-keys")
+    content_dir = Path.join(ctx.dir, "content")
+    File.mkdir_p!(keys_dir)
+    File.mkdir_p!(content_dir)
+
+    {v1_pub, v1_priv} = Spool.identity_keypair()
+    v1_id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+
+    v1_ctx =
+      "urn:r5e:spool-identity:#{ctx.deployment}:#{v1_id}:" <>
+        Base.encode16(:crypto.hash(:sha256, v1_pub), case: :lower)
+
+    {:ok, v1_wrapped} = FakeKeyService.wrap(ctx.fake, v1_priv, v1_ctx)
+
+    v1_id_path = Path.join(keys_dir, "identity-#{v1_id}.json")
+
+    File.write!(
+      v1_id_path,
+      JSON.encode!(%{
+        "v" => 1,
+        "deployment" => ctx.deployment,
+        "identity" => v1_id,
+        "public" => Base.encode64(v1_pub),
+        "wrapped" => Base.encode64(v1_wrapped),
+        "keyService" => FakeKeyService.describe(ctx.fake),
+        "createdAt" => "2026-10-01T00:00:00Z"
+      })
+    )
+
+    v1_epoch = :crypto.strong_rand_bytes(16)
+    v1_dek = :crypto.strong_rand_bytes(32)
+    v1_epoch_hex = Base.encode16(v1_epoch, case: :lower)
+
+    {:ok, %{ephemeral: e_pub, sealed: s_dek}} =
+      Spool.seal_epoch(v1_dek, v1_epoch, ctx.deployment, v1_pub)
+
+    v1_epoch_path = Path.join(keys_dir, "epoch-#{v1_epoch_hex}.json")
+
+    File.write!(
+      v1_epoch_path,
+      JSON.encode!(%{
+        "v" => 1,
+        "deployment" => ctx.deployment,
+        "epoch" => v1_epoch_hex,
+        "identity" => v1_id,
+        "ephemeral" => Base.encode64(e_pub),
+        "sealed" => Base.encode64(s_dek),
+        "createdAt" => "2026-10-01T00:00:01Z"
+      })
+    )
+
+    # Simulate transient KMS unavailability on v1->v2 upgrade boot.
+    FakeKeyService.set_available(ctx.fake, false)
+    start_runtime(ctx, grace_seconds: 0)
+
+    # Current epoch MUST be memory-only; NO new v1 epoch file may be written!
+    {:ok, outage_epoch, _} = SpoolKeys.current()
+    outage_hex = Base.encode16(outage_epoch, case: :lower)
+    assert Path.wildcard(Path.join(keys_dir, "epoch-*.json")) == [v1_epoch_path]
+    assert Path.wildcard(Path.join(keys_dir, "identity-*.json")) == [v1_id_path]
+    refute File.exists?(Path.join(keys_dir, "epoch-#{outage_hex}.json"))
+    assert {:error, {:key_service_unavailable, _}} = SpoolKeys.fetch(v1_epoch)
+
+    request = body(12_000)
+    assert {:ok, _} = Call.record(call_state(request, "ok"))
+
+    # Bring KMS back: v1 unlocks read-only, fresh v2 ML-KEM-1024 identity is
+    # created, and outage_epoch is durably resealed under v2 (ML-KEM-1024).
+    FakeKeyService.set_available(ctx.fake, true)
+
+    wait_until(fn ->
+      File.exists?(Path.join(keys_dir, "epoch-#{outage_hex}.json")) and
+        match?({:ok, ^v1_dek}, SpoolKeys.fetch(v1_epoch))
+    end)
+
+    outage_doc = Path.join(keys_dir, "epoch-#{outage_hex}.json") |> File.read!() |> JSON.decode!()
+    assert outage_doc["v"] == 2
+    assert outage_doc["alg"] == "ml-kem-1024"
+    assert outage_doc["identity"] != v1_id
+
+    assert :ok = Runtime.flush()
+    assert {:ok, ^request} = stored(ctx.handle, request)
+
+    # Once nothing waits under v1_epoch, sweeping retires both v1_epoch AND v1 identity file.
+    assert %{held: held} = SpoolKeys.sweep()
+    refute v1_epoch in held
+    refute File.exists?(v1_epoch_path)
+    refute File.exists?(v1_id_path)
+  end
+
+  test "KMS recovery after v2 outage-created epoch does not crash open_epoch_doc(nil, ...) and self-heals epoch docs from disk",
+       ctx do
+    # 1. Initial boot creates a v2 identity and writes a waiting R5ES2 file under epoch 1.
+    start_runtime(ctx)
+    {:ok, first_epoch, _} = SpoolKeys.current()
+    first_req = body(70_000)
+
+    FakeKeyService.set_available(ctx.fake, false)
+    assert {:ok, _} = Call.record(call_state(first_req, "r1"))
+    assert {:error, :not_shipped} = Runtime.flush()
+    stop_runtime()
+
+    # 2. Reboot while KMS is STILL down: v2 identity is unverified, first_epoch is :pending,
+    #    and new_epoch seals a second epoch under the same v2 identity.
+    start_runtime(ctx)
+    spool_keys_pid = Process.whereis(SpoolKeys)
+    mon = Process.monitor(spool_keys_pid)
+    {:ok, second_epoch, _} = SpoolKeys.current()
+    assert second_epoch != first_epoch
+    assert {:error, {:key_service_unavailable, _}} = SpoolKeys.fetch(first_epoch)
+
+    # Also force doc: nil on first_epoch in GenServer state to exercise disk self-healing directly.
+    :sys.replace_state(spool_keys_pid, fn st ->
+      put_in(st.epochs[first_epoch].doc, nil)
+    end)
+
+    second_req = body(68_000)
+    assert {:ok, _} = Call.record(call_state(second_req, "r2"))
+
+    # 3. Restore KMS and wait for :retry_identity to unlock v2 identity & open epochs.
+    FakeKeyService.set_available(ctx.fake, true)
+
+    wait_until(fn ->
+      match?({:ok, _}, SpoolKeys.fetch(first_epoch)) and
+        match?({:ok, _}, SpoolKeys.fetch(second_epoch))
+    end)
+
+    # SpoolKeys must have stayed alive (no BadMapError crash on open_epoch_doc(nil, ...)).
+    refute_received {:DOWN, ^mon, :process, ^spool_keys_pid, _}
+    assert Process.whereis(SpoolKeys) == spool_keys_pid
+    Process.demonitor(mon, [:flush])
+
+    assert :ok = Runtime.flush()
+    assert {:ok, ^first_req} = stored(ctx.handle, first_req)
+    assert {:ok, ^second_req} = stored(ctx.handle, second_req)
+  end
+
+  test "lose_identity preserves v1 identity and waiting epoch files on disk on :not_unwrappable and recovers after KMS fix + restart",
+       ctx do
+    keys_dir = Path.join(ctx.dir, "spool-keys")
+    File.mkdir_p!(keys_dir)
+
+    {v1_pub, v1_priv} = Spool.identity_keypair()
+    v1_id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+
+    v1_ctx =
+      "urn:r5e:spool-identity:#{ctx.deployment}:#{v1_id}:" <>
+        Base.encode16(:crypto.hash(:sha256, v1_pub), case: :lower)
+
+    {:ok, v1_wrapped} = FakeKeyService.wrap(ctx.fake, v1_priv, v1_ctx)
+    v1_id_path = Path.join(keys_dir, "identity-#{v1_id}.json")
+
+    File.write!(
+      v1_id_path,
+      JSON.encode!(%{
+        "v" => 1,
+        "deployment" => ctx.deployment,
+        "identity" => v1_id,
+        "public" => Base.encode64(v1_pub),
+        "wrapped" => Base.encode64(v1_wrapped),
+        "keyService" => FakeKeyService.describe(ctx.fake),
+        "createdAt" => "2026-10-01T00:00:00Z"
+      })
+    )
+
+    v1_epoch = :crypto.strong_rand_bytes(16)
+    v1_dek = :crypto.strong_rand_bytes(32)
+    v1_epoch_hex = Base.encode16(v1_epoch, case: :lower)
+
+    {:ok, %{ephemeral: e_pub, sealed: s_dek}} =
+      Spool.seal_epoch(v1_dek, v1_epoch, ctx.deployment, v1_pub)
+
+    v1_epoch_path = Path.join(keys_dir, "epoch-#{v1_epoch_hex}.json")
+
+    File.write!(
+      v1_epoch_path,
+      JSON.encode!(%{
+        "v" => 1,
+        "deployment" => ctx.deployment,
+        "epoch" => v1_epoch_hex,
+        "identity" => v1_id,
+        "ephemeral" => Base.encode64(e_pub),
+        "sealed" => Base.encode64(s_dek),
+        "createdAt" => "2026-10-01T00:00:01Z"
+      })
+    )
+
+    # Simulate an accidental KMS min_decryption_version bump so unlocking v1 returns :not_unwrappable.
+    :ok = FakeKeyService.rotate(ctx.fake)
+    :ok = FakeKeyService.set_min_decryption_version(ctx.fake, 2)
+
+    start_runtime(ctx, grace_seconds: 0)
+
+    # Non-destructive: identity & waiting epoch files MUST remain on disk even after a sweep,
+    # while ETS marks the epoch :lost and a fresh v2 identity lets new traffic proceed.
+    assert %{current: _} = SpoolKeys.sweep()
+    assert File.exists?(v1_id_path)
+    assert File.exists?(v1_epoch_path)
+    assert {:error, :staged_content_lost} = SpoolKeys.fetch(v1_epoch)
+
+    id_paths = Path.wildcard(Path.join(keys_dir, "identity-*.json"))
+    assert length(id_paths) == 2
+    assert Enum.any?(id_paths, fn p -> JSON.decode!(File.read!(p))["v"] == 2 end)
+
+    # Restore KMS decryption access for key version 1 and restart: the waiting v1 epoch recovers!
+    stop_runtime()
+    :ok = FakeKeyService.set_min_decryption_version(ctx.fake, 1)
+    start_runtime(ctx, grace_seconds: 60)
+
+    wait_until(fn -> SpoolKeys.fetch(v1_epoch) == {:ok, v1_dek} end)
+    assert {:ok, ^v1_dek} = SpoolKeys.fetch(v1_epoch)
+  end
+
+  test "retire_v1_identities scans epoch files on disk and fails safe when an unreadable epoch file exists",
+       ctx do
+    keys_dir = Path.join(ctx.dir, "spool-keys")
+    File.mkdir_p!(keys_dir)
+
+    {v1_pub, v1_priv} = Spool.identity_keypair()
+    v1_id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+
+    v1_ctx =
+      "urn:r5e:spool-identity:#{ctx.deployment}:#{v1_id}:" <>
+        Base.encode16(:crypto.hash(:sha256, v1_pub), case: :lower)
+
+    {:ok, v1_wrapped} = FakeKeyService.wrap(ctx.fake, v1_priv, v1_ctx)
+    v1_id_path = Path.join(keys_dir, "identity-#{v1_id}.json")
+
+    File.write!(
+      v1_id_path,
+      JSON.encode!(%{
+        "v" => 1,
+        "deployment" => ctx.deployment,
+        "identity" => v1_id,
+        "public" => Base.encode64(v1_pub),
+        "wrapped" => Base.encode64(v1_wrapped),
+        "keyService" => FakeKeyService.describe(ctx.fake),
+        "createdAt" => "2026-10-01T00:00:00Z"
+      })
+    )
+
+    # Corrupt/unreadable epoch file on disk (never loaded into state.epochs):
+    # retire_v1_identities MUST fail safe and leave v1_id_path untouched!
+    corrupt_epoch_path = Path.join(keys_dir, "epoch-deadbeefdeadbeefdeadbeefdeadbeef.json")
+    File.write!(corrupt_epoch_path, "{corrupt json")
+
+    start_runtime(ctx, grace_seconds: 0)
+
+    assert %{current: _} = SpoolKeys.sweep()
+    assert File.exists?(v1_id_path)
+
+    # Also test a valid on-disk epoch file referencing v1_id (not loaded in state.epochs, e.g. dropped/other deployment):
+    File.rm!(corrupt_epoch_path)
+    unloaded_epoch_path = Path.join(keys_dir, "epoch-0123456789abcdef0123456789abcdef.json")
+
+    File.write!(
+      unloaded_epoch_path,
+      JSON.encode!(%{
+        "v" => 1,
+        "deployment" => "other-or-pending",
+        "epoch" => "0123456789abcdef0123456789abcdef",
+        "identity" => v1_id
+      })
+    )
+
+    assert %{current: _} = SpoolKeys.sweep()
+    assert File.exists?(v1_id_path)
+
+    # Once no on-disk epoch file references v1_id (and none are unreadable), sweep retires v1_id cleanly.
+    File.rm!(unloaded_epoch_path)
+    assert %{current: _} = SpoolKeys.sweep()
+    refute File.exists?(v1_id_path)
   end
 
   test "without a key service the spool stays as it was" do

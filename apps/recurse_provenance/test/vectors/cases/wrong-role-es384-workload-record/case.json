@@ -1,0 +1,14 @@
+{
+  "description": "Workload ToolCall signed by ES384 fails Layer 1 signature with algorithm_not_allowed_for_role.",
+  "minStartSeq": null,
+  "name": "wrong-role-es384-workload-record",
+  "trustedChain": null,
+  "trustedProfiles": [
+    "bytes:sha384:49a2b2961c4819e1560f58fcac43b1d8c69e19b85595f7a4b98134968a7071dd041ad15ffb6244107fcc13e8db46b249",
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

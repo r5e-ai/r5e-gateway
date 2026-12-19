@@ -104,7 +104,7 @@ defmodule Recurse.Providers.GcpKmsKeyServiceTest do
 
     defp handle_conn(conn, state_agent) do
       {:ok, raw_body, conn} = Conn.read_body(conn)
-      parsed_body = Jason.decode!(raw_body)
+      parsed_body = JSON.decode!(raw_body)
       auth_header = List.first(Conn.get_req_header(conn, "authorization"))
       quota_header = List.first(Conn.get_req_header(conn, "x-goog-user-project"))
 
@@ -280,7 +280,7 @@ defmodule Recurse.Providers.GcpKmsKeyServiceTest do
     defp send_json(conn, status, map) do
       conn
       |> Conn.put_resp_header("content-type", "application/json")
-      |> Conn.send_resp(status, Jason.encode!(map))
+      |> Conn.send_resp(status, JSON.encode!(map))
     end
   end
 
@@ -424,7 +424,7 @@ defmodule Recurse.Providers.GcpKmsKeyServiceTest do
           ] do
         MockHttpUpstream.expect(upstream, fn conn ->
           body =
-            Jason.encode!(%{
+            JSON.encode!(%{
               "error" => %{
                 "code" => code,
                 "status" => gcp_status,
@@ -447,7 +447,7 @@ defmodule Recurse.Providers.GcpKmsKeyServiceTest do
       # Corrupted plaintextCrc32c on 200 OK fails closed as :key_service_unavailable.
       MockHttpUpstream.expect(upstream, fn conn ->
         resp =
-          Jason.encode!(%{
+          JSON.encode!(%{
             "plaintext" => Base.encode64(dek),
             "plaintextCrc32c" => "0"
           })
@@ -462,7 +462,7 @@ defmodule Recurse.Providers.GcpKmsKeyServiceTest do
 
       # Missing mandatory CRC32C / verified* fields on 200 OK fail closed as :key_service_unavailable (G3).
       MockHttpUpstream.expect(upstream, fn conn ->
-        resp = Jason.encode!(%{"plaintext" => Base.encode64(dek)})
+        resp = JSON.encode!(%{"plaintext" => Base.encode64(dek)})
 
         conn
         |> Plug.Conn.put_resp_header("content-type", "application/json")
@@ -496,7 +496,7 @@ defmodule Recurse.Providers.GcpKmsKeyServiceTest do
 
           conn
           |> Plug.Conn.put_resp_header("content-type", "application/json")
-          |> Plug.Conn.send_resp(200, Jason.encode!(missing_or_false_override.(base_map)))
+          |> Plug.Conn.send_resp(200, JSON.encode!(missing_or_false_override.(base_map)))
         end)
 
         assert {:error, {:key_service_unavailable, ^expected_err}} =
@@ -510,7 +510,7 @@ defmodule Recurse.Providers.GcpKmsKeyServiceTest do
       # - 400 FAILED_PRECONDITION (disabled/destroyed key version) -> :not_unwrappable
       MockHttpUpstream.expect(upstream, fn conn ->
         body =
-          Jason.encode!(%{
+          JSON.encode!(%{
             "error" => %{
               "code" => 400,
               "status" => "INVALID_ARGUMENT",
@@ -537,7 +537,7 @@ defmodule Recurse.Providers.GcpKmsKeyServiceTest do
 
       MockHttpUpstream.expect(upstream, fn conn ->
         body =
-          Jason.encode!(%{
+          JSON.encode!(%{
             "error" => %{
               "code" => 400,
               "status" => "INVALID_ARGUMENT",
@@ -555,7 +555,7 @@ defmodule Recurse.Providers.GcpKmsKeyServiceTest do
 
       MockHttpUpstream.expect(upstream, fn conn ->
         body =
-          Jason.encode!(%{
+          JSON.encode!(%{
             "error" => %{
               "code" => 400,
               "status" => "FAILED_PRECONDITION",
@@ -699,7 +699,7 @@ defmodule Recurse.Providers.GcpKmsKeyServiceTest do
         [auth] = Plug.Conn.get_req_header(conn, "authorization")
 
         body =
-          Jason.encode!(%{
+          JSON.encode!(%{
             "error" => %{
               "code" => 403,
               "status" => "PERMISSION_DENIED",

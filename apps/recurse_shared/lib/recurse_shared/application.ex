@@ -7,11 +7,14 @@ defmodule RecurseShared.Application do
 
   @impl true
   def start(_type, _args) do
+    # Warm boot-time :persistent_term caches once (lock-free hot-path reads).
+    :ok = Recurse.Shared.Ulid.init()
+    _ = Recurse.Shared.TlsCacerts.warm()
+
     children = [
-      # Serializes ULID randomness generation so concurrent callers within
-      # the same millisecond see strictly-increasing randomness. See the
-      # moduledoc on Recurse.Shared.Ulid.Monotonic for the invariant.
-      Recurse.Shared.Ulid.Monotonic
+      # Owns the ETS cache of pre-parsed Cedar PolicySet ResourceArc handles
+      # keyed by policy hash so hot evaluations skip Cedar DSL re-parsing.
+      Recurse.Cedar.PolicyCache
     ]
 
     opts = [strategy: :one_for_one, name: RecurseShared.Supervisor]

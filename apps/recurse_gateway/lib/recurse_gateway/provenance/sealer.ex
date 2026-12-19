@@ -17,10 +17,12 @@ defmodule Recurse.Gateway.Provenance.Sealer do
 
   alias Recurse.Gateway.Provenance.Runtime
 
-  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+  def start_link(opts),
+    do: GenServer.start_link(__MODULE__, opts, name: __MODULE__, hibernate_after: 30_000)
 
   @impl true
   def init(opts) do
+    Process.set_label(:recurse_provenance_sealer)
     # Trap exits so a normal shutdown reaches terminate/2 and seals.
     Process.flag(:trap_exit, true)
     interval = Keyword.fetch!(opts, :interval_ms)

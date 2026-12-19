@@ -92,7 +92,7 @@ defmodule Recurse.Provenance.GrammarTest do
       for package <- @packages do
         assert {:ok, %{bytes: bytes, ref: ref}} = Grammar.manifest(first, package)
         assert {:ok, %{bytes: ^bytes, ref: ^ref}} = Grammar.manifest(second, package)
-        assert ref == "bytes:sha256:" <> Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+        assert ref == "bytes:sha384:" <> Base.encode16(:crypto.hash(:sha384, bytes), case: :lower)
       end
     end
 
@@ -145,10 +145,10 @@ defmodule Recurse.Provenance.GrammarTest do
 
   describe "manifest/2, kinds/1 and kind/2" do
     test "manifest/2 answers by declared package name", %{compiled: compiled} do
-      assert {:ok, %{bytes: bytes, ref: "bytes:sha256:" <> hex}} =
+      assert {:ok, %{bytes: bytes, ref: "bytes:sha384:" <> hex}} =
                Grammar.manifest(compiled, "r5e.harmony")
 
-      assert is_binary(bytes) and byte_size(hex) == 64
+      assert is_binary(bytes) and byte_size(hex) == 96
       assert :error = Grammar.manifest(compiled, "r5e.harmony.huml")
     end
 
@@ -205,7 +205,7 @@ defmodule Recurse.Provenance.GrammarTest do
       kind = "core.r5e.io/v1/Artifact"
 
       body = %{
-        "contentRef" => "bytes:sha256:" <> String.duplicate("a", 64),
+        "contentRef" => "bytes:sha384:" <> String.duplicate("a", 96),
         "mediaType" => "application/json",
         "size" => 12
       }
@@ -225,7 +225,7 @@ defmodule Recurse.Provenance.GrammarTest do
                Grammar.validate(compiled, kind, Map.put(body, "surprise", true))
 
       assert {:error, [%{path: "$.contentRef", code: "expected_bytes_ref"}]} =
-               Grammar.validate(compiled, kind, %{body | "contentRef" => "sha256:abc"})
+               Grammar.validate(compiled, kind, %{body | "contentRef" => "sha384:abc"})
 
       assert {:error, [%{path: "$.derivedFrom[0]", code: "ref_alternatives_mismatch"}]} =
                Grammar.validate(compiled, kind, Map.put(body, "derivedFrom", ["nonsense"]))
@@ -238,7 +238,7 @@ defmodule Recurse.Provenance.GrammarTest do
                  kind,
                  Map.put(body, "derivedFrom", [
                    definition_ref,
-                   "chain:evidence:sha256:" <> String.duplicate("c", 64) <> "/" <> definition_ref
+                   "chain:evidence:sha384:" <> String.duplicate("c", 96) <> "/" <> definition_ref
                  ])
                )
 
@@ -253,8 +253,8 @@ defmodule Recurse.Provenance.GrammarTest do
         "chainId" => "edge-1",
         "fromSeq" => 1,
         "toSeq" => 9,
-        "headDigest" => "sha256:" <> String.duplicate("0", 64),
-        "rootKey" => "key:ed25519:sha256:" <> String.duplicate("1", 64)
+        "headDigest" => "sha384:" <> String.duplicate("0", 96),
+        "rootKey" => "key:ml-dsa-87:sha384:" <> String.duplicate("1", 96)
       }
 
       assert :ok = Grammar.validate(compiled, kind, body)
@@ -268,7 +268,7 @@ defmodule Recurse.Provenance.GrammarTest do
                Grammar.validate(compiled, kind, %{
                  body
                  | "chainId" => "edge 1",
-                   "headDigest" => "sha256:xyz",
+                   "headDigest" => "sha384:xyz",
                    "fromSeq" => 10
                })
 
@@ -293,8 +293,8 @@ defmodule Recurse.Provenance.GrammarTest do
       kind = "core.r5e.io/v1/Endorsement"
 
       body = %{
-        "subject" => "key:ed25519:sha256:" <> String.duplicate("2", 64),
-        "subjectKey" => %{"algorithm" => "ed25519", "bytes" => "AAAA"},
+        "subject" => "key:ml-dsa-87:sha384:" <> String.duplicate("2", 96),
+        "subjectKey" => %{"algorithm" => "ml-dsa-87", "bytes" => "AAAA"},
         "kinds" => ["*"],
         "mayIssue" => true,
         "notBefore" => "2026-11-10T00:00:00Z",

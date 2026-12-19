@@ -29,7 +29,7 @@ defmodule RecurseBroker.MixProject do
       config_path: "../../config/config.exs",
       deps_path: "../../deps",
       lockfile: "../../mix.lock",
-      elixir: "~> 1.19",
+      elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps()
@@ -63,29 +63,25 @@ defmodule RecurseBroker.MixProject do
       {:recurse_shared, in_umbrella: true},
       # HTTP server for the broker endpoint (POST /token/exchange,
       # GET /oidc/jwks, GET /healthz).
-      {:bandit, "~> 1.7"},
-      {:plug, "~> 1.19"},
+      {:bandit, "~> 1.15"},
+      {:plug, "~> 1.20"},
       # JWT sign + verify — customer id_token verification and
       # X-Observed-Identity minting. Alg allowlist enforced per FR-007 / D2.
-      {:jose, "~> 1.11"},
+      {:jose, "~> 1.11.13"},
       # OIDC discovery + JWKS fetch (HTTP client over Finch under the hood).
-      {:req, "~> 0.5"},
+      {:req, "~> 0.7"},
       # Optional Finch pool (`:broker_jwks_pool`) started by
       # `RecurseBroker.Application` only when `:jwks_finch_pool` app env is
       # truthy. Req requires `:finch` as a runtime dep (transitively), so
       # this is a no-op addition in practice — listed explicitly so the
       # broker can name its own pool without relying on Req's default.
-      {:finch, "~> 0.19"},
-      # JSON encoding. Elixir 1.19 ships a built-in `JSON` module; Jason
-      # retained for now until the JCS / JOSE / Plug stack all converge on
-      # the built-in. Revisit in a dedicated cleanup pass.
-      {:jason, "~> 1.4"},
+      {:finch, "~> 0.25"},
       # YAML parser for `broker-role-mapping.yaml` (see
       # `RecurseBroker.RoleMapper` + `contracts/recurse_broker_api.md`
       # "broker-role-mapping.yaml schema"). yaml_elixir is the active
       # modern wrapper — yamerl directly is avoided for its
       # charlist-vs-binary ergonomics.
-      {:yaml_elixir, "~> 2.11"},
+      {:yaml_elixir, "~> 2.13"},
       # Test-only.
       {:stream_data, "~> 1.3", only: :test},
       {:mox, "~> 1.2", only: :test}

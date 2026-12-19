@@ -191,6 +191,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.SharedTest do
 
     test "binary frames surface as :unexpected_binary AND accumulate" do
       buf = Shared.ws_frame_buffer_new()
+
       {buf, [{:unexpected_binary, <<1, 2, 3>>}]} =
         Shared.ws_frame_buffer_push(buf, {:binary, <<1, 2, 3>>})
 
@@ -279,6 +280,19 @@ defmodule Recurse.Shared.LlmProxy.Parsers.SharedTest do
     test "non-binary push is a no-op" do
       buf = Shared.json_buffer_new() |> Shared.json_buffer_push("ok")
       assert ^buf = Shared.json_buffer_push(buf, :not_a_binary)
+    end
+
+    test "unexpected_sequence error omits raw buffer contents (no secret leakage)" do
+      secret = "TOP_SECRET_CREDENTIAL_9f8e7d"
+      # Lone high surrogate at EOF fails every partial-JSON extension probe,
+      # hitting the :unexpected_sequence classification branch.
+      buf =
+        Shared.json_buffer_new()
+        |> Shared.json_buffer_push(~s({"secret":"#{secret}","x":"\\uD800"))
+
+      assert {:error, {:unexpected_sequence, pos}} = Shared.json_buffer_try_decode(buf)
+      assert is_integer(pos)
+      refute inspect({:error, {:unexpected_sequence, pos}}) =~ secret
     end
   end
 end

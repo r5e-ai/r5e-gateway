@@ -31,8 +31,8 @@ defmodule Recurse.Gateway.LlmProxy.BodyHasherTest do
     test "empty input hashes to SHA-256 of empty string" do
       hash = BodyHasher.init() |> BodyHasher.final()
 
-      assert hash == :crypto.hash(:sha256, "")
-      assert byte_size(hash) == 32
+      assert hash == :crypto.hash(:sha384, "")
+      assert byte_size(hash) == 48
     end
 
     test "single-shot hash of 'hello' matches :crypto.hash" do
@@ -41,7 +41,7 @@ defmodule Recurse.Gateway.LlmProxy.BodyHasherTest do
         |> BodyHasher.update("hello")
         |> BodyHasher.final()
 
-      assert hash == :crypto.hash(:sha256, "hello")
+      assert hash == :crypto.hash(:sha384, "hello")
     end
 
     test "two-update equivalent to single-shot of concatenation" do
@@ -51,7 +51,7 @@ defmodule Recurse.Gateway.LlmProxy.BodyHasherTest do
         |> BodyHasher.update("bar")
         |> BodyHasher.final()
 
-      assert streamed == :crypto.hash(:sha256, "foobar")
+      assert streamed == :crypto.hash(:sha384, "foobar")
     end
 
     test "multiple updates with binary chunks of varying sizes" do
@@ -63,7 +63,7 @@ defmodule Recurse.Gateway.LlmProxy.BodyHasherTest do
         |> BodyHasher.update(<<4, 5, 6, 7>>)
         |> BodyHasher.final()
 
-      assert streamed == :crypto.hash(:sha256, <<0, 1, 2, 3, 4, 5, 6, 7>>)
+      assert streamed == :crypto.hash(:sha384, <<0, 1, 2, 3, 4, 5, 6, 7>>)
     end
 
     test "different inputs produce different hashes" do
@@ -83,9 +83,11 @@ defmodule Recurse.Gateway.LlmProxy.BodyHasherTest do
     different chunking yet must compute the same hash.
     """
     property "streaming hash equals single-shot hash regardless of chunking" do
-      check all bytes <- StreamData.binary(min_length: 0, max_length: 4096),
-                chunk_sizes <- chunking_strategy(byte_size(bytes)),
-                max_runs: 200 do
+      check all(
+              bytes <- StreamData.binary(min_length: 0, max_length: 4096),
+              chunk_sizes <- chunking_strategy(byte_size(bytes)),
+              max_runs: 200
+            ) do
         chunks = chunkify(bytes, chunk_sizes)
 
         # Sanity: chunks reassemble to the original.
@@ -95,20 +97,20 @@ defmodule Recurse.Gateway.LlmProxy.BodyHasherTest do
           Enum.reduce(chunks, BodyHasher.init(), &BodyHasher.update(&2, &1))
           |> BodyHasher.final()
 
-        single_shot = :crypto.hash(:sha256, bytes)
+        single_shot = :crypto.hash(:sha384, bytes)
 
         assert streamed == single_shot
       end
     end
 
     property "result is always exactly 32 bytes" do
-      check all bytes <- StreamData.binary(max_length: 1024) do
+      check all(bytes <- StreamData.binary(max_length: 1024)) do
         hash =
           BodyHasher.init()
           |> BodyHasher.update(bytes)
           |> BodyHasher.final()
 
-        assert byte_size(hash) == 32
+        assert byte_size(hash) == 48
       end
     end
   end
@@ -161,7 +163,7 @@ defmodule Recurse.Gateway.LlmProxy.BodyHasherTest do
 
   defp do_chunkify(bytes, [n | rest_sizes], acc) do
     case bytes do
-      <<chunk::binary-size(n), rest::binary>> ->
+      <<chunk::binary-size(^n), rest::binary>> ->
         do_chunkify(rest, rest_sizes, [chunk | acc])
 
       _ ->

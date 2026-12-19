@@ -178,7 +178,7 @@ defmodule Recurse.Gateway.Identity.JwksCache do
   @spec start_link(init_opts()) :: GenServer.on_start()
   def start_link(opts \\ []) do
     name = Keyword.get(opts, :name, __MODULE__)
-    GenServer.start_link(__MODULE__, opts, name: name)
+    GenServer.start_link(__MODULE__, opts, name: name, hibernate_after: 30_000)
   end
 
   @doc """
@@ -241,6 +241,7 @@ defmodule Recurse.Gateway.Identity.JwksCache do
 
   @impl GenServer
   def init(opts) do
+    Process.set_label(:recurse_jwks_cache)
     issuers = Keyword.get(opts, :issuers, [])
     finch_pool = Keyword.get(opts, :finch_pool, @default_finch_pool)
     task_supervisor = Keyword.get(opts, :task_supervisor, Task.Supervisor)

@@ -63,10 +63,10 @@ defmodule Recurse.Gateway.LlmProxy.BodyHasher do
   @opaque t :: :crypto.hash_state()
 
   @doc """
-  Initialise a new SHA-256 streaming hasher.
+  Initialise a new SHA-384 streaming hasher.
   """
   @spec init() :: t()
-  def init, do: :crypto.hash_init(:sha256)
+  def init, do: :crypto.hash_init(:sha384)
 
   @doc """
   Append `bytes` to the hasher's running digest.
@@ -80,12 +80,12 @@ defmodule Recurse.Gateway.LlmProxy.BodyHasher do
   end
 
   @doc """
-  Finalise the hasher and return the SHA-256 digest as 32 raw bytes.
+  Finalise the hasher and return the SHA-384 digest as 48 raw bytes.
 
   After `final/1` the state is consumed and MUST NOT be used for
   further `update/2` calls.
   """
-  @spec final(t()) :: <<_::256>>
+  @spec final(t()) :: <<_::384>>
   def final(state) do
     :crypto.hash_final(state)
   end

@@ -275,8 +275,24 @@ defmodule Recurse.Provenance.Store.Memory do
   def get_key(store, key_id), do: Agent.get(store, &Map.fetch(&1.keys, key_id))
 
   @impl true
-  def put_blob(store, ref, content),
-    do: Agent.update(store, &put_in(&1.blobs[ref], bytes(content)))
+  def put_blob(store, ref, {:file, path}) do
+    case File.read(path) do
+      {:ok, binary} ->
+        Agent.update(store, &put_in(&1.blobs[ref], binary))
+
+      {:error, :enoent} ->
+        # A sibling partition's shipper may have already stored and removed the
+        # shared staged content file for the same content ref.
+        if match?({:ok, _}, get_blob(store, ref)), do: :ok, else: {:error, :enoent}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  def put_blob(store, ref, binary) when is_binary(binary) do
+    Agent.update(store, &put_in(&1.blobs[ref], binary))
+  end
 
   defp bytes({:file, path}), do: File.read!(path)
   defp bytes(binary) when is_binary(binary), do: binary

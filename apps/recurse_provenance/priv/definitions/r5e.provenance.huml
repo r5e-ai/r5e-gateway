@@ -335,8 +335,7 @@ kinds::
       additionalProperties: false
       required::
         - "seals"
-      nonEmpty::
-        - "seals"
+      nonEmpty:: "seals", "crossSuiteCitations"
       properties::
         seals::
           type: "array"
@@ -347,6 +346,39 @@ kinds::
           use: "core.EvidenceRef"
         snapshot::
           use: "Snapshot"
+        crossSuiteCitations::
+          type: "array"
+          unique: true
+          description: "Typed citations to sealed heads on chains using another cryptographic suite revision. Proves commitment only from this checkpoint's signing point; old-tree membership is not established unless verified against an independently retained anchor."
+          items::
+            type: "object"
+            additionalProperties: false
+            required:: "suite", "chain", "stream", "treeSize", "root"
+            properties::
+              suite::
+                type: "string"
+                description: "The cryptographic suite revision of the cited chain."
+                pattern: "^[a-z0-9][a-z0-9.-]*/[a-z0-9][a-z0-9-]*$"
+              chain::
+                type: "string"
+                description: "The cited chain's name (its founding Deployment evidence reference in the cited suite's hash algorithm)."
+                pattern: "^evidence:[a-z0-9-]+:[0-9a-f]+$"
+              stream::
+                type: "string"
+                description: "The cited stream URI on the foreign chain."
+                pattern: "^[A-Za-z][A-Za-z0-9+.-]*:[^\\s]+$"
+              treeSize::
+                type: "integer"
+                description: "Number of leaves in the cited Merkle tree."
+                minimum: 1
+              root::
+                type: "string"
+                description: "The hash-tagged Merkle root of the cited tree in the cited suite's hash algorithm."
+                pattern: "^[a-z0-9-]+:[0-9a-f]+$"
+              seal::
+                type: "string"
+                description: "Optional reference of the EpochSeal record committing to this head on the cited chain."
+                pattern: "^evidence:[a-z0-9-]+:[0-9a-f]+$"
 
   RetentionHold::
     substrate: "event"
@@ -732,7 +764,7 @@ kinds::
     description: "The first record of a deployment's start stream. Signed by the bootstrap key the node made for itself, before any customer key exists. It states which published definitions the node built itself from, which is the exact version of the API, and carries the bootstrap key."
     schema::
       additionalProperties: false
-      required:: "deployment", "bootstrap", "bootstrapKey", "publication", "publisher", "definitions"
+      required:: "deployment", "bootstrap", "bootstrapKey", "publication", "publisher", "definitions", "suite"
       nonEmpty::
         - "definitions"
       properties::
@@ -740,6 +772,10 @@ kinds::
           type: "string"
           description: "The deployment's name, as it appears in its stream names."
           pattern: "^[a-z0-9][a-z0-9-]*$"
+        suite::
+          type: "string"
+          description: "The immutable cryptographic suite revision governing this chain's hashes, key ids, signatures, and Merkle trees."
+          pattern: "^[a-z0-9][a-z0-9.-]*/[a-z0-9][a-z0-9-]*$"
         bootstrap::
           use: "core.KeyId"
           matchesSigner: 1
@@ -815,6 +851,7 @@ kinds::
           type: "integer"
           description: "How many of the roots must act together to change these terms."
           minimum: 1
+          maximum: 16
         recoveryKeys::
           type: "array"
           unique: true
@@ -889,6 +926,7 @@ kinds::
         threshold::
           type: "integer"
           minimum: 1
+          maximum: 16
         recoveryKeys::
           type: "array"
           unique: true

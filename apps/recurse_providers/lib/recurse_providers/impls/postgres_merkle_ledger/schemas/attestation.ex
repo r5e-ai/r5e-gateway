@@ -116,7 +116,7 @@ defmodule Recurse.Providers.Impls.PostgresMerkleLedger.Schemas.Attestation do
 
   @primary_key {:run_id, :binary_id, autogenerate: true}
   @foreign_key_type :binary_id
-  @derive {Jason.Encoder,
+  @derive {JSON.Encoder,
            only: [
              :run_id,
              :session_id,

@@ -11,13 +11,14 @@ defmodule Recurse.Provenance.Grammar.CompilerAndValidateTest do
   # Manifest references of the fixture packages. They change whenever a
   # fixture's content changes, and for no other reason.
   @expected_manifest_refs %{
-    "r5e.core" => "bytes:sha256:c427e38e1e48cd26d9504cb754f93dc50c6bcedb9e2fcdd8fe4ca2ffe0bf1a70",
+    "r5e.core" =>
+      "bytes:sha384:39341f8201c28751176e1a7871b256bbb179f3d780e357fef517e27034c8b5a7c2483193b596a7f876907b7eb9a9469b",
     "r5e.enterprise" =>
-      "bytes:sha256:c93737fb0aa441062f677f75d88b9dac3512d21693ed126a4a26b1f526c8137d",
+      "bytes:sha384:8bf703fdd6528748ca7ddea511c1098973f765e8510de8ad6d44f1fc6512d3e42300b85418b40fd7c61c63cf564d3040",
     "r5e.harmony" =>
-      "bytes:sha256:df8b92bdf52905b91eb9e1e6ed83ca53bb65b1809e0b17d198a5b8ae41c5924d",
+      "bytes:sha384:e8762719374cc8ee77f23b056a8db2e8350296f9f99d122aced5763ab37849259aba22a0ba37b676a0dbf788a5efb091",
     "r5e.examples" =>
-      "bytes:sha256:32237d80df97e2ce656bd05e182a183e36d40727ca911210e3c9d69d18c864ec"
+      "bytes:sha384:0ba546bbd95e46572d155502d2ef9bc50c2306e50cc8c880c969295461572b2d0d84fc10b67f9cda9d1e2a42557cf7c7"
   }
 
   setup_all do
@@ -164,8 +165,8 @@ defmodule Recurse.Provenance.Grammar.CompilerAndValidateTest do
       assert manifest.bytes == RecurseVerify.Canonical.encode(manifest.value)
 
       assert manifest.ref ==
-               "bytes:sha256:" <>
-                 Base.encode16(:crypto.hash(:sha256, manifest.bytes), case: :lower)
+               "bytes:sha384:" <>
+                 Base.encode16(:crypto.hash(:sha384, manifest.bytes), case: :lower)
 
       # The authored package is unhydrated: `use:` and `extends` are still as written.
       assert get_in(manifest.value, [
@@ -370,13 +371,13 @@ defmodule Recurse.Provenance.Grammar.CompilerAndValidateTest do
 
     test "a field bound to a signer is checked once the signers are known", %{state: state} do
       succession = state.compiled["core.r5e.io/v1/Succession"].validator
-      old = "key:ed25519:sha256:" <> String.duplicate("a", 64)
-      new = "key:ed25519:sha256:" <> String.duplicate("b", 64)
+      old = "key:ml-dsa-87:sha384:" <> String.duplicate("a", 96)
+      new = "key:ml-dsa-87:sha384:" <> String.duplicate("b", 96)
 
       body = %{
         "predecessor" => old,
         "successor" => new,
-        "successorKey" => %{"algorithm" => "ed25519", "bytes" => "AAAA"}
+        "successorKey" => %{"algorithm" => "ml-dsa-87", "bytes" => "AAAA"}
       }
 
       assert :ok = Validate.validate(succession, body)
@@ -454,7 +455,7 @@ defmodule Recurse.Provenance.Grammar.CompilerAndValidateTest do
         }
       }
 
-      for algorithm <- ["ed25519", "es256", "es384"] do
+      for algorithm <- ["ml-dsa-87", "es384"] do
         signer = Recurse.Provenance.Key.generate(algorithm)
         key = %{"algorithm" => algorithm, "bytes" => Base.encode64(signer.public_key)}
         other = Recurse.Provenance.Key.generate(algorithm)
@@ -467,8 +468,8 @@ defmodule Recurse.Provenance.Grammar.CompilerAndValidateTest do
 
       assert {:error, violations} =
                Validate.validate(schema, %{
-                 "id" => "key:ed25519:sha256:" <> String.duplicate("a", 64),
-                 "key" => %{"algorithm" => "ed25519", "bytes" => "AAAA"}
+                 "id" => "key:ml-dsa-87:sha384:" <> String.duplicate("a", 96),
+                 "key" => %{"algorithm" => "ml-dsa-87", "bytes" => "AAAA"}
                })
 
       assert Enum.map(violations, & &1.code) |> Enum.sort() ==
@@ -871,8 +872,8 @@ defmodule Recurse.Provenance.Grammar.CompilerAndValidateTest do
 
       # The publication-based forms are no longer definition references.
       for old <- [
-            "event:sha256:" <> String.duplicate("a", 64) <> "#core.r5e.io/v1/Artifact",
-            "foundation:sha256:" <> String.duplicate("a", 64) <> "#core.r5e.io/v1/Artifact"
+            "event:sha384:" <> String.duplicate("a", 96) <> "#core.r5e.io/v1/Artifact",
+            "foundation:sha384:" <> String.duplicate("a", 96) <> "#core.r5e.io/v1/Artifact"
           ] do
         assert {:error, "expected_definition_ref"} =
                  Validate.check_ref(old, %{"definition" => true})
@@ -889,7 +890,7 @@ defmodule Recurse.Provenance.Grammar.CompilerAndValidateTest do
 
       # `event:` and `bytes:` references keep their form.
       assert :ok =
-               Validate.check_ref("event:sha256:" <> String.duplicate("c", 64), %{"event" => "*"})
+               Validate.check_ref("event:sha384:" <> String.duplicate("c", 96), %{"event" => "*"})
 
       byte_schema = %{"type" => ["ref"], "ref" => %{"bytes" => true}}
       assert :ok = Schema.check_coherence(byte_schema, "contentRef")
@@ -1118,7 +1119,7 @@ defmodule Recurse.Provenance.Grammar.CompilerAndValidateTest do
       cas = st.compiled["core.r5e.io/v1/CasObject"].validator
 
       good = %{
-        "address" => "bytes:sha256:" <> String.duplicate("a", 64),
+        "address" => "bytes:sha384:" <> String.duplicate("a", 96),
         "size" => 1,
         "mediaType" => "text/plain",
         "retention" => "standard"
@@ -1131,11 +1132,11 @@ defmodule Recurse.Provenance.Grammar.CompilerAndValidateTest do
 
       assert Schema.strict_end_pattern("^a$|[$]\\$") == "^a\\z|[$]\\$"
 
-      event = "event:sha256:" <> String.duplicate("a", 64)
+      event = "event:sha384:" <> String.duplicate("a", 96)
       cross = %{"crossChain" => true, "event" => "*"}
 
-      c1 = "evidence:sha256:" <> String.duplicate("1", 64)
-      c2 = "evidence:sha256:" <> String.duplicate("2", 64)
+      c1 = "evidence:sha384:" <> String.duplicate("1", 96)
+      c2 = "evidence:sha384:" <> String.duplicate("2", 96)
 
       assert :ok = Validate.check_ref("chain:" <> c1 <> "/" <> event, cross)
 
@@ -1161,12 +1162,12 @@ defmodule Recurse.Provenance.Grammar.CompilerAndValidateTest do
       cs = st.compiled
 
       art_base = %{
-        "contentRef" => "bytes:sha256:" <> String.duplicate("b", 64),
+        "contentRef" => "bytes:sha384:" <> String.duplicate("b", 96),
         "mediaType" => "text/markdown",
         "size" => 42
       }
 
-      ev = "event:sha256:" <> String.duplicate("c", 64)
+      ev = "event:sha384:" <> String.duplicate("c", 96)
 
       rs_ck = cs["harmony.r5e.io/v1/ReviewSynthesis"]
 
@@ -1207,7 +1208,7 @@ defmodule Recurse.Provenance.Grammar.CompilerAndValidateTest do
 
       # Principal, Endorsement and Badge no longer bind fields to signing
       # keys; their shape is still checked.
-      kid = "key:ed25519:sha256:" <> String.duplicate("d", 64)
+      kid = "key:ml-dsa-87:sha384:" <> String.duplicate("d", 96)
 
       assert :ok =
                Validate.validate(cs["core.r5e.io/v1/Principal"].validator, %{
@@ -1218,7 +1219,7 @@ defmodule Recurse.Provenance.Grammar.CompilerAndValidateTest do
 
       badge_body = %{
         "subject" => kid,
-        "subjectKey" => %{"algorithm" => "ed25519", "bytes" => "AAAA"},
+        "subjectKey" => %{"algorithm" => "ml-dsa-87", "bytes" => "AAAA"},
         "subjectKind" => "agent",
         "kinds" => ["harmony.r5e.io/v1/WorkProduct"],
         "mayIssue" => false,

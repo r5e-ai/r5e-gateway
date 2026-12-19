@@ -94,7 +94,7 @@ defmodule Recurse.Gateway.Provenance.Admission do
 
     with {:ok, id} <- session_id(request["clientSessionId"]),
          session = SessionName.for(URI.decode(tenant), principal, id),
-         {:ok, _parts} <- SessionName.parts(session) || :error,
+         {:ok, _parts} <- SessionName.parts(session),
          :ok <- Runtime.flush() do
       case anchor(info, session) do
         nil ->
@@ -638,15 +638,17 @@ defmodule Recurse.Gateway.Provenance.Admission do
           {:ok, [trusted_chain: chain]}
 
         {false, _, %{records: records}} ->
-          tops =
-            for %{"envelope" => envelope} <- records,
-                {:ok, %{evidence: %{"kind" => "Endorsement", "issuer" => issuer, "body" => body}}} <-
-                  [Envelope.open(envelope)],
-                is_nil(body["parent"]),
-                uniq: true,
-                do: issuer
+          deployment_ref =
+            Enum.find_value(records, fn %{"envelope" => envelope} ->
+              case Envelope.open(envelope) do
+                {:ok, %{ref: ref, evidence: %{"kind" => "Deployment"}}} -> ref
+                _ -> nil
+              end
+            end)
 
-          {:ok, [trusted_roots: tops]}
+          if is_binary(deployment_ref),
+            do: {:ok, [trusted_chain: deployment_ref]},
+            else: {:error, :gateway_has_no_endorsement}
 
         _ ->
           {:error, :gateway_has_no_endorsement}
@@ -988,7 +990,7 @@ defmodule Recurse.Gateway.Provenance.Admission do
   def revoke_badge(ref, reason) when is_binary(reason) and reason != "" do
     %{store: {module, handle}} = info = Runtime.info()
 
-    with {:ok, %{"subject" => subject}} <- badge(ref) || {:error, :no_such_badge},
+    with {:ok, %{"subject" => subject}} <- badge(ref),
          :ok <- Runtime.flush(),
          {:ok, _seals} <- Runtime.seal(),
          {:ok, %{ref: schema_ref}} <- Definitions.fetch(path("Revocation")),

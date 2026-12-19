@@ -16,7 +16,7 @@ defmodule Recurse.Providers.Schemas.ParserDriftEvent do
 
   @sample_max_bytes 200
 
-  @derive {Jason.Encoder,
+  @derive {JSON.Encoder,
            only: [
              :id,
              :tenant_id,
@@ -29,13 +29,13 @@ defmodule Recurse.Providers.Schemas.ParserDriftEvent do
            ]}
 
   schema "parser_drift_events" do
-    field :tenant_id, :string
-    field :api_format, :string
-    field :event_type, :string
-    field :sample_redacted, :string
-    field :first_seen, :utc_datetime_usec
-    field :last_seen, :utc_datetime_usec
-    field :count, :integer, default: 1
+    field(:tenant_id, :string)
+    field(:api_format, :string)
+    field(:event_type, :string)
+    field(:sample_redacted, :string)
+    field(:first_seen, :utc_datetime_usec)
+    field(:last_seen, :utc_datetime_usec)
+    field(:count, :integer, default: 1)
 
     timestamps(type: :utc_datetime_usec)
   end
@@ -48,7 +48,15 @@ defmodule Recurse.Providers.Schemas.ParserDriftEvent do
   @spec changeset(t(), map()) :: Ecto.Changeset.t()
   def changeset(%__MODULE__{} = row, attrs) do
     row
-    |> cast(attrs, [:tenant_id, :api_format, :event_type, :sample_redacted, :first_seen, :last_seen, :count])
+    |> cast(attrs, [
+      :tenant_id,
+      :api_format,
+      :event_type,
+      :sample_redacted,
+      :first_seen,
+      :last_seen,
+      :count
+    ])
     |> update_change(:sample_redacted, &truncate_sample/1)
     |> validate_required(@required)
     |> validate_length(:event_type, min: 1, max: 255)

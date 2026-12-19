@@ -81,8 +81,6 @@ defmodule Recurse.Gateway.Admin.SessionTimelineHandler do
   alias Recurse.Providers.Repo
   alias Recurse.Shared.IdentityContext
 
-  require Logger
-
   @action "Recurse::Action::\"DashboardQuery\""
   @default_limit 100
   @max_limit 500
@@ -140,7 +138,10 @@ defmodule Recurse.Gateway.Admin.SessionTimelineHandler do
         Authz.send_bad_request(conn_with_params, message)
 
       {:error, :invalid_cursor} ->
-        Authz.send_bad_request(conn_with_params, "cursor is malformed or not from a prior response")
+        Authz.send_bad_request(
+          conn_with_params,
+          "cursor is malformed or not from a prior response"
+        )
     end
   end
 
@@ -162,7 +163,11 @@ defmodule Recurse.Gateway.Admin.SessionTimelineHandler do
     Ecto.Query.CastError -> {:error, :session_not_found}
   end
 
-  defp enforce_tenant_scope(%IdentityContext{tenant_id: caller_tid}, %SessionSchema{tenant_id: sess_tid}, _conn)
+  defp enforce_tenant_scope(
+         %IdentityContext{tenant_id: caller_tid},
+         %SessionSchema{tenant_id: sess_tid},
+         _conn
+       )
        when caller_tid == sess_tid,
        do: :ok
 
@@ -210,10 +215,6 @@ defmodule Recurse.Gateway.Admin.SessionTimelineHandler do
 
       {:error, :invalid_cursor} ->
         Authz.send_bad_request(conn, "cursor is malformed or not from a prior response")
-
-      {:error, reason} ->
-        Logger.error(fn -> "session_timeline query failed: #{inspect(reason)}" end)
-        Authz.send_internal_error(conn, reason)
     end
   end
 
@@ -343,11 +344,13 @@ defmodule Recurse.Gateway.Admin.SessionTimelineHandler do
   # IdP `sub` claim; for service-account principals `account_id` is the
   # auditor-meaningful identifier. This mirrors the convention in
   # UiReceipts' principal_for/3.
-  defp principal_subject_from_ctx(%IdentityContext{principal: %{subject: sub}}) when is_binary(sub),
-    do: sub
+  defp principal_subject_from_ctx(%IdentityContext{principal: %{subject: sub}})
+       when is_binary(sub),
+       do: sub
 
-  defp principal_subject_from_ctx(%IdentityContext{principal: %{account_id: id}}) when is_binary(id),
-    do: id
+  defp principal_subject_from_ctx(%IdentityContext{principal: %{account_id: id}})
+       when is_binary(id),
+       do: id
 
   defp principal_subject_from_ctx(_), do: nil
 

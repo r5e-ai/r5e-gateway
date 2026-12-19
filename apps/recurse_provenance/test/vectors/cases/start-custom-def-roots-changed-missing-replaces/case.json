@@ -1,0 +1,16 @@
+{
+  "description": "Crafted bundle carrying a custom RootsChanged definition that drops 'replaces' from required + RootsChanged missing 'replaces' + off-stream RootChangeApproval must fail closed (core_definition_mismatch, invalid_start_record, approval_not_for_quorum_change) with zero panic.",
+  "minStartSeq": null,
+  "name": "start-custom-def-roots-changed-missing-replaces",
+  "trustedChain": "evidence:sha384:9c98fdb22d2499a30c3ffdef973e6fb30d4386242965025d2b640f14d69800f534afb4071544ef94b34c8a72ee03ad34",
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:cfb19079ee0b4321e06f5495d62a0c483649a165e76effee14eb54030c42b217a37cd8234a7f4b071464033a2fb8d247",
+    "bytes:sha384:d51182153da4e5fcc67eba77cbe2c12f4142f13397e9cdc8a33a47f9830a52243d9b10fe0018532e9034999c69bedbaf",
+    "bytes:sha384:f067335cbc79a50c4ce7e815f64ac0e556e2f37abec6f969f5a705ef9c72b9f2cf22e05f326a4253bb9c207c67d33169"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

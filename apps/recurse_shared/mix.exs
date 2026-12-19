@@ -20,7 +20,7 @@ defmodule RecurseShared.MixProject do
       config_path: "../../config/config.exs",
       deps_path: "../../deps",
       lockfile: "../../mix.lock",
-      elixir: "~> 1.19",
+      elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       deps: deps()
     ]
@@ -35,13 +35,17 @@ defmodule RecurseShared.MixProject do
 
   defp deps do
     [
+      # Sole canonical JSON encoder (SETTLED 5.18 / KS-2) shared with
+      # `recurse_provenance` and the independent verifier.
+      {:recurse_verify,
+       path: System.get_env("R5E_CORE_VERIFIER_PATH", "../../vendor/recurse_verify")},
       # NIF bridge for Cedar (FR-039) + SPIFFE (D7).
-      {:rustler, "~> 0.37"},
+      {:rustler, "~> 0.38"},
       # JWT / DSSE signing.
-      {:jose, "~> 1.11"},
+      {:jose, "~> 1.11.13"},
       # YAML parser for deployment config files. Gateway uses the shared
       # wrapper to keep parser-module calls out of ProviderNeutrality scope.
-      {:yaml_elixir, "~> 2.11"},
+      {:yaml_elixir, "~> 2.13"},
       # Intra-node Gateway <-> Runtime message bus (FR-034).
       {:phoenix_pubsub, "~> 2.1"},
       # Observability.
@@ -54,7 +58,7 @@ defmodule RecurseShared.MixProject do
       # `lib/` rather than a `mix` task path because Credo discovers checks
       # at runtime via `requires` in `.credo.exs`; it must compile in the
       # same env where Credo runs.
-      {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
+      {:credo, "~> 1.7.19", only: [:dev, :test], runtime: false}
     ]
   end
 end

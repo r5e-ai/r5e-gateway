@@ -546,12 +546,21 @@ defmodule Recurse.Gateway.Evidence.ApiHandler do
   def verify(%Plug.Conn{body_params: %{"bundle" => bundle} = body} = conn) when is_map(bundle) do
     trusted = body["trustedProfiles"] || []
     publishers = body["trustedPublishers"] || []
+    endorsers = body["r5eEndorsers"] || []
     roots = body["trustedRoots"]
     chain = body["trustedChain"]
     minimum = body["minStartSeq"]
+    profile = body["profile"]
+
+    suite =
+      case profile do
+        "r5e-api" -> Recurse.Provenance.Suite.legacy_v2_sha256()
+        nil -> Recurse.Provenance.Suite.cnsa2_v1()
+        _ -> :invalid
+      end
 
     key_ids? = fn list ->
-      is_list(list) and Enum.all?(list, &match?({:ok, _}, Key.algorithm_of(&1)))
+      is_list(list) and Enum.all?(list, &match?({:ok, _}, Key.algorithm_of(&1, suite)))
     end
 
     # A publisher is a key id, or a key id believed about named domains
@@ -562,10 +571,10 @@ defmodule Recurse.Gateway.Evidence.ApiHandler do
           entry when is_binary(entry) ->
             case String.split(entry, "=", parts: 2) do
               [key] ->
-                match?({:ok, _}, Key.algorithm_of(key))
+                match?({:ok, _}, Key.algorithm_of(key, suite))
 
               [key, domains] ->
-                match?({:ok, _}, Key.algorithm_of(key)) and
+                match?({:ok, _}, Key.algorithm_of(key, suite)) and
                   Regex.match?(
                     ~r/\A[a-z0-9-]+(\.[a-z0-9-]+)*(,[a-z0-9-]+(\.[a-z0-9-]+)*)*\z/,
                     domains
@@ -577,9 +586,21 @@ defmodule Recurse.Gateway.Evidence.ApiHandler do
         end)
     end
 
-    if is_list(trusted) and Enum.all?(trusted, &Ref.valid?(&1, :bytes)) and
-         publishers?.(publishers) and (is_nil(roots) or key_ids?.(roots)) and
-         (is_nil(chain) or Ref.valid?(chain, :evidence)) and not (roots != nil and chain != nil) and
+    roots_ok? =
+      case {profile, roots, chain} do
+        {nil, nil, _} -> true
+        {nil, [_ | _], c} when is_binary(c) -> key_ids?.(roots)
+        {nil, _, _} -> false
+        {"r5e-api", nil, _} -> true
+        {"r5e-api", r, nil} -> key_ids?.(r)
+        {"r5e-api", _, _} -> false
+        _ -> false
+      end
+
+    if suite != :invalid and
+         is_list(trusted) and Enum.all?(trusted, &Ref.valid?(&1, :bytes, suite)) and
+         publishers?.(publishers) and key_ids?.(endorsers) and roots_ok? and
+         (is_nil(chain) or Ref.valid?(chain, :evidence, suite)) and
          (is_nil(minimum) or (is_integer(minimum) and minimum >= 2)) do
       # Verification reads nothing of this deployment's, so the tenant
       # rule does not apply; the caller only has to be allowed to read.
@@ -592,9 +613,11 @@ defmodule Recurse.Gateway.Evidence.ApiHandler do
               Export.verify(bundle,
                 trusted_profiles: trusted,
                 trusted_publishers: publishers,
+                r5e_endorsers: endorsers,
                 trusted_roots: roots,
                 trusted_chain: chain,
-                min_start_seq: minimum
+                min_start_seq: minimum,
+                profile: profile
               )
             )
           )
@@ -605,8 +628,9 @@ defmodule Recurse.Gateway.Evidence.ApiHandler do
     else
       bad_request(
         conn,
-        "trustedProfiles must be bytes: references; trustedPublishers and trustedRoots key ids; " <>
-          "trustedChain an evidence: reference, given instead of trustedRoots; minStartSeq 2 or more"
+        "trustedProfiles must be bytes: references; trustedPublishers, r5eEndorsers and trustedRoots key ids; " <>
+          "trustedChain an evidence: reference (required whenever trustedRoots is given under cnsa2-v1); " <>
+          "minStartSeq 2 or more; profile omitted or \"r5e-api\""
       )
     end
   end

@@ -548,6 +548,331 @@ defmodule Recurse.Gateway.Admin.PolicyDraftsHandlerContractTest do
 
       assert conn.status == 400
     end
+
+    test "projects tool_args via shared typed Cedar projection (floats, nulls, inert __entity) and withholds errored forbid" do
+      jwt = mint_jwt("platform_operator")
+
+      cedar_source = ~S"""
+      permit (principal, action == Action::"invoke_tool", resource);
+
+      forbid (
+        principal,
+        action == Action::"invoke_tool",
+        resource == ToolUse::"trade"
+      ) when {
+        context has tool_args
+        && context.tool_args has amount
+        && context.tool_args.amount.lessThan(decimal("1.0"))
+      };
+      """
+
+      body =
+        JSON.encode!(%{
+          "cedar_source" => cedar_source,
+          "principal" => %{"kind" => "obo_human", "id" => "alice@corp"},
+          "action" => ~s(Action::"invoke_tool"),
+          "resource" => %{"kind" => "ToolUse", "id" => "trade"},
+          "context" => %{
+            "tool_args" => %{
+              "amount" => 0.7,
+              "note" => nil,
+              "owner" => %{"__entity" => %{"type" => "User", "id" => "admin"}}
+            }
+          }
+        })
+
+      conn =
+        :post
+        |> Plug.Test.conn("/v1/policy/simulate", body)
+        |> with_json(jwt)
+        |> PolicySimulateHandler.handle()
+
+      assert conn.status == 200
+      result = JSON.decode!(conn.resp_body)
+      assert result["decision"] == "deny"
+      assert result["policy_errors"] == []
+
+      errored_forbid_body =
+        JSON.encode!(%{
+          "cedar_source" => ~S"""
+          permit (principal, action == Action::"invoke_tool", resource);
+          forbid (principal, action == Action::"invoke_tool", resource == ToolUse::"trade")
+          when { context.tool_args.missing_field == "x" };
+          """,
+          "principal" => %{"kind" => "obo_human", "id" => "alice@corp"},
+          "action" => ~s(Action::"invoke_tool"),
+          "resource" => %{"kind" => "ToolUse", "id" => "trade"},
+          "context" => %{"tool_args" => %{"amount" => 2}}
+        })
+
+      conn2 =
+        :post
+        |> Plug.Test.conn("/v1/policy/simulate", errored_forbid_body)
+        |> with_json(jwt)
+        |> PolicySimulateHandler.handle()
+
+      assert conn2.status == 200
+      result2 = JSON.decode!(conn2.resp_body)
+      assert result2["decision"] == "deny"
+      assert result2["cedar_decision"] == "allow"
+      assert result2["schema_source"] == "none"
+      assert [%{"effect" => "forbid"}] = result2["policy_errors"]
+    end
+
+    test "labels schema_source explicitly and matches live StreamingProxy Cedar Decimal projection for declared number tool_schema" do
+      alias Recurse.Gateway.LlmProxy.StreamingProxy
+      alias Recurse.Gateway.Policy.Active
+      alias Recurse.Gateway.PolicyBundleRef
+      alias Recurse.Gateway.Test.MockHttpUpstream
+      alias Recurse.Providers.Schemas.LlmProviderConfig
+
+      jwt = mint_jwt("platform_operator")
+
+      cedar_source = ~S"""
+      permit (
+        principal,
+        action == Action::"invoke_tool",
+        resource == ToolUse::"pay"
+      ) when {
+        context has tool_args
+        && context.tool_args has amount
+        && context.tool_args.amount.lessThanOrEqual(decimal("500.5"))
+      };
+      """
+
+      pay_schema = %{
+        "type" => "object",
+        "properties" => %{"amount" => %{"type" => "number"}}
+      }
+
+      # 1. Operator-supplied tool_schema -> "operator_what_if", allows amount: 500 as Decimal!
+      sim_what_if_body =
+        JSON.encode!(%{
+          "cedar_source" => cedar_source,
+          "principal" => %{"kind" => "obo_human", "id" => "alice@corp"},
+          "action" => ~s(Action::"invoke_tool"),
+          "resource" => %{"kind" => "ToolUse", "id" => "pay"},
+          "tool_schema" => pay_schema,
+          "tool_args_raw_json" => ~s({"amount": 500}),
+          "context" => %{}
+        })
+
+      conn_what_if =
+        :post
+        |> Plug.Test.conn("/v1/policy/simulate", sim_what_if_body)
+        |> with_json(jwt)
+        |> PolicySimulateHandler.handle()
+
+      assert conn_what_if.status == 200
+      res_what_if = JSON.decode!(conn_what_if.resp_body)
+      assert res_what_if["decision"] == "allow"
+      assert res_what_if["schema_source"] == "operator_what_if"
+      assert res_what_if["policy_errors"] == []
+
+      # 2. Captured request schema -> "captured_request_schema", identical allow!
+      outbound_request = %{
+        "model" => "anthropic-test-model",
+        "max_tokens" => 64,
+        "tools" => [%{"name" => "pay", "input_schema" => pay_schema}],
+        "messages" => [%{"role" => "user", "content" => "pay 500"}]
+      }
+
+      sim_captured_body =
+        JSON.encode!(%{
+          "cedar_source" => cedar_source,
+          "principal" => %{"kind" => "obo_human", "id" => "alice@corp"},
+          "action" => ~s(Action::"invoke_tool"),
+          "resource" => %{"kind" => "ToolUse", "id" => "pay"},
+          "captured_request" => outbound_request,
+          "tool_args_raw_json" => ~s({"amount": 500}),
+          "context" => %{}
+        })
+
+      conn_captured =
+        :post
+        |> Plug.Test.conn("/v1/policy/simulate", sim_captured_body)
+        |> with_json(jwt)
+        |> PolicySimulateHandler.handle()
+
+      assert conn_captured.status == 200
+      res_captured = JSON.decode!(conn_captured.resp_body)
+      assert res_captured["decision"] == "allow"
+      assert res_captured["schema_source"] == "captured_request_schema"
+
+      # 3. Without schema -> "none" (amount: 500 stays Cedar Long, so decimal comparison fails/denies)
+      sim_none_body =
+        JSON.encode!(%{
+          "cedar_source" => cedar_source,
+          "principal" => %{"kind" => "obo_human", "id" => "alice@corp"},
+          "action" => ~s(Action::"invoke_tool"),
+          "resource" => %{"kind" => "ToolUse", "id" => "pay"},
+          "tool_args_raw_json" => ~s({"amount": 500}),
+          "context" => %{}
+        })
+
+      conn_none =
+        :post
+        |> Plug.Test.conn("/v1/policy/simulate", sim_none_body)
+        |> with_json(jwt)
+        |> PolicySimulateHandler.handle()
+
+      assert conn_none.status == 200
+      res_none = JSON.decode!(conn_none.resp_body)
+      assert res_none["decision"] == "deny"
+      assert res_none["schema_source"] == "none"
+
+      # 4. End-to-end live StreamingProxy with the exact same Cedar policy & outbound request tools:
+      #    500 is allowed (matching simulate allow!), while 600 is denied (matching simulate deny!).
+      previous_active = Active.current()
+
+      live_source =
+        case previous_active do
+          {:ok, %Active{bundle: %PolicyBundleRef{bundle_bytes: prev_bytes}}}
+          when is_binary(prev_bytes) ->
+            prev_bytes <> "\n" <> cedar_source
+
+          _ ->
+            cedar_source
+        end
+
+      hash = Recurse.Cedar.canonical_hash(live_source)
+
+      Active.update(%Active{
+        source: :filesystem,
+        source_ref: "simulate-live-parity",
+        loaded_at: DateTime.utc_now(),
+        bundle: %PolicyBundleRef{
+          bundle_id: Base.encode16(hash, case: :lower),
+          canonical_hash: hash,
+          loaded_at: DateTime.utc_now(),
+          evaluator_handle: live_source,
+          bundle_bytes: live_source
+        }
+      })
+
+      {:ok, upstream} = MockHttpUpstream.start()
+
+      on_exit(fn ->
+        MockHttpUpstream.stop(upstream)
+
+        case previous_active do
+          {:ok, active} -> Active.update(active)
+          _ -> Active.erase()
+        end
+      end)
+
+      cfg = %LlmProviderConfig{
+        tenant_id: @tenant_id,
+        provider: "anthropic",
+        upstream_host: "127.0.0.1",
+        upstream_port: upstream.port,
+        transport_modes: ["https-sse"],
+        auth_mode: :passthrough,
+        api_format: :anthropic_messages,
+        enabled: true,
+        metadata: %{"scheme" => "http"}
+      }
+
+      allow_resp =
+        JSON.encode!(%{
+          "id" => "msg_allow_500",
+          "type" => "message",
+          "role" => "assistant",
+          "model" => "anthropic-test-model",
+          "stop_reason" => "tool_use",
+          "usage" => %{"input_tokens" => 5, "output_tokens" => 5},
+          "content" => [
+            %{
+              "type" => "tool_use",
+              "id" => "toolu_allow_500",
+              "name" => "pay",
+              "input" => %{"amount" => 500}
+            }
+          ]
+        })
+
+      MockHttpUpstream.expect(upstream, fn c ->
+        c
+        |> Plug.Conn.put_resp_header("content-type", "application/json")
+        |> Plug.Conn.send_resp(200, allow_resp)
+      end)
+
+      req_conn =
+        Plug.Test.conn(:post, "/v1/messages", JSON.encode!(outbound_request))
+        |> Plug.Conn.put_req_header("content-type", "application/json")
+
+      live_allow =
+        StreamingProxy.proxy(req_conn, %{llm_provider_config: cfg, tenant_id: @tenant_id})
+
+      live_allow_body =
+        case live_allow.adapter do
+          {_, %{chunks: chunks}} when is_list(chunks) -> IO.iodata_to_binary(chunks)
+          {_, %{chunks: chunks}} when is_binary(chunks) -> chunks
+          _ -> live_allow.resp_body
+        end
+
+      # Live allow matches PolicySimulateHandler allow!
+      assert live_allow.status == 200
+      assert live_allow_body == allow_resp
+
+      # Now test amount: 600 -> BOTH live StreamingProxy AND PolicySimulateHandler deny!
+      sim_deny_body =
+        JSON.encode!(%{
+          "cedar_source" => cedar_source,
+          "principal" => %{"kind" => "obo_human", "id" => "alice@corp"},
+          "action" => ~s(Action::"invoke_tool"),
+          "resource" => %{"kind" => "ToolUse", "id" => "pay"},
+          "tool_schema" => pay_schema,
+          "tool_args_raw_json" => ~s({"amount": 600}),
+          "context" => %{}
+        })
+
+      conn_sim_deny =
+        :post
+        |> Plug.Test.conn("/v1/policy/simulate", sim_deny_body)
+        |> with_json(jwt)
+        |> PolicySimulateHandler.handle()
+
+      assert JSON.decode!(conn_sim_deny.resp_body)["decision"] == "deny"
+
+      deny_resp =
+        JSON.encode!(%{
+          "id" => "msg_deny_600",
+          "type" => "message",
+          "role" => "assistant",
+          "model" => "anthropic-test-model",
+          "stop_reason" => "tool_use",
+          "usage" => %{"input_tokens" => 5, "output_tokens" => 5},
+          "content" => [
+            %{
+              "type" => "tool_use",
+              "id" => "toolu_deny_600",
+              "name" => "pay",
+              "input" => %{"amount" => 600}
+            }
+          ]
+        })
+
+      MockHttpUpstream.expect(upstream, fn c ->
+        c
+        |> Plug.Conn.put_resp_header("content-type", "application/json")
+        |> Plug.Conn.send_resp(200, deny_resp)
+      end)
+
+      live_deny =
+        StreamingProxy.proxy(req_conn, %{llm_provider_config: cfg, tenant_id: @tenant_id})
+
+      live_deny_body =
+        case live_deny.adapter do
+          {_, %{chunks: chunks}} when is_list(chunks) -> IO.iodata_to_binary(chunks)
+          {_, %{chunks: chunks}} when is_binary(chunks) -> chunks
+          _ -> live_deny.resp_body
+        end
+
+      assert live_deny.status == 200
+      refute live_deny_body =~ ~s("type":"tool_use")
+      assert live_deny_body =~ ~s("stop_reason":"end_turn")
+    end
   end
 
   describe "BlastRadius engine — basic guarantees" do

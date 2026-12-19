@@ -1,0 +1,14 @@
+{
+  "description": "ChainStarted declaring unrecognized suite revision fails deterministically at Layer 1 with unsupported_suite_revision (no silent fallback).",
+  "minStartSeq": null,
+  "name": "unsupported-suite-revision",
+  "trustedChain": "evidence:sha384:c8ef3b95755a6d47949deaeb22c9795f5d727058a6307941a601b01a3d7641b408832ed8bfa0e86f4090ab9c25ec4259",
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:c4b8150eeed9df15226d3bef81569fbee5abdf8dc924ff4009f54fafff932596509fd08a1e467b01ed1d5b642d1acff5"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

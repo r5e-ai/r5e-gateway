@@ -197,6 +197,36 @@ defmodule Recurse.Gateway.Policy.EvaluatorTest do
 
       assert {:deny, _} = Evaluator.evaluate(bundle, ctx, chat_completion_request())
     end
+
+    test "passes %Principal{recurse_role: role} verbatim onto the Cedar principal entity for all principal kinds" do
+      policy = """
+      permit (
+        principal,
+        action == Recurse::Action::"ReadReceipts",
+        resource
+      ) when {
+        principal.recurse_role == "custom_audit_role"
+      };
+      """
+
+      canonical_hash = Recurse.Cedar.canonical_hash(policy)
+
+      bundle = %PolicyBundleRef{
+        bundle_id: Base.encode16(canonical_hash, case: :lower),
+        canonical_hash: canonical_hash,
+        loaded_at: DateTime.utc_now(),
+        evaluator_handle: policy,
+        bundle_bytes: policy
+      }
+
+      for kind <- [:obo_human, :service_account, :autonomous] do
+        matching_ctx = identity_context_with_role("custom_audit_role", kind: kind)
+        other_ctx = identity_context_with_role("other_role", kind: kind)
+
+        assert {:allow, _} = Evaluator.evaluate(bundle, matching_ctx, read_receipts_request())
+        assert {:deny, _} = Evaluator.evaluate(bundle, other_ctx, read_receipts_request())
+      end
+    end
   end
 
   describe "fail-closed on evaluator errors" do

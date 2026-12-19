@@ -18,7 +18,7 @@ defmodule Recurse.Gateway.Policy.ActiveTest do
   `:persistent_term` entry. We `erase/0` between tests.
   """
 
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true, group: :policy_active
   use ExUnitProperties
 
   alias Recurse.Gateway.Policy.Active

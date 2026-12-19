@@ -76,7 +76,7 @@ defmodule Recurse.Gateway.Personal.Policy do
         nonce,
         pop_sig_b64
       )
-      when alg in ["es256", "ed25519"] and is_binary(pub_b64) and is_binary(pop_sig_b64) do
+      when alg in ["ml-dsa-87", "es384"] and is_binary(pub_b64) and is_binary(pop_sig_b64) do
     message = "r5e.child-pairing-pop/v1:#{challenge_id}:#{nonce}"
 
     with {:ok, pub_bytes} <- Base.decode64(pub_b64),
@@ -228,42 +228,23 @@ defmodule Recurse.Gateway.Personal.Policy do
 
   defp resolve_erasure_household_id(_scope, _target_id, _body), do: nil
 
-  defp verify_raw_sig("ed25519", pub, message, sig) when byte_size(pub) == 32 do
-    :crypto.verify(:eddsa, :none, message, sig, [pub, :ed25519])
-  rescue
-    _ -> false
+  defp verify_raw_sig("ml-dsa-87", pub, message, sig)
+       when byte_size(pub) == 2592 and byte_size(sig) == 4627 do
+    Key.verify("ml-dsa-87", message, sig, pub)
   end
 
-  defp verify_raw_sig("es256", pub, message, sig) when byte_size(pub) == 65 do
-    # Accept raw IEEE P1363 (64 bytes r||s) or DER-encoded ECDSA signatures.
-    der = if byte_size(sig) == 64, do: raw_es256_to_der(sig), else: sig
-    :crypto.verify(:ecdsa, :sha256, message, der, [pub, :secp256r1])
-  rescue
-    _ -> false
+  defp verify_raw_sig("es384", pub, message, sig) when byte_size(pub) == 97 do
+    case byte_size(sig) do
+      96 ->
+        Key.verify("es384", message, sig, pub)
+
+      _ ->
+        case Key.es384_raw_from_der(sig) do
+          {:ok, raw} -> Key.verify("es384", message, raw, pub)
+          _ -> false
+        end
+    end
   end
 
   defp verify_raw_sig(_alg, _pub, _message, _sig), do: false
-
-  defp raw_es256_to_der(<<r::binary-size(32), s::binary-size(32)>>) do
-    r_int = der_integer(r)
-    s_int = der_integer(s)
-    seq = r_int <> s_int
-    <<0x30, byte_size(seq)>> <> seq
-  end
-
-  defp der_integer(bytes) do
-    stripped =
-      case :binary.decode_unsigned(bytes) do
-        0 -> <<0>>
-        n -> :binary.encode_unsigned(n)
-      end
-
-    padded =
-      case stripped do
-        <<first, _::binary>> when first >= 0x80 -> <<0, stripped::binary>>
-        _ -> stripped
-      end
-
-    <<0x02, byte_size(padded)>> <> padded
-  end
 end

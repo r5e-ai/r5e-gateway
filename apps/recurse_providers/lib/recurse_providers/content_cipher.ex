@@ -24,15 +24,17 @@ defmodule Recurse.Providers.ContentCipher do
   reference a record carries is the hash of the original bytes, so what
   comes back out is checked against it like any other content.
 
-  Format: the five bytes `R5EC2`, then the zstd-compressed content cut
+  Format: the five bytes `R5EC3`, then the zstd-compressed content cut
   into chunks, each a four-byte big-endian length followed by
-  AES-256-GCM ciphertext and its 16-byte tag. The last chunk is marked
-  in its nonce. `R5EC1` is the same without compression and is still
-  read.
+  AES-256-GCM ciphertext and its 16-byte tag using an HKDF-SHA384
+  working key. The last chunk is marked in its nonce. Legacy `R5EC2`
+  (zstd + HKDF-SHA256) and `R5EC1` (uncompressed + HKDF-SHA256) blobs
+  remain readable for backward compatibility.
   """
 
   @plain_magic "R5EC1"
-  @magic "R5EC2"
+  @v2_magic "R5EC2"
+  @magic "R5EC3"
   @chunk 65_536
   @tag 16
   @level 3
@@ -42,6 +44,7 @@ defmodule Recurse.Providers.ContentCipher do
   @doc "Whether stored bytes are in this module's format."
   @spec encrypted?(binary()) :: boolean()
   def encrypted?(<<@magic, _::binary>>), do: true
+  def encrypted?(<<@v2_magic, _::binary>>), do: true
   def encrypted?(<<@plain_magic, _::binary>>), do: true
   def encrypted?(_other), do: false
 
@@ -158,32 +161,33 @@ defmodule Recurse.Providers.ContentCipher do
   # hand so the final one can be marked as last.
   defp run(read, source, write, sink, key, ref) do
     {:ok, zstd} = :zstd.context(:compress, %{compressionLevel: @level})
+    aead_ctx = :crypto.crypto_one_time_aead_init(:aes_256_gcm, key, @tag, true)
 
     try do
       with {:ok, sink} <- write.(@magic, sink) do
-        pump(read, source, write, sink, zstd, key, ref, <<>>, 0)
+        pump(read, source, write, sink, zstd, aead_ctx, ref, <<>>, 0)
       end
     after
       :zstd.close(zstd)
     end
   end
 
-  defp pump(read, source, write, sink, zstd, key, ref, held, index) do
+  defp pump(read, source, write, sink, zstd, aead_ctx, ref, held, index) do
     case read.(source) do
       {:ok, piece, source} ->
         out = feed(zstd, piece)
 
         with {:ok, held, sink, index} <-
-               emit(held <> IO.iodata_to_binary(out), write, sink, key, ref, index) do
-          pump(read, source, write, sink, zstd, key, ref, held, index)
+               emit(held <> IO.iodata_to_binary(out), write, sink, aead_ctx, ref, index) do
+          pump(read, source, write, sink, zstd, aead_ctx, ref, held, index)
         end
 
       :eof ->
         {:done, out} = :zstd.finish(zstd, <<>>)
 
         with {:ok, held, sink, index} <-
-               emit(held <> IO.iodata_to_binary(out), write, sink, key, ref, index) do
-          write.(seal(held, key, ref, index, true), sink)
+               emit(held <> IO.iodata_to_binary(out), write, sink, aead_ctx, ref, index) do
+          write.(seal(held, aead_ctx, ref, index, true), sink)
         end
 
       {:error, reason} ->
@@ -201,15 +205,15 @@ defmodule Recurse.Providers.ContentCipher do
   end
 
   # Seal and write every full chunk but the one that might be the last.
-  defp emit(held, write, sink, key, ref, index) when byte_size(held) > @chunk do
+  defp emit(held, write, sink, aead_ctx, ref, index) when byte_size(held) > @chunk do
     <<chunk::binary-size(@chunk), rest::binary>> = held
 
-    with {:ok, sink} <- write.(seal(chunk, key, ref, index, false), sink) do
-      emit(rest, write, sink, key, ref, index + 1)
+    with {:ok, sink} <- write.(seal(chunk, aead_ctx, ref, index, false), sink) do
+      emit(rest, write, sink, aead_ctx, ref, index + 1)
     end
   end
 
-  defp emit(held, _write, sink, _key, _ref, index), do: {:ok, held, sink, index}
+  defp emit(held, _write, sink, _aead_ctx, _ref, index), do: {:ok, held, sink, index}
 
   @doc """
   Decrypt stored bytes. Fails when the key is not the one the content was
@@ -217,9 +221,17 @@ defmodule Recurse.Providers.ContentCipher do
   or when they belong to a different reference.
   """
   @spec decrypt(binary(), key(), String.t()) :: {:ok, binary()} | {:error, :not_decryptable}
-  def decrypt(<<@magic, rest::binary>>, <<_::256>> = content_key, ref) do
-    with {:ok, compressed} <-
-           open(rest, working_key(content_key, ref, @magic), aad(@magic, ref), 0, []) do
+  def decrypt(<<magic::binary-size(5), rest::binary>>, <<_::256>> = content_key, ref)
+      when magic in [@magic, @v2_magic] do
+    aead_ctx =
+      :crypto.crypto_one_time_aead_init(
+        :aes_256_gcm,
+        working_key(content_key, ref, magic),
+        @tag,
+        false
+      )
+
+    with {:ok, compressed} <- open(rest, aead_ctx, aad(magic, ref), 0, []) do
       {:ok, IO.iodata_to_binary(:zstd.decompress(compressed))}
     end
   rescue
@@ -227,44 +239,41 @@ defmodule Recurse.Providers.ContentCipher do
   end
 
   # Content stored before compression was added.
-  def decrypt(<<@plain_magic, rest::binary>>, <<_::256>> = content_key, ref),
-    do: open(rest, working_key(content_key, ref, @plain_magic), ref, 0, [])
+  def decrypt(<<@plain_magic, rest::binary>>, <<_::256>> = content_key, ref) do
+    aead_ctx =
+      :crypto.crypto_one_time_aead_init(
+        :aes_256_gcm,
+        working_key(content_key, ref, @plain_magic),
+        @tag,
+        false
+      )
+
+    open(rest, aead_ctx, ref, 0, [])
+  end
 
   def decrypt(_other, _key, _ref), do: {:error, :not_decryptable}
 
-  defp open(<<size::32, body::binary-size(size), rest::binary>>, key, ref, index, acc)
+  defp open(<<size::32, body::binary-size(size), rest::binary>>, aead_ctx, ref, index, acc)
        when size >= @tag do
-    text_size = size - @tag
-    <<text::binary-size(text_size), tag::binary-size(@tag)>> = body
     last? = rest == <<>>
 
-    case :crypto.crypto_one_time_aead(
-           :aes_256_gcm,
-           key,
-           nonce(index, last?),
-           text,
-           ref,
-           tag,
-           false
-         ) do
+    case :crypto.crypto_one_time_aead(aead_ctx, nonce(index, last?), body, ref) do
       plain when is_binary(plain) and last? ->
         {:ok, IO.iodata_to_binary(Enum.reverse([plain | acc]))}
 
       plain when is_binary(plain) ->
-        open(rest, key, ref, index + 1, [plain | acc])
+        open(rest, aead_ctx, ref, index + 1, [plain | acc])
 
       :error ->
         {:error, :not_decryptable}
     end
   end
 
-  defp open(_other, _key, _ref, _index, _acc), do: {:error, :not_decryptable}
+  defp open(_other, _aead_ctx, _ref, _index, _acc), do: {:error, :not_decryptable}
 
-  defp seal(chunk, key, ref, index, last?) do
-    {text, tag} =
-      :crypto.crypto_one_time_aead(:aes_256_gcm, key, nonce(index, last?), chunk, ref, @tag, true)
-
-    [<<byte_size(text) + @tag::32>>, text, tag]
+  defp seal(chunk, aead_ctx, ref, index, last?) do
+    ct_and_tag = :crypto.crypto_one_time_aead(aead_ctx, nonce(index, last?), chunk, ref)
+    [<<byte_size(ct_and_tag)::32>>, ct_and_tag]
   end
 
   defp nonce(index, last?), do: <<index::64, if(last?, do: 1, else: 0)::8, 0::24>>
@@ -294,15 +303,25 @@ defmodule Recurse.Providers.ContentCipher do
 
   def unlock(_other, _scope_key, _ref), do: {:error, :not_decryptable}
 
-  # HKDF-SHA256 with an empty salt and one output block.
-  # The format marker is part of what every chunk is bound to, and each
-  # format has its own working key, so stored bytes cannot be relabelled
-  # from one format to the other and still open. The first format bound
-  # only the reference; it is read as it was written.
-  defp aad(@magic, ref), do: [@magic, " ", ref]
+  # HKDF-SHA384 (`R5EC3`, truncated to 32 bytes for AES-256-GCM) and
+  # legacy HKDF-SHA256 (`R5EC2` / `R5EC1`) with an empty salt and one
+  # output block. The format marker is part of what every chunk is bound
+  # to, and each format has its own working key, so stored bytes cannot be
+  # relabelled from one format to another and still open. The first format
+  # bound only the reference; it is read as it was written.
+  defp aad(magic, ref) when magic in [@magic, @v2_magic], do: [magic, " ", ref]
+
+  defp working_key(content_key, ref, @magic) do
+    extracted = :crypto.mac(:hmac, :sha384, <<0::384>>, content_key)
+
+    <<key::binary-32, _::binary-16>> =
+      :crypto.mac(:hmac, :sha384, extracted, ["r5e content v3 ", ref, <<1>>])
+
+    key
+  end
 
   defp working_key(content_key, ref, magic) do
-    label = if magic == @magic, do: "r5e content v2 ", else: "r5e content v1 "
+    label = if magic == @v2_magic, do: "r5e content v2 ", else: "r5e content v1 "
     extracted = :crypto.mac(:hmac, :sha256, <<0::256>>, content_key)
     :crypto.mac(:hmac, :sha256, extracted, [label, ref, <<1>>])
   end

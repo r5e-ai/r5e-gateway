@@ -90,8 +90,8 @@ defmodule Recurse.Provenance.Grammar.BoundsTest do
   end
 
   test "an evidence reference, and a chain named by the record that founded it" do
-    record = "evidence:sha256:" <> String.duplicate("a", 64)
-    chain = "evidence:sha256:" <> String.duplicate("c", 64)
+    record = "evidence:sha384:" <> String.duplicate("a", 96)
+    chain = "evidence:sha384:" <> String.duplicate("c", 96)
     here = %{"evidence" => true}
     anywhere = %{"evidence" => true, "crossChain" => true}
 
@@ -100,7 +100,17 @@ defmodule Recurse.Provenance.Grammar.BoundsTest do
     assert :ok = Validate.check_ref("chain:" <> chain <> "/" <> record, anywhere)
 
     assert {:error, "expected_evidence_ref"} =
-             Validate.check_ref("event:sha256:" <> String.duplicate("a", 64), here)
+             Validate.check_ref("event:sha384:" <> String.duplicate("a", 96), here)
+
+    assert {:error, "expected_evidence_ref"} =
+             Validate.check_ref("evidence:sha256:" <> String.duplicate("a", 64), here)
+
+    assert :ok =
+             Validate.check_ref(
+               "evidence:sha256:" <> String.duplicate("a", 64),
+               here,
+               Recurse.Provenance.Suite.legacy_v2_sha256()
+             )
 
     assert {:error, "cross_chain_forbidden"} =
              Validate.check_ref("chain:" <> chain <> "/" <> record, here)

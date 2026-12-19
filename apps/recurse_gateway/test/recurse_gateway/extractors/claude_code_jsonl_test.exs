@@ -432,7 +432,7 @@ defmodule Recurse.Gateway.Extractors.ClaudeCodeJsonlTest do
       assert is_binary(tags["argument_body"])
       # Round-trip the JSON-encoded body back to a map and compare structurally
       # — guards against hidden ordering coupling.
-      assert Jason.decode!(tags["argument_body"]) == input
+      assert JSON.decode!(tags["argument_body"]) == input
     end
 
     test "MCP empty input — argument_body nil (compacted)" do
@@ -582,7 +582,7 @@ defmodule Recurse.Gateway.Extractors.ClaudeCodeJsonlTest do
       end)
     end
 
-    test "Jason round-trip is lossless for representative shapes" do
+    test "JSON round-trip is lossless for representative shapes" do
       shapes = [
         %{"name" => "Bash", "input" => %{"command" => "git status"}},
         %{"name" => "Edit", "input" => %{"file_path" => "lib/foo.ex"}},
@@ -595,7 +595,7 @@ defmodule Recurse.Gateway.Extractors.ClaudeCodeJsonlTest do
 
       Enum.each(shapes, fn block ->
         tags = ClaudeCodeJsonl.extract(block)
-        decoded = tags |> Jason.encode!() |> Jason.decode!()
+        decoded = tags |> JSON.encode!() |> JSON.decode!()
         # Top-level shape must round-trip exactly. Atoms anywhere would break this.
         assert decoded == tags
       end)

@@ -138,6 +138,7 @@ defmodule Recurse.Gateway.Siem.Forwarder do
 
   @impl true
   def init(opts) do
+    Process.set_label(:recurse_siem_forwarder)
     pubsub = Keyword.get(opts, :pubsub, Recurse.PubSub)
     io_device = Keyword.get(opts, :io_device, :stdio)
 
@@ -229,10 +230,12 @@ defmodule Recurse.Gateway.Siem.Forwarder do
       {:ok, JSON.encode!(event), meta}
     end
   rescue
-    # JSON.encode! raises on non-encodable shapes (e.g. a stray pid,
-    # reference, or binary that's not valid UTF-8). Surface as
-    # structured error rather than crashing the subscriber.
-    e in [Protocol.UndefinedError, ArgumentError] ->
+    # Stdlib `JSON` raises `Protocol.UndefinedError` on non-encodable shapes
+    # (e.g. a stray pid or reference), `ErlangError` on invalid UTF-8 binaries
+    # (`{:invalid_byte, _}`), and `JSON.DecodeError` / `ArgumentError` on bad
+    # JSON inputs. Surface as structured error rather than crashing the
+    # subscriber.
+    e in [Protocol.UndefinedError, ErlangError, JSON.DecodeError, ArgumentError] ->
       {:error, {:json_encode_failed, Exception.message(e)}}
   end
 

@@ -29,14 +29,14 @@ defmodule Recurse.Gateway.Evidence.RetentionTest do
     {:ok, keys} = LocalKeyService.open(key_file)
     store = {PostgresEvidenceStore, %{repo: Repo, keys: {LocalKeyService, keys}}}
 
-    publisher = Key.generate("ed25519")
+    publisher = Key.generate("ml-dsa-87")
     {:ok, published} = Publication.issue(publisher, name: "test-steward")
     deployment = "keep-#{System.unique_integer([:positive])}"
 
     start_supervised!(
       {Runtime,
        deployment: deployment,
-       signer: Key.generate("ed25519"),
+       signer: Key.generate("ml-dsa-87"),
        store: store,
        dir: Path.join(dir, "evidence"),
        partitions: 1,
@@ -96,7 +96,7 @@ defmodule Recurse.Gateway.Evidence.RetentionTest do
 
   # A grant from the root, at the given position of the root's own stream.
   defp grant(root, deployment, subject, kinds, {seq, previous}, more \\ %{}) do
-    "key:ed25519:sha256:" <> hex = root.key_id
+    "key:ml-dsa-87:sha384:" <> hex = root.key_id
     stream = "urn:r5e:stream:#{deployment}:authority:root:#{hex}"
 
     {:ok, profile} =
@@ -203,7 +203,7 @@ defmodule Recurse.Gateway.Evidence.RetentionTest do
       with %{"state" => "unclaimed"} = found <- Claim.describe(), do: found, else: (_ -> nil)
     end)
 
-    root = Key.generate("ed25519")
+    root = Key.generate("ml-dsa-87")
     chain = claim(dir, root)
     gateway = Runtime.info().key_id
 
@@ -244,7 +244,7 @@ defmodule Recurse.Gateway.Evidence.RetentionTest do
              Retention.list()
 
     # Releasing takes the person's own signature.
-    counsel = Key.generate("ed25519")
+    counsel = Key.generate("ml-dsa-87")
 
     released_by = %{
       "algorithm" => counsel.algorithm,
@@ -264,7 +264,7 @@ defmodule Recurse.Gateway.Evidence.RetentionTest do
              )
 
     # Somebody else's signature releases nothing.
-    thief = Key.generate("ed25519")
+    thief = Key.generate("ml-dsa-87")
 
     assert {:error, :signature_is_not_the_releasers} =
              Retention.release_finalize(signed_release(thief, payload, ticket))
@@ -384,7 +384,7 @@ defmodule Recurse.Gateway.Evidence.RetentionTest do
       with %{"state" => "unclaimed"} = found <- Claim.describe(), do: found, else: (_ -> nil)
     end)
 
-    root = Key.generate("ed25519")
+    root = Key.generate("ml-dsa-87")
     claim(dir, root)
 
     kinds = ~w[ToolCall EpochSeal RetentionHold RetentionHoldRelease PayloadDisposition]
@@ -394,7 +394,7 @@ defmodule Recurse.Gateway.Evidence.RetentionTest do
     capture(session)
     assert {:ok, %{"hold" => hold}} = Retention.hold(%{"scope" => session, "reason" => "x"}, nil)
 
-    counsel = Key.generate("ed25519")
+    counsel = Key.generate("ml-dsa-87")
 
     released_by = %{
       "algorithm" => counsel.algorithm,
@@ -404,10 +404,9 @@ defmodule Recurse.Gateway.Evidence.RetentionTest do
     may_release = grant(root, deployment, counsel.key_id, ~w[RetentionHoldRelease], {2, first})
     [%{"ref" => counsel_grant}] = may_release["records"]
 
-    # The root takes counsel's grant back, offline, and the gateway has
-    # not been told yet.
-    taken_back =
-      revocation(root, deployment, counsel_grant, DateTime.add(DateTime.utc_now(), -5, :second))
+    # The root takes counsel's grant back, offline, after the chain began
+    # and before the release, and the gateway has not been told yet.
+    taken_back = revocation(root, deployment, counsel_grant, DateTime.utc_now())
 
     # Whoever holds counsel's key releases the hold. As far as the gateway
     # can see the release is in order, and it is recorded and sealed.
@@ -451,7 +450,7 @@ defmodule Recurse.Gateway.Evidence.RetentionTest do
       with %{"state" => "unclaimed"} = found <- Claim.describe(), do: found, else: (_ -> nil)
     end)
 
-    root = Key.generate("ed25519")
+    root = Key.generate("ml-dsa-87")
     chain = claim(dir, root)
 
     kinds = ~w[ToolCall EpochSeal Badge SessionOpened Revocation]
@@ -465,7 +464,7 @@ defmodule Recurse.Gateway.Evidence.RetentionTest do
 
     dana = "urn:r5e:principal:test:dana"
     caller = %{tenant: "test", principal: dana}
-    helper = Key.generate("ed25519")
+    helper = Key.generate("ml-dsa-87")
 
     {:ok, %{payload: payload, ticket: ticket}} =
       Enrolment.prepare(

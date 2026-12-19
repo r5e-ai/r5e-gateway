@@ -1,0 +1,14 @@
+{
+  "description": "ES256 (P-256) signature rejected under r5e.suite/cnsa2-v1 with Layer 1 unsupported_algorithm.",
+  "minStartSeq": null,
+  "name": "dropped-algorithm-es256-rejected",
+  "trustedChain": null,
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:ca6cc668e8d6f012f1acab7ef7b792314924d41ba3fee0b8e80b3dfd13d2257c836c6e78801e2e37cc11756ab14e5404"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

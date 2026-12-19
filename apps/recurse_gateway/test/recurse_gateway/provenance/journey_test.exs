@@ -67,7 +67,7 @@ defmodule Recurse.Gateway.Provenance.JourneyTest do
       signer: "observed://gateway/journey-test"
     })
 
-    signer = Key.generate("es256")
+    signer = Key.generate("ml-dsa-87")
 
     start_supervised!(
       {Runtime,
@@ -173,7 +173,7 @@ defmodule Recurse.Gateway.Provenance.JourneyTest do
 
     # 5. A reader holding only the bundle, and told which profile to
     #    trust, checks it without calling anyone.
-    offline = bundle |> Jason.encode!() |> Jason.decode!()
+    offline = bundle |> JSON.encode!() |> JSON.decode!()
     report = Export.verify(offline, trusted_profiles: [info.profile_ref])
 
     assert report.summary.failed == 0
@@ -246,7 +246,7 @@ defmodule Recurse.Gateway.Provenance.JourneyTest do
       |> File.stream!()
       |> Enum.map_join(fn line ->
         line = String.trim(line)
-        "event: #{Jason.decode!(line)["type"]}\ndata: #{line}\n\n"
+        "event: #{JSON.decode!(line)["type"]}\ndata: #{line}\n\n"
       end)
 
     MockHttpUpstream.serve_sse(upstream, sse)
@@ -289,7 +289,7 @@ defmodule Recurse.Gateway.Provenance.JourneyTest do
     assert {:ok, [_ | _]} = Runtime.seal()
     assert {:ok, bundle} = Exporter.session(info.store, recorded(@codex_session))
 
-    offline = bundle |> Jason.encode!() |> Jason.decode!()
+    offline = bundle |> JSON.encode!() |> JSON.decode!()
     report = Export.verify(offline, trusted_profiles: [info.profile_ref])
     assert report.summary.failed == 0
     assert Enum.any?(report.findings, &(&1.check in [:epoch, :membership] and &1.result == :ok))

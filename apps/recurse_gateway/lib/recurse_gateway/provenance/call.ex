@@ -37,6 +37,7 @@ defmodule Recurse.Gateway.Provenance.Call do
   alias Recurse.Gateway.Provenance.{Runtime, ToolResults}
   alias Recurse.Provenance.{Body, Definitions, Pipeline}
   alias Recurse.Shared.LlmProxy.ToolUseIntent
+  alias Recurse.Shared.ToolArgsDecode
 
   @base Definitions.api_version()
 
@@ -67,8 +68,13 @@ defmodule Recurse.Gateway.Provenance.Call do
   end
 
   defp tool_calls(pipeline, call_state, common, call_ref) do
-    Enum.reduce_while(call_state.intents, :ok, fn {intent, decision}, :ok ->
-      case Pipeline.capture(pipeline, tool_call(call_state, common, call_ref, intent, decision)) do
+    Enum.reduce_while(call_state.intents, :ok, fn entry, :ok ->
+      {intent, decision, gate_meta} = unpack_intent_entry(entry)
+
+      case Pipeline.capture(
+             pipeline,
+             tool_call(call_state, common, call_ref, intent, decision, gate_meta)
+           ) do
         {:ok, receipt} ->
           # So the result, when the client sends it back, can name this
           # record. A call the gate denied was never run and has none.
@@ -82,6 +88,12 @@ defmodule Recurse.Gateway.Provenance.Call do
       end
     end)
   end
+
+  defp unpack_intent_entry({intent, decision, gate_meta}) when is_map(gate_meta),
+    do: {intent, decision, gate_meta}
+
+  defp unpack_intent_entry({intent, decision}),
+    do: {intent, decision, nil}
 
   # A result is recorded only when the call it answers was recorded here
   # for the same caller presenting the same credential, and only from a
@@ -111,6 +123,7 @@ defmodule Recurse.Gateway.Provenance.Call do
 
   defp owner(call_state) do
     case Map.get(call_state, :credential) do
+      <<_::384>> = credential -> {actor(call_state), credential}
       <<_::256>> = credential -> {actor(call_state), credential}
       _ -> nil
     end
@@ -165,6 +178,9 @@ defmodule Recurse.Gateway.Provenance.Call do
               "tenant" => call_state.tenant_id,
               "principalSource" => AttestationEmitter.principal_source(call_state),
               "requestKind" => stringify(Map.get(call_state, :kind)),
+              "inboundTlsSelectedGroup" => stringify(Map.get(call_state, :tls_selected_group)),
+              "inboundTlsProtocol" => stringify(Map.get(call_state, :tls_protocol)),
+              "inboundTlsCipherSuite" => stringify(Map.get(call_state, :tls_cipher_suite)),
               "contentHeld" => held_flag(held?),
               "sizeKnown" => held_flag(size_known?)
             })
@@ -172,9 +188,26 @@ defmodule Recurse.Gateway.Provenance.Call do
     })
   end
 
-  defp tool_call(call_state, common, call_ref, %ToolUseIntent{} = intent, decision) do
-    {args_ref, attachments, held?} = arguments(intent)
-    {policy, blobs} = policy(Map.get(call_state, :policy_bundle), decision, args_ref)
+  defp tool_call(call_state, common, call_ref, %ToolUseIntent{} = intent, decision, gate_meta) do
+    evaluation_source = resolve_evaluation_source(gate_meta, decision)
+    args_inlined? = resolve_args_inlined(gate_meta, evaluation_source)
+    args_readable? = resolve_args_readable(gate_meta, intent)
+    schema_used? = resolve_tool_schema_used(gate_meta, args_inlined?)
+    schema_hash = if schema_used?, do: resolve_tool_schema_hash(gate_meta), else: nil
+    {args_ref, decoded_ref, attachments, held?, args_size} = arguments(intent)
+
+    # Record decodedArgsRef in `policy.inputRefs` ONLY when Cedar (live or
+    # cached) actually evaluated inlined decoded args — never on pre-Cedar
+    # errors or non-inlined calls — while still storing `attachment:args_decoded`
+    # under the same session content key for inspection regardless.
+    input_refs =
+      if args_inlined? and evaluation_source in [:cedar, :cache] and is_binary(decoded_ref) do
+        [args_ref, decoded_ref]
+      else
+        [args_ref]
+      end
+
+    {policy, blobs} = policy(Map.get(call_state, :policy_bundle), decision, input_refs)
 
     Map.merge(common, %{
       kind_path: @base <> "/ToolCall",
@@ -187,33 +220,213 @@ defmodule Recurse.Gateway.Provenance.Call do
           tool: intent.tool_name,
           content_ref: args_ref,
           media_type: "application/json",
-          size: intent.tool_args_size_bytes,
+          size: args_size,
           policy: policy,
           result: denied_result(decision),
           call_id: call_id(intent.call_id),
           details:
             compact(%{
               "ruleId" => rule_id(decision),
-              "contentHeld" => held_flag(held?)
+              "contentHeld" => held_flag(held?),
+              "argsDecodeProfile" => ToolArgsDecode.profile(),
+              "argsReadable" => args_readable?,
+              "rawBytesSource" => raw_bytes_source_detail(intent),
+              "decodedArgsRef" => decoded_ref,
+              "argsUnreadableReason" => unreadable_reason(intent),
+              "argsInlined" => args_inlined?,
+              "argsUncomparablePaths" =>
+                format_paths_detail(gate_meta_list(gate_meta, :args_uncomparable_paths)),
+              "argsNullPaths" => format_paths_detail(gate_meta_list(gate_meta, :args_null_paths)),
+              "clientDeclaredToolSchemaUsed" => schema_used?,
+              "clientDeclaredToolSchemaHash" => schema_hash,
+              "policyEvaluationSource" => evaluation_source_detail(evaluation_source),
+              "cacheHit" => cache_hit_detail(gate_meta),
+              "cachedFromDecisionRef" => cached_from_decision_ref_detail(gate_meta),
+              "cedarDecision" => cedar_decision_detail(decision, gate_meta),
+              "cedarErroredForbidPolicies" => errored_forbid_detail(decision, gate_meta),
+              "gatewayDisposition" => gateway_disposition_detail(decision, gate_meta)
             })
         )
     })
   end
 
-  # The exact argument bytes the gate hashed and evaluated. They are
-  # rebuilt the same way the parser hashed them and checked against that
-  # hash, so what is held is what the reference names. Arguments too
-  # large to have been decoded are recorded by hash and marked not held.
-  defp arguments(%ToolUseIntent{tool_args: args, tool_args_hash: hash}) when is_map(args) do
-    bytes = Jason.encode!(args)
-
-    if :crypto.hash(:sha256, bytes) == hash,
-      do: {"attachment:args", [%{name: "args", bytes: bytes}], true},
-      else: not_held("tool_args", hash, :arguments_do_not_match_hash)
+  # Preserve the exact raw provider wire bytes as `attachment:args` whenever
+  # captured (including unreadable payloads), and store the canonical
+  # `r5e.args-decode/v1` envelope as `attachment:args_decoded` on the same
+  # record (encrypted under the same session content key) whenever readable.
+  # Oversized (`:too_large`) arguments are recorded by hash and marked not held.
+  defp arguments(%ToolUseIntent{tool_args: :too_large} = intent) do
+    raw_hash = intent.raw_args_hash || intent.tool_args_hash
+    {ref, atts, held?} = not_held("tool_args", raw_hash, :too_large)
+    {ref, nil, atts, held?, intent.tool_args_size_bytes}
   end
 
-  defp arguments(%ToolUseIntent{tool_args_hash: hash}),
-    do: not_held("tool_args", hash, :too_large)
+  defp arguments(%ToolUseIntent{raw_json: raw} = intent) when is_binary(raw) do
+    raw_atts = [%{name: "args", bytes: raw}]
+    {decoded_ref, decoded_atts} = decoded_attachment(intent)
+    {"attachment:args", decoded_ref, raw_atts ++ decoded_atts, true, byte_size(raw)}
+  end
+
+  defp arguments(%ToolUseIntent{tool_args: args} = intent) when is_map(args) do
+    raw_hash = intent.raw_args_hash || intent.tool_args_hash
+
+    case ToolArgsDecode.encode_term_to_json(args) do
+      {:ok, bytes} ->
+        if ToolArgsDecode.hash_bytes(bytes) == raw_hash do
+          raw_atts = [%{name: "args", bytes: bytes}]
+          {decoded_ref, decoded_atts} = decoded_attachment(intent)
+          {"attachment:args", decoded_ref, raw_atts ++ decoded_atts, true, byte_size(bytes)}
+        else
+          {ref, atts, held?} = not_held("tool_args", raw_hash, :arguments_do_not_match_hash)
+          {decoded_ref, decoded_atts} = decoded_attachment(intent)
+          {ref, decoded_ref, atts ++ decoded_atts, held?, intent.tool_args_size_bytes}
+        end
+
+      {:error, _reason} ->
+        {ref, atts, held?} = not_held("tool_args", raw_hash, :arguments_do_not_match_hash)
+        {ref, nil, atts, held?, intent.tool_args_size_bytes}
+    end
+  end
+
+  defp arguments(%ToolUseIntent{} = intent) do
+    raw_hash = intent.raw_args_hash || intent.tool_args_hash
+    reason = intent.tool_args_unreadable_reason || :too_large
+    {ref, atts, held?} = not_held("tool_args", raw_hash, reason)
+    {ref, nil, atts, held?, intent.tool_args_size_bytes}
+  end
+
+  defp decoded_attachment(%ToolUseIntent{
+         tool_args_readable: true,
+         decoded_canonical_bytes: bytes
+       })
+       when is_binary(bytes) do
+    {"attachment:args_decoded", [%{name: "args_decoded", bytes: bytes}]}
+  end
+
+  defp decoded_attachment(_intent), do: {nil, []}
+
+  defp unreadable_reason(%ToolUseIntent{tool_args_unreadable_reason: reason})
+       when is_atom(reason) and not is_nil(reason),
+       do: Atom.to_string(reason)
+
+  defp unreadable_reason(_intent), do: nil
+
+  defp resolve_evaluation_source(%{evaluation_source: src}, _decision)
+       when src in [:cedar, :cache, :error],
+       do: src
+
+  defp resolve_evaluation_source(%{evaluation_source: nil}, _decision), do: nil
+
+  defp resolve_evaluation_source(_no_meta, {:error, _}), do: :error
+
+  defp resolve_evaluation_source(_no_meta, {:deny, %{rule_id: "policy_evaluation_error"}}),
+    do: :error
+
+  defp resolve_evaluation_source(_no_meta, {:deny, %{rule_id: "gateway.invalid_tool_name"}}),
+    do: :error
+
+  defp resolve_evaluation_source(_no_meta, _decision), do: nil
+
+  defp resolve_args_inlined(%{args_inlined: true}, eval_source)
+       when eval_source in [:cedar, :cache],
+       do: true
+
+  defp resolve_args_inlined(_meta, _eval_source), do: false
+
+  defp resolve_args_readable(%{args_readable: readable}, _intent) when is_boolean(readable),
+    do: readable
+
+  defp resolve_args_readable(_meta, %ToolUseIntent{tool_args_readable: readable}),
+    do: readable == true
+
+  defp resolve_tool_schema_used(%{tool_schema_used: true}, true), do: true
+  defp resolve_tool_schema_used(_meta, _args_inlined?), do: false
+
+  defp resolve_tool_schema_hash(%{tool_schema_hash: hash})
+       when is_binary(hash) and hash != "",
+       do: hash
+
+  defp resolve_tool_schema_hash(_meta), do: nil
+
+  defp evaluation_source_detail(:cedar), do: "cedar"
+  defp evaluation_source_detail(:cache), do: "cache"
+  defp evaluation_source_detail(:error), do: "error"
+  defp evaluation_source_detail(_), do: nil
+
+  defp raw_bytes_source_detail(%ToolUseIntent{raw_bytes_source: :reconstructed_from_map}),
+    do: "reconstructed_from_map"
+
+  defp raw_bytes_source_detail(%ToolUseIntent{raw_bytes_source: :synthetic_wrapper}),
+    do: "synthetic_wrapper"
+
+  defp raw_bytes_source_detail(%ToolUseIntent{raw_bytes_source: :wire_bytes}),
+    do: "wire_bytes"
+
+  defp raw_bytes_source_detail(_), do: "wire_bytes"
+
+  defp cache_hit_detail(%{cache_hit: true}), do: true
+  defp cache_hit_detail(_), do: nil
+
+  defp cached_from_decision_ref_detail(%{cached_from_decision_ref: ref})
+       when is_binary(ref) and ref != "",
+       do: ref
+
+  defp cached_from_decision_ref_detail(_), do: nil
+
+  defp gate_meta_list(%{} = meta, key) do
+    case Map.get(meta, key) do
+      list when is_list(list) -> list
+      _ -> []
+    end
+  end
+
+  defp gate_meta_list(_meta, _key), do: []
+
+  @paths_detail_max_bytes 1024
+
+  defp format_paths_detail([]), do: nil
+
+  defp format_paths_detail(paths) when is_list(paths) do
+    joined = Enum.map_join(paths, ",", &to_string/1)
+
+    if byte_size(joined) <= @paths_detail_max_bytes do
+      joined
+    else
+      joined
+      |> binary_part(0, @paths_detail_max_bytes - 3)
+      |> trim_utf8_prefix()
+      |> Kernel.<>("...")
+    end
+  end
+
+  defp trim_utf8_prefix(""), do: ""
+
+  defp trim_utf8_prefix(bin) do
+    if String.valid?(bin),
+      do: bin,
+      else: bin |> binary_part(0, byte_size(bin) - 1) |> trim_utf8_prefix()
+  end
+
+  defp cedar_decision_detail(_decision, %{cedar_decision: :allow}), do: "allow"
+  defp cedar_decision_detail(_decision, %{cedar_decision: :deny}), do: "deny"
+  defp cedar_decision_detail({:deny, %{cedar_decision: :allow}}, _meta), do: "allow"
+  defp cedar_decision_detail(_, _meta), do: nil
+
+  defp errored_forbid_detail(_decision, %{errored_forbid_policies: [_ | _] = ids}), do: ids
+  defp errored_forbid_detail({:deny, %{errored_forbid_policies: [_ | _] = ids}}, _meta), do: ids
+  defp errored_forbid_detail(_, _meta), do: nil
+
+  defp gateway_disposition_detail(_decision, %{effective_disposition: disp})
+       when disp in [:allow, :deny, :error],
+       do: Atom.to_string(disp)
+
+  defp gateway_disposition_detail(
+         {:deny, %{cedar_decision: :allow, gateway_disposition: :deny}},
+         _meta
+       ),
+       do: "deny"
+
+  defp gateway_disposition_detail(_, _meta), do: nil
 
   defp model_response(call_state, common, call_ref) do
     payload = Map.get(call_state, :response_payload)
@@ -253,16 +466,17 @@ defmodule Recurse.Gateway.Provenance.Call do
 
   # The inline evaluation the gate performed. With no policy loaded there
   # was no evaluation, and the record says nothing rather than inventing one.
-  defp policy(%PolicyBundleRef{bundle_bytes: bytes}, decision, args_ref) when is_binary(bytes) do
+  defp policy(%PolicyBundleRef{bundle_bytes: bytes}, decision, input_refs)
+       when is_binary(bytes) and is_list(input_refs) do
     {Body.policy_evaluation(
        policy_ref: Recurse.Provenance.Ref.bytes(bytes),
        outcome: policy_outcome(decision),
-       input_refs: [args_ref],
+       input_refs: input_refs,
        reason: reason(decision)
      ), [bytes]}
   end
 
-  defp policy(_no_bundle, _decision, _args_ref), do: {nil, []}
+  defp policy(_no_bundle, _decision, _input_refs), do: {nil, []}
 
   defp policy_outcome({:allow}), do: "allow"
   defp policy_outcome({:deny, %{rule_id: "policy_evaluation_error"}}), do: "error"
@@ -299,8 +513,8 @@ defmodule Recurse.Gateway.Provenance.Call do
   # written) or does not hash to what was sent. The call still happened and is
   # still recorded, but the record says in plain words that the content
   # behind this reference is not held, and the gap is counted.
-  defp content(name, <<_::256>> = hash, {:ok, bytes}) when is_binary(bytes) do
-    if :crypto.hash(:sha256, bytes) == hash,
+  defp content(name, <<_::384>> = hash, {:ok, bytes}) when is_binary(bytes) do
+    if :crypto.hash(:sha384, bytes) == hash,
       do: {"attachment:" <> name, [%{name: name, bytes: bytes}], true},
       else: not_held(name, hash, :capture_does_not_match_hash)
   end
@@ -309,19 +523,19 @@ defmodule Recurse.Gateway.Provenance.Call do
   # written, and that hash is checked against the one taken on the wire
   # here. The recorder then renames the file into place without reading
   # it; shipping checks every byte against the reference again.
-  defp content(name, <<_::256>> = hash, {:sealed_file, path, sha256, _size}) do
-    if sha256 == hash,
-      do: {"attachment:" <> name, [%{name: name, path: path, sha256: hash}], true},
+  defp content(name, <<_::384>> = hash, {:sealed_file, path, sha384, _size}) do
+    if sha384 == hash,
+      do: {"attachment:" <> name, [%{name: name, path: path, sha384: hash}], true},
       else: not_held(name, hash, :capture_does_not_match_hash)
   end
 
   # A spooled body: the recorder hashes the file as a stream, checks it
   # against the hash taken on the wire, and moves it into storage.
-  defp content(name, <<_::256>> = hash, {:file, path}) do
-    {"attachment:" <> name, [%{name: name, path: path, sha256: hash}], true}
+  defp content(name, <<_::384>> = hash, {:file, path}) do
+    {"attachment:" <> name, [%{name: name, path: path, sha384: hash}], true}
   end
 
-  defp content(name, <<_::256>> = hash, absent), do: not_held(name, hash, absent)
+  defp content(name, <<_::384>> = hash, absent), do: not_held(name, hash, absent)
 
   # How many bytes the content is: from the bytes when they are here,
   # otherwise from the count the proxy kept as they passed. A size of
@@ -345,7 +559,7 @@ defmodule Recurse.Gateway.Provenance.Call do
       reason: why
     })
 
-    {"bytes:sha256:" <> hex(hash), [], false}
+    {"bytes:sha384:" <> hex(hash), [], false}
   end
 
   # Present only when false, so an ordinary record carries no extra field.

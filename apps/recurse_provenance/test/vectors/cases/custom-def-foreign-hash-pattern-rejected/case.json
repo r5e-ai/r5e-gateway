@@ -1,0 +1,14 @@
+{
+  "description": "Custom DefinitionPublished extension kind using non-base regex '^evidence:(sha256|sha384):[0-9a-f]{64,96}$' carrying a legacy sha256 ref fails Layer 2 body (body_does_not_match_definition).",
+  "minStartSeq": null,
+  "name": "custom-def-foreign-hash-pattern-rejected",
+  "trustedChain": null,
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:fb725b2d64bfe5ae0bee8678ec6d7a06bbc2e9364d5d4577df4d4ef335e5837c28236cb7f12d54acf7b9fcea60adef0a"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

@@ -23,7 +23,20 @@ defmodule Recurse.Gateway.Evidence.ReleaseGateTest do
   alias Recurse.Gateway.Provenance.Runtime
   alias Recurse.Gateway.ProviderRegistry
   alias Recurse.Gateway.Test.JwtTestHelper
-  alias Recurse.Provenance.{Body, Definitions, Envelope, Evidence, Key, Pipeline, Ref}
+
+  alias Recurse.Provenance.{
+    Body,
+    Definitions,
+    Envelope,
+    Evidence,
+    Key,
+    Pipeline,
+    Profile,
+    Publication,
+    Ref,
+    Suite
+  }
+
   alias Recurse.Providers.Impls.{LocalKeyService, PostgresEvidenceStore, PostgresMerkleLedger}
   alias Recurse.Providers.Repo
   alias RecurseVerify.Canonical
@@ -66,16 +79,18 @@ defmodule Recurse.Gateway.Evidence.ReleaseGateTest do
     {:ok, keys} = LocalKeyService.open(key_file)
     store = {PostgresEvidenceStore, %{repo: Repo, keys: {LocalKeyService, keys}}}
 
-    publisher = Key.generate("ed25519")
+    publisher = Key.generate("ml-dsa-87")
     deployment = "release-gate-#{System.unique_integer([:positive])}"
-    root = Key.generate("ed25519")
-    gateway = Key.generate("ed25519")
+    root = Key.generate("ml-dsa-87")
+    gateway = Key.generate("ml-dsa-87")
 
     endorsed = root_endorsement(root, gateway)
+    {start_records, start_keys, start_blobs} = start_chain(root, deployment, publisher)
 
     chain = %{
-      "records" => [%{"ref" => endorsed.ref, "envelope" => endorsed.envelope}],
-      "keys" => [wire(root)]
+      "records" => start_records ++ [%{"ref" => endorsed.ref, "envelope" => endorsed.envelope}],
+      "keys" => start_keys ++ [wire(root)],
+      "blobs" => start_blobs
     }
 
     restore = [
@@ -405,7 +420,7 @@ defmodule Recurse.Gateway.Evidence.ReleaseGateTest do
           {:ok,
            [
              %{
-               ref: "evidence:sha256:" <> String.duplicate("1", 64),
+               ref: "evidence:sha384:" <> String.duplicate("1", 96),
                evidence: %{
                  "body" => %{
                    "workload" => "urn:r5e:workload:cron",
@@ -480,7 +495,97 @@ defmodule Recurse.Gateway.Evidence.ReleaseGateTest do
   end
 
   defp fingerprint(actor) do
-    :crypto.hash(:sha256, actor) |> binary_part(0, 8) |> Base.encode16(case: :lower)
+    :crypto.hash(:sha384, actor) |> binary_part(0, 8) |> Base.encode16(case: :lower)
+  end
+
+  defp start_chain(root, deployment, publisher) do
+    bootstrap = Key.generate("ml-dsa-87")
+    {:ok, pub} = Publication.issue(publisher, name: "test-steward")
+    [%{"ref" => pub_ref, "envelope" => pub_env} | _] = pub["records"]
+    {:ok, %{evidence: pub_ev}} = Envelope.open(pub_env)
+    stream = "urn:r5e:stream:#{deployment}:start"
+
+    {:ok, b_profile} =
+      Profile.new(
+        bindings: [
+          %{
+            stream_prefix: stream,
+            actor_prefixes: ["urn:r5e:node:"],
+            issuer_keys: [bootstrap.key_id],
+            sealer_keys: []
+          }
+        ],
+        failure_domain: "test",
+        deployment_policy_ref: Ref.bytes("bootstrap"),
+        policy_required_kinds: []
+      )
+
+    b_bytes = Profile.encode(b_profile)
+    t0 = DateTime.add(DateTime.utc_now(), -10_000, :second)
+
+    {:ok, cs} =
+      Evidence.new(
+        kind_path: @base <> "/ChainStarted",
+        schema_ref: elem(Definitions.fetch(@base <> "/ChainStarted"), 1).ref,
+        profile_ref: Profile.ref(b_profile),
+        issuer: bootstrap.key_id,
+        actor: "urn:r5e:node:" <> deployment,
+        stream: stream,
+        seq: 1,
+        previous: nil,
+        captured_at: t0,
+        body: %{
+          "suite" => Suite.cnsa2_v1().name,
+          "deployment" => deployment,
+          "bootstrap" => bootstrap.key_id,
+          "bootstrapKey" => %{
+            "algorithm" => bootstrap.algorithm,
+            "bytes" => Base.encode64(bootstrap.public_key)
+          },
+          "publication" => pub_ref,
+          "publisher" => pub_ev["issuer"],
+          "definitions" => pub_ev["body"]["definitions"]
+        }
+      )
+      |> Envelope.sign(bootstrap)
+
+    {:ok, dep} =
+      Evidence.new(
+        kind_path: @base <> "/Deployment",
+        schema_ref: elem(Definitions.fetch(@base <> "/Deployment"), 1).ref,
+        profile_ref: Profile.ref(b_profile),
+        issuer: bootstrap.key_id,
+        actor: "urn:r5e:node:" <> deployment,
+        stream: stream,
+        seq: 2,
+        previous: cs.ref,
+        captured_at: DateTime.add(t0, 1, :second),
+        body: %{
+          "accepts" => cs.ref,
+          "bootstrap" => bootstrap.key_id,
+          "claimedBy" => root.key_id,
+          "roots" => [
+            %{
+              "key" => root.key_id,
+              "publicKey" => %{
+                "algorithm" => root.algorithm,
+                "bytes" => Base.encode64(root.public_key)
+              }
+            }
+          ],
+          "threshold" => 1
+        }
+      )
+      |> Envelope.sign([bootstrap, root])
+
+    {
+      [
+        %{"ref" => cs.ref, "envelope" => cs.envelope},
+        %{"ref" => dep.ref, "envelope" => dep.envelope}
+      ],
+      [wire(bootstrap)],
+      [%{"ref" => Ref.bytes(b_bytes), "base64" => Base.encode64(b_bytes)}]
+    }
   end
 
   defp publish_custody_defs(_publisher) do

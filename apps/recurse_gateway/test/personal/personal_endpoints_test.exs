@@ -75,7 +75,7 @@ defmodule Recurse.Gateway.Personal.PersonalEndpointsTest do
     store = {PostgresEvidenceStore, %{repo: Repo, keys: {LocalKeyService, keys}}}
 
     deployment = "personal-test-#{System.unique_integer([:positive])}"
-    gateway = Key.generate("ed25519")
+    gateway = Key.generate("ml-dsa-87")
 
     restore = [
       put_env(:personal_enabled?, true),
@@ -125,9 +125,9 @@ defmodule Recurse.Gateway.Personal.PersonalEndpointsTest do
       {:put, "/v1/personal/key-wraps", %{}},
       {:get, "/v1/personal/key-wraps", nil},
       {:delete, "/v1/personal/key-wraps?scope=x", nil},
-      {:put, "/v1/personal/blobs/bytes:sha256:" <> String.duplicate("a", 64), %{}},
-      {:get, "/v1/personal/blobs/bytes:sha256:" <> String.duplicate("a", 64), nil},
-      {:delete, "/v1/personal/blobs/bytes:sha256:" <> String.duplicate("a", 64), nil},
+      {:put, "/v1/personal/blobs/bytes:sha384:" <> String.duplicate("a", 96), %{}},
+      {:get, "/v1/personal/blobs/bytes:sha384:" <> String.duplicate("a", 96), nil},
+      {:delete, "/v1/personal/blobs/bytes:sha384:" <> String.duplicate("a", 96), nil},
       {:get, "/v1/personal/recovery-envelope", nil},
       {:put, "/v1/personal/recovery-envelope", %{}},
       {:delete, "/v1/personal/recovery-envelope", nil},
@@ -262,8 +262,8 @@ defmodule Recurse.Gateway.Personal.PersonalEndpointsTest do
       {:delete, "/v1/personal/recovery-envelope", nil},
       {:post, "/v1/personal/recovery/requests",
        %{
-         "newRootPublicKey" => key_pub_map(Key.generate("ed25519")),
-         "newWorkingPublicKey" => key_pub_map(Key.generate("es256"))
+         "newRootPublicKey" => key_pub_map(Key.generate("ml-dsa-87")),
+         "newWorkingPublicKey" => key_pub_map(Key.generate("ml-dsa-87"))
        }},
       {:post, "/v1/personal/recovery/disable-assisted", %{}}
     ]
@@ -312,7 +312,7 @@ defmodule Recurse.Gateway.Personal.PersonalEndpointsTest do
       JSON.decode!(c_pair.resp_body)
 
     # 2. Child device claims challenge with valid Ed25519 PoP
-    child_key = Key.generate("ed25519")
+    child_key = Key.generate("ml-dsa-87")
     pop_msg = "r5e.child-pairing-pop/v1:#{cid}:#{nonce}"
     {:ok, pop_sig} = child_key.sign.(pop_msg)
     pub_map = key_pub_map(child_key)
@@ -858,16 +858,16 @@ defmodule Recurse.Gateway.Personal.PersonalEndpointsTest do
           "recoveryMode" => "r5e_assisted",
           "threshold" => 2,
           "ownerMemberId" => "mem_aaaaaaaaaaaa",
-          "ownerRootKeyId" => "key:ed25519:sha256:" <> String.duplicate("1", 64),
-          "ownerWorkingKeyId" => "key:es256:sha256:" <> String.duplicate("2", 64),
+          "ownerRootKeyId" => "key:ml-dsa-87:sha384:" <> String.duplicate("1", 96),
+          "ownerWorkingKeyId" => "key:ml-dsa-87:sha384:" <> String.duplicate("2", 96),
           "members" => [
             %{
               "memberId" => "mem_bbbbbbbbbbbb",
               "role" => "parent",
               "ageBand" => "adult",
               "authSubject" => "parent-b",
-              "rootKeyId" => "key:ed25519:sha256:" <> String.duplicate("3", 64),
-              "workingKeyId" => "key:es256:sha256:" <> String.duplicate("4", 64)
+              "rootKeyId" => "key:ml-dsa-87:sha384:" <> String.duplicate("3", 96),
+              "workingKeyId" => "key:ml-dsa-87:sha384:" <> String.duplicate("4", 96)
             },
             %{
               "memberId" => child_id,
@@ -1112,8 +1112,8 @@ defmodule Recurse.Gateway.Personal.PersonalEndpointsTest do
              :post,
              "/v1/personal/recovery/requests",
              %{
-               "newRootPublicKey" => key_pub_map(Key.generate("ed25519")),
-               "newWorkingPublicKey" => key_pub_map(Key.generate("es256"))
+               "newRootPublicKey" => key_pub_map(Key.generate("ml-dsa-87")),
+               "newWorkingPublicKey" => key_pub_map(Key.generate("ml-dsa-87"))
              },
              role: "owner",
              sub: "self-parent",
@@ -1162,8 +1162,8 @@ defmodule Recurse.Gateway.Personal.PersonalEndpointsTest do
     assert JSON.decode!(c_bad_key.resp_body)["error"] == "invalid_public_key"
 
     # 3. Never-enrolled envelope: authority rotates ONLY after real 86,400s cooling-off!
-    new_root_1 = Key.generate("ed25519")
-    new_work_1 = Key.generate("es256")
+    new_root_1 = Key.generate("ml-dsa-87")
+    new_work_1 = Key.generate("ml-dsa-87")
 
     c_req_no_env =
       call_router(
@@ -1260,8 +1260,8 @@ defmodule Recurse.Gateway.Personal.PersonalEndpointsTest do
         :post,
         "/v1/personal/recovery/requests",
         %{
-          "newRootPublicKey" => key_pub_map(Key.generate("ed25519")),
-          "newWorkingPublicKey" => key_pub_map(Key.generate("es256"))
+          "newRootPublicKey" => key_pub_map(Key.generate("ml-dsa-87")),
+          "newWorkingPublicKey" => key_pub_map(Key.generate("ml-dsa-87"))
         },
         role: "owner",
         sub: "assisted-parent",
@@ -1298,8 +1298,8 @@ defmodule Recurse.Gateway.Personal.PersonalEndpointsTest do
         :post,
         "/v1/personal/recovery/requests",
         %{
-          "newRootPublicKey" => key_pub_map(Key.generate("ed25519")),
-          "newWorkingPublicKey" => key_pub_map(Key.generate("es256")),
+          "newRootPublicKey" => key_pub_map(Key.generate("ml-dsa-87")),
+          "newWorkingPublicKey" => key_pub_map(Key.generate("ml-dsa-87")),
           "rotateAuthority" => false
         },
         role: "owner",
@@ -1328,8 +1328,8 @@ defmodule Recurse.Gateway.Personal.PersonalEndpointsTest do
 
     # 7. Delete envelope DURING cooling-off window -> NEVER signs envelopeReleased: true!
     Application.put_env(:recurse_gateway, :personal_recovery_clock_offset_seconds, 0)
-    new_root_2 = Key.generate("ed25519")
-    new_work_2 = Key.generate("es256")
+    new_root_2 = Key.generate("ml-dsa-87")
+    new_work_2 = Key.generate("ml-dsa-87")
 
     c_req_del =
       call_router(
@@ -1352,8 +1352,8 @@ defmodule Recurse.Gateway.Personal.PersonalEndpointsTest do
         :post,
         "/v1/personal/recovery/requests",
         %{
-          "newRootPublicKey" => key_pub_map(Key.generate("ed25519")),
-          "newWorkingPublicKey" => key_pub_map(Key.generate("es256")),
+          "newRootPublicKey" => key_pub_map(Key.generate("ml-dsa-87")),
+          "newWorkingPublicKey" => key_pub_map(Key.generate("ml-dsa-87")),
           "rotateAuthority" => false
         },
         role: "owner",
@@ -1490,7 +1490,7 @@ defmodule Recurse.Gateway.Personal.PersonalEndpointsTest do
 
     %{"householdId" => hh_b} = JSON.decode!(c_b.resp_body)
 
-    signer = Key.generate("ed25519")
+    signer = Key.generate("ml-dsa-87")
     stream = "urn:r5e:stream:#{deployment}:personal"
     sess_a = "urn:r5e:session:#{hh_a}:child_a.s1"
     sess_b = "urn:r5e:session:#{hh_b}:child_b.s1"

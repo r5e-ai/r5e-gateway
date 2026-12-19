@@ -112,6 +112,7 @@ defmodule Recurse.Gateway.LlmProxy.ProxyRouter do
   # WebSocketBridge) call `Plug.Conn.read_body/2` themselves to drain
   # the inbound bytes once and forward them verbatim.
 
+  plug(Recurse.Gateway.Tls.ConnectionInfo)
   plug(:claimed)
   plug(:match)
   plug(:dispatch)

@@ -14,7 +14,7 @@ defmodule Recurse.Provenance.Envelope do
   authorized.
   """
 
-  alias Recurse.Provenance.{Definitions, Evidence, Key, Ref, Schema}
+  alias Recurse.Provenance.{Definitions, Evidence, Key, Ref, Schema, Suite}
   alias RecurseVerify.{Canonical, DSSE}
 
   @payload_type "application/vnd.r5e.provenance-evidence+json;v=2"
@@ -38,11 +38,15 @@ defmodule Recurse.Provenance.Envelope do
   appear twice. Returns the envelope, the canonical payload and its
   reference.
   """
-  @spec sign(Evidence.t(), Key.signer() | [Key.signer(), ...]) ::
+  @spec sign(Evidence.t(), Key.signer() | [Key.signer(), ...], keyword()) ::
           {:ok, %{envelope: t(), payload: binary(), ref: Ref.t()}} | {:error, term()}
-  def sign(evidence, %{key_id: _} = signer), do: sign(evidence, [signer])
+  def sign(evidence, signers, opts \\ [])
 
-  def sign(%{"issuer" => issuer} = evidence, [%{key_id: first} | _] = signers) do
+  def sign(evidence, %{key_id: _} = signer, opts), do: sign(evidence, [signer], opts)
+
+  def sign(%{"issuer" => issuer} = evidence, [%{key_id: first} | _] = signers, opts) do
+    suite = Suite.resolve(Keyword.get(opts, :suite))
+
     with true <- issuer == first || {:error, :issuer_is_not_signer},
          :ok <- distinct(Enum.map(signers, & &1.key_id)),
          {:ok, payload} <- Evidence.encode(evidence),
@@ -53,7 +57,7 @@ defmodule Recurse.Provenance.Envelope do
         "signatures" => signatures
       }
 
-      {:ok, %{envelope: envelope, payload: payload, ref: Evidence.ref(payload)}}
+      {:ok, %{envelope: envelope, payload: payload, ref: Evidence.ref(payload, suite)}}
     end
   end
 
@@ -104,8 +108,10 @@ defmodule Recurse.Provenance.Envelope do
   record's issuer, and that no key id appears twice. A differently encoded
   payload is refused, never re-canonicalized into the same record.
   """
-  @spec open(term()) :: {:ok, opened()} | {:error, term()}
-  def open(envelope) do
+  @spec open(term(), keyword()) :: {:ok, opened()} | {:error, term()}
+  def open(envelope, opts \\ []) do
+    suite = Suite.resolve(Keyword.get(opts, :suite))
+
     with :ok <- shape(envelope),
          %{"payload" => payload64, "signatures" => entries} = envelope,
          {:ok, payload} <- canonical_base64(payload64, :payload),
@@ -117,7 +123,7 @@ defmodule Recurse.Provenance.Envelope do
        %{
          evidence: evidence,
          payload: payload,
-         ref: Evidence.ref(payload),
+         ref: Evidence.ref(payload, suite),
          signatures: signatures
        }}
     end
@@ -140,6 +146,13 @@ defmodule Recurse.Provenance.Envelope do
   @spec signers(opened()) :: [String.t()]
   def signers(%{signatures: signatures}), do: Enum.map(signatures, & &1.keyid)
 
+  @type verify_error ::
+          :missing_key
+          | :key_mismatch
+          | :bad_signature
+          | :unsupported_algorithm
+          | :algorithm_not_allowed_for_role
+
   @doc """
   Check every signature of an opened envelope against supplied public keys.
 
@@ -147,33 +160,105 @@ defmodule Recurse.Provenance.Envelope do
   hash to the key id they are filed under. Returns one result per
   signature, in signer order.
   """
-  @spec verify_each(opened(), keys()) ::
-          [{String.t(), :ok | {:error, :missing_key | :key_mismatch | :bad_signature}}]
-  def verify_each(%{payload: payload, signatures: signatures}, keys) when is_map(keys) do
+  @spec verify_each(opened(), keys(), keyword()) ::
+          [{String.t(), :ok | {:error, verify_error()}}]
+  def verify_each(%{payload: payload, signatures: signatures} = opened, keys, opts \\ [])
+      when is_map(keys) do
+    suite = Suite.resolve(Keyword.get(opts, :suite))
+    evidence = Map.get(opened, :evidence)
     message = DSSE.pae(@payload_type, payload)
-    Enum.map(signatures, fn s -> {s.keyid, verify_one(s, message, keys)} end)
+
+    signatures
+    |> Enum.with_index()
+    |> Enum.map(fn {s, idx} -> {s.keyid, verify_one(s, idx, evidence, message, keys, suite)} end)
   end
 
   @doc """
   `:ok` when every signature verifies; otherwise the first signature's
   problem, in signer order.
   """
-  @spec verify(opened(), keys()) ::
-          :ok | {:error, :missing_key | :key_mismatch | :bad_signature}
-  def verify(opened, keys) when is_map(keys) do
-    Enum.find_value(verify_each(opened, keys), :ok, fn
+  @spec verify(opened(), keys(), keyword()) :: :ok | {:error, verify_error()}
+  def verify(opened, keys, opts \\ []) when is_map(keys) do
+    Enum.find_value(verify_each(opened, keys, opts), :ok, fn
       {_keyid, :ok} -> nil
       {_keyid, error} -> error
     end)
   end
 
-  defp verify_one(%{keyid: keyid, signature: signature}, message, keys) do
-    with {:ok, %{algorithm: algorithm, bytes: bytes}} <- fetch_key(keys, keyid),
-         {:ok, id} <- key_id(algorithm, bytes),
+  @doc """
+  Whether `es384` is permitted at 0-based signer index `sig_idx` under A12 §4.1.
+  """
+  @spec es384_allowed_at_signer_position?(term(), non_neg_integer()) :: boolean()
+  def es384_allowed_at_signer_position?(%{"apiVersion" => api, "kind" => kind} = payload, sig_idx)
+      when is_binary(api) and is_binary(kind) do
+    kpath = api <> "/" <> kind
+    body = Map.get(payload, "body")
+
+    case kpath do
+      "provenance.r5e.io/v2/RootsChanged" ->
+        sig_idx == 0 and is_map(body) and Map.get(body, "authorization") == "quorum"
+
+      "provenance.r5e.io/v2/RootChangeApproval" ->
+        sig_idx == 0
+
+      "provenance.r5e.io/v2/Endorsement" ->
+        is_map(body) and not Map.has_key?(body, "parent")
+
+      "provenance.r5e.io/v2/Revocation" ->
+        true
+
+      _ ->
+        false
+    end
+  end
+
+  def es384_allowed_at_signer_position?(_payload, _sig_idx), do: false
+
+  defp verify_one(%{keyid: keyid, signature: signature}, sig_idx, evidence, message, keys, suite) do
+    with :ok <- check_keyid_for_suite(keyid, sig_idx, evidence, suite),
+         {:ok, %{algorithm: algorithm, bytes: bytes}} <- fetch_key(keys, keyid),
+         :ok <- check_key_alg_for_suite(algorithm, suite),
+         {:ok, id} <- key_id(algorithm, bytes, suite),
          true <- id == keyid || {:error, :key_mismatch},
-         true <- Key.verify(algorithm, message, signature, bytes) || {:error, :bad_signature} do
+         true <-
+           Key.verify(algorithm, message, signature, bytes, suite) || {:error, :bad_signature} do
       :ok
     end
+  end
+
+  defp check_keyid_for_suite(_keyid, _sig_idx, _evidence, %Suite{enforce_pq_quorum?: false}),
+    do: :ok
+
+  defp check_keyid_for_suite(keyid, sig_idx, evidence, %Suite{} = suite) do
+    allowed = Suite.allowed_algs(suite)
+
+    case Key.parts(keyid) do
+      {:ok, alg, hash, hex} ->
+        cond do
+          alg not in allowed ->
+            {:error, :unsupported_algorithm}
+
+          alg == "es384" and not es384_allowed_at_signer_position?(evidence, sig_idx) ->
+            {:error, :algorithm_not_allowed_for_role}
+
+          hash != suite.hash_tag or not Suite.lower_hex?(hex, suite.digest_hex_len) ->
+            {:error, :key_mismatch}
+
+          true ->
+            :ok
+        end
+
+      :error ->
+        {:error, :key_mismatch}
+    end
+  end
+
+  defp check_key_alg_for_suite(_algorithm, %Suite{enforce_pq_quorum?: false}), do: :ok
+
+  defp check_key_alg_for_suite(algorithm, %Suite{} = suite) do
+    if algorithm in Suite.allowed_algs(suite),
+      do: :ok,
+      else: {:error, :unsupported_algorithm}
   end
 
   defp fetch_key(keys, keyid) do
@@ -183,8 +268,8 @@ defmodule Recurse.Provenance.Envelope do
     end
   end
 
-  defp key_id(algorithm, bytes) do
-    case Key.id(algorithm, bytes) do
+  defp key_id(algorithm, bytes, suite) do
+    case Key.id(algorithm, bytes, suite) do
       {:ok, id} -> {:ok, id}
       {:error, _} -> {:error, :key_mismatch}
     end

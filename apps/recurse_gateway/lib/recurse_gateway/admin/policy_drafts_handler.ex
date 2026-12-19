@@ -43,8 +43,6 @@ defmodule Recurse.Gateway.Admin.PolicyDraftsHandler do
   alias Recurse.Gateway.AuditPlane.Authz
   alias Recurse.Shared.IdentityContext
 
-  require Logger
-
   @action_dashboard_query "Recurse::Action::\"DashboardQuery\""
   @action_create "Recurse::Action::\"PolicyDraftCreate\""
   @action_edit "Recurse::Action::\"PolicyDraftEdit\""

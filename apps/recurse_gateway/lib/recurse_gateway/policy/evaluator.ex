@@ -108,15 +108,20 @@ defmodule Recurse.Gateway.Policy.Evaluator do
          {:ok, request_json} <-
            encode_request(principal_entity, resource_entity, request, identity_ctx),
          {:ok, %{decision: decision, matched_policies: matched}} <-
-           Recurse.Cedar.evaluate_with_entities(
-             bundle_ref.bundle_bytes,
-             request_json,
-             entities_json
-           ) do
+           evaluate_bundle(bundle_ref, request_json, entities_json) do
       {decision, matched}
     else
       {:error, _reason} -> {:deny, [:cedar_error]}
     end
+  end
+
+  defp evaluate_bundle(%PolicyBundleRef{evaluator_handle: handle}, request_json, entities_json)
+       when is_reference(handle) do
+    Recurse.Cedar.evaluate_compiled_with_entities(handle, request_json, entities_json)
+  end
+
+  defp evaluate_bundle(%PolicyBundleRef{bundle_bytes: bytes}, request_json, entities_json) do
+    Recurse.Cedar.evaluate_with_entities(bytes, request_json, entities_json)
   end
 
   # F004: Cedar policies for the audit-console actions require
@@ -190,17 +195,7 @@ defmodule Recurse.Gateway.Policy.Evaluator do
   defp principal_id(%Principal{spiffe_id: sp}) when is_binary(sp) and sp != "", do: sp
   defp principal_id(_), do: "unknown"
 
-  defp recurse_role(%Principal{} = p) do
-    # F002 extends Principal's backing with a `recurse_role` field via JWT
-    # claim extraction. `Map.get/3` on the struct covers both the case where
-    # the field is part of the struct and where it's attached via the
-    # tagged-map extension path.
-    role =
-      case Map.get(p, :recurse_role) do
-        nil -> Map.get(p, "recurse_role")
-        v -> v
-      end
-
+  defp recurse_role(%Principal{recurse_role: role}) do
     safe_string(role)
   end
 

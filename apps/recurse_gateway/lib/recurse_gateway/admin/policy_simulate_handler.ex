@@ -47,7 +47,9 @@ defmodule Recurse.Gateway.Admin.PolicySimulateHandler do
 
   alias Recurse.Gateway.Admin.BrowserAuth.UiReceipts
   alias Recurse.Gateway.AuditPlane.Authz
+  alias Recurse.Shared.CedarArgsProjection
   alias Recurse.Shared.IdentityContext
+  alias Recurse.Shared.ToolArgsDecode
 
   require Logger
 
@@ -105,7 +107,16 @@ defmodule Recurse.Gateway.Admin.PolicySimulateHandler do
          {:ok, action_uid} <- fetch_action(body),
          {:ok, resource} <- fetch_resource(body),
          context <- Map.get(body, "context", %{}) do
-      run_simulation(conn, ctx, cedar_source, principal, action_uid, resource, context)
+      {tool_schema, schema_source} = resolve_simulation_tool_schema(body, resource)
+
+      sim_opts = %{
+        tool_schema: tool_schema,
+        schema_source: schema_source,
+        tool_args_raw_json: Map.get(body, "tool_args_raw_json"),
+        deny_on_any_policy_error: Map.get(body, "deny_on_any_policy_error") == true
+      }
+
+      run_simulation(conn, ctx, cedar_source, principal, action_uid, resource, context, sim_opts)
     else
       {:error, {:cedar_parse_error, message}} ->
         Authz.send_bad_request(conn, "cedar parse error: #{message}")
@@ -118,27 +129,50 @@ defmodule Recurse.Gateway.Admin.PolicySimulateHandler do
     end
   end
 
-  defp run_simulation(conn, ctx, cedar_source, principal, action_uid, resource, context) do
+  defp run_simulation(conn, ctx, cedar_source, principal, action_uid, resource, context, sim_opts) do
     entities = build_entities(principal, resource)
     entities_json = JSON.encode!(entities)
+    {merged_context, typed_fields} = prepare_simulation_context(context, ctx, sim_opts)
 
-    request_json =
-      JSON.encode!(%{
-        "principal" => ~s[#{principal.type}::"#{principal.id}"],
-        "action" => action_uid,
-        "resource" => ~s[#{resource.type}::"#{resource.id}"],
-        "context" => merge_context(context, ctx)
-      })
+    request_payload = %{
+      "principal" => ~s[#{principal.type}::"#{principal.id}"],
+      "action" => action_uid,
+      "resource" => ~s[#{resource.type}::"#{resource.id}"],
+      "context" => merged_context
+    }
+
+    request_payload =
+      if map_size(typed_fields) > 0,
+        do: Map.put(request_payload, "typed_context_fields", typed_fields),
+        else: request_payload
+
+    request_json = JSON.encode!(request_payload)
 
     case Recurse.Cedar.evaluate_with_entities(cedar_source, request_json, entities_json) do
-      {:ok, %{decision: decision, matched_policies: matched}} ->
+      {:ok, %{decision: cedar_decision, matched_policies: matched} = eval_res} ->
+        errors = Map.get(eval_res, :errors, [])
+
+        uncomparable_paths = Map.get(merged_context, "tool_args_uncomparable_paths", [])
+
+        {effective_decision, reasoning} =
+          resolve_simulation_decision(
+            cedar_decision,
+            matched,
+            errors,
+            sim_opts,
+            uncomparable_paths
+          )
+
         run_id = Ecto.UUID.generate()
-        emit_simulate(ctx, cedar_source, decision, run_id)
+        emit_simulate(ctx, cedar_source, effective_decision, run_id)
 
         body = %{
-          "decision" => Atom.to_string(decision),
+          "decision" => Atom.to_string(effective_decision),
+          "cedar_decision" => Atom.to_string(cedar_decision),
           "matched_policies" => Enum.map(matched, &normalize_matched_policy/1),
-          "reasoning" => build_reasoning(decision, matched),
+          "policy_errors" => Enum.map(errors, &format_policy_error/1),
+          "schema_source" => sim_opts.schema_source,
+          "reasoning" => reasoning,
           "attested_run_id" => run_id
         }
 
@@ -150,6 +184,127 @@ defmodule Recurse.Gateway.Admin.PolicySimulateHandler do
         Logger.warning(fn -> "policy simulate eval failed: #{inspect(message)}" end)
         Authz.send_bad_request(conn, "cedar eval error: #{inspect(message)}")
     end
+  end
+
+  defp prepare_simulation_context(context, %IdentityContext{} = ctx, sim_opts) do
+    base = merge_context(context, ctx)
+    proj_opts = [tool_schema: sim_opts.tool_schema]
+
+    cond do
+      is_binary(sim_opts.tool_args_raw_json) ->
+        base_without_raw = Map.delete(base, "tool_args")
+
+        case ToolArgsDecode.decode(sim_opts.tool_args_raw_json) do
+          {:ok, decoded} ->
+            proj = CedarArgsProjection.project(decoded.envelope, proj_opts)
+
+            {put_projection_context(base_without_raw, proj, true, ""),
+             %{
+               "tool_args" => proj.typed_tool_args,
+               "tool_args_text" => proj.typed_tool_args_text
+             }}
+
+          {:error, reason, _explanation} ->
+            {put_projection_context(base_without_raw, nil, false, Atom.to_string(reason)), %{}}
+        end
+
+      is_map(Map.get(base, "tool_args")) ->
+        {tool_args, rest} = Map.pop(base, "tool_args")
+
+        case CedarArgsProjection.project_term(tool_args, proj_opts) do
+          {:ok, proj, _decoded} ->
+            {put_projection_context(rest, proj, true, ""),
+             %{
+               "tool_args" => proj.typed_tool_args,
+               "tool_args_text" => proj.typed_tool_args_text
+             }}
+
+          {:error, reason, _explanation} ->
+            {put_projection_context(rest, nil, false, Atom.to_string(reason)), %{}}
+        end
+
+      true ->
+        {base, %{}}
+    end
+  end
+
+  defp put_projection_context(base, nil, readable?, reason_str) do
+    base
+    |> Map.put_new("tool_args_readable", readable?)
+    |> Map.put_new("tool_args_unreadable_reason", reason_str)
+    |> Map.put_new("tool_args_inlined", false)
+    |> Map.put_new("tool_args_uncomparable_paths", [])
+    |> Map.put_new("tool_args_null_paths", [])
+  end
+
+  defp put_projection_context(base, proj, readable?, reason_str) do
+    base
+    |> Map.put_new("tool_args_readable", readable?)
+    |> Map.put_new("tool_args_unreadable_reason", reason_str)
+    |> Map.put_new("tool_args_inlined", true)
+    |> Map.put_new("tool_args_uncomparable_paths", proj.uncomparable_paths)
+    |> Map.put_new("tool_args_null_paths", proj.null_paths)
+  end
+
+  defp resolve_simulation_decision(:allow, matched, errors, sim_opts, uncomparable_paths)
+       when errors != [] do
+    {permit_errors, non_permit_errors} = Enum.split_with(errors, &(&1.effect == "permit"))
+
+    cond do
+      non_permit_errors != [] ->
+        ids = non_permit_errors |> Enum.map(& &1.policy_id) |> Enum.uniq() |> Enum.sort()
+
+        reason =
+          case uncomparable_paths do
+            [_ | _] = paths ->
+              shown = paths |> Enum.take(8) |> Enum.join(", ")
+
+              "withheld: forbid policy (#{Enum.join(ids, ", ")}) could not compare uncomparable argument value(s) at #{shown}; Cedar returned allow"
+
+            _ ->
+              "withheld: forbid policy evaluation errored (#{Enum.join(ids, ", ")}); Cedar returned allow"
+          end
+
+        {:deny, reason}
+
+      sim_opts.deny_on_any_policy_error and permit_errors != [] ->
+        ids = permit_errors |> Enum.map(& &1.policy_id) |> Enum.uniq() |> Enum.sort()
+
+        {:deny,
+         "withheld: policy evaluation reported errors (#{Enum.join(ids, ", ")}) with deny_on_any_policy_error enabled"}
+
+      true ->
+        {:allow, build_reasoning(:allow, matched)}
+    end
+  end
+
+  defp resolve_simulation_decision(decision, matched, _errors, _sim_opts, _uncomparable_paths) do
+    {decision, build_reasoning(decision, matched)}
+  end
+
+  defp resolve_simulation_tool_schema(body, resource) do
+    cond do
+      is_map(Map.get(body, "tool_schema")) ->
+        {Map.get(body, "tool_schema"), "operator_what_if"}
+
+      is_map(Map.get(body, "captured_request_schema")) ->
+        {Map.get(body, "captured_request_schema"), "captured_request_schema"}
+
+      is_map(Map.get(body, "captured_request")) ->
+        schemas = CedarArgsProjection.extract_tool_schemas(Map.get(body, "captured_request"))
+
+        case Map.get(schemas, resource.id) do
+          %{} = schema -> {schema, "captured_request_schema"}
+          _ -> {nil, "none"}
+        end
+
+      true ->
+        {nil, "none"}
+    end
+  end
+
+  defp format_policy_error(%{policy_id: id, effect: effect, message: message}) do
+    %{"policy_id" => id, "effect" => effect, "message" => message}
   end
 
   # ---------------------------------------------------------------------------

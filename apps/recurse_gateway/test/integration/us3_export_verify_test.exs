@@ -388,8 +388,8 @@ defmodule RecurseGateway.Integration.US3ExportVerifyTest do
   end
 
   defp canonicalize_pair(request_bytes, response_bytes) do
-    req_term = Jason.decode!(request_bytes)
-    resp_term = Jason.decode!(response_bytes)
+    req_term = JSON.decode!(request_bytes)
+    resp_term = JSON.decode!(response_bytes)
 
     Recurse.Shared.Jcs.encode(%{"request" => req_term, "response" => resp_term})
   end
@@ -561,8 +561,8 @@ defmodule Recurse.Gateway.Test.US3MockSecretsProvider do
   # Mirror of Recurse.Shared.Attestation.Dsse.ecdsa_der_to_raw/2 (private
   # there; we copy rather than expose the internal).
   defp ecdsa_der_to_raw(<<0x30, _len, 0x02, r_len, rest::binary>>, size) do
-    <<r::binary-size(r_len), 0x02, s_len, s_rest::binary>> = rest
-    <<s::binary-size(s_len), _::binary>> = s_rest
+    <<r::binary-size(^r_len), 0x02, s_len, s_rest::binary>> = rest
+    <<s::binary-size(^s_len), _::binary>> = s_rest
     pad(strip_leading_zero(r), size) <> pad(strip_leading_zero(s), size)
   end
 

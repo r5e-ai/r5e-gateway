@@ -158,29 +158,65 @@ defmodule Recurse.Providers.Impls.LocalPemSecretsProviderTest do
   end
 
   describe "key material is not inspectable" do
-    test "inspect(state) carries neither the ECDSA scalar nor the Ed25519 seed",
+    test "inspect(state) carries neither the ECDSA scalar, Ed25519 seed, nor ML-DSA-87 secret key",
          %{key_path: key_path} do
       for alg <- Provider.algorithms() do
         path = "#{key_path}.#{alg}"
         {:ok, state} = Provider.init(%{key_path: path, algorithm: alg})
 
-        # The secret as it sits on disk: the JWK `d` member.
-        {_, %{"d" => d_b64}} = path |> JOSE.JWK.from_pem_file() |> JOSE.JWK.to_map()
-        secret = Base.url_decode64!(d_b64, padding: false)
         rendered = inspect(state, limit: :infinity, printable_limit: :infinity)
-
         assert is_function(state.signer, 1)
         refute rendered =~ "ECPrivateKey", "#{alg}"
-        # `<<155, 36, ...>>` — how the bare key bytes rendered before the fix.
-        refute rendered =~ inspect(secret, limit: :infinity), "#{alg}"
-        refute rendered =~ d_b64, "#{alg}"
-        refute rendered =~ Base.encode16(secret, case: :lower), "#{alg}"
+
+        if alg == :ml_dsa_87 do
+          [{:PrivateKeyInfo, der, :not_encrypted}] =
+            path |> File.read!() |> :public_key.pem_decode()
+
+          {:ok, {:OneAsymmetricKey, _, _, inner, _, _}} =
+            :"PKCS-FRAME".decode(:PrivateKeyInfo, der)
+
+          {:expandedKey, secret} = :public_key.der_decode(:"ML-DSA-87-PrivateKey", inner)
+          sample = binary_part(secret, 0, 32)
+          refute rendered =~ inspect(sample, limit: :infinity), "#{alg}"
+          refute rendered =~ Base.encode16(sample, case: :lower), "#{alg}"
+        else
+          # The secret as it sits on disk: the JWK `d` member.
+          {_, %{"d" => d_b64}} = path |> JOSE.JWK.from_pem_file() |> JOSE.JWK.to_map()
+          secret = Base.url_decode64!(d_b64, padding: false)
+          refute rendered =~ inspect(secret, limit: :infinity), "#{alg}"
+          refute rendered =~ d_b64, "#{alg}"
+          refute rendered =~ Base.encode16(secret, case: :lower), "#{alg}"
+        end
 
         # ...and the closure still signs.
         {:ok, handle} = Provider.active_signing_key(state)
         assert {:ok, sig} = Provider.sign(state, handle, "payload")
         assert is_binary(sig)
       end
+    end
+
+    test "ML-DSA-87 generates, persists, reloads, and signs verifiable FIPS 204 signatures",
+         %{key_path: key_path} do
+      path = key_path <> ".mldsa87"
+      assert {:ok, state} = Provider.init(%{key_path: path, algorithm: "ml-dsa-87"})
+      assert state.algorithm == :ml_dsa_87
+
+      assert {:ok, %{key_id: "local-pem-ml-dsa-87-" <> _, key_version: 1, algorithm: :ml_dsa_87}} =
+               Provider.active_signing_key(state)
+
+      assert {:ok, reloaded} = Provider.init(%{key_path: path, algorithm: :ml_dsa_87})
+      assert reloaded.public_pem == state.public_pem
+      assert reloaded.key_id == state.key_id
+
+      {:ok, handle} = Provider.active_signing_key(reloaded)
+      {:ok, sig} = Provider.sign(reloaded, handle, "cnsa2 payload")
+      assert byte_size(sig) == 4627
+
+      [{:SubjectPublicKeyInfo, der, _}] = :public_key.pem_decode(reloaded.public_pem)
+      {:SubjectPublicKeyInfo, _, pub} = :public_key.der_decode(:SubjectPublicKeyInfo, der)
+      assert byte_size(pub) == 2592
+      assert :crypto.verify(:mldsa87, :none, "cnsa2 payload", sig, pub)
+      refute :crypto.verify(:mldsa87, :none, "tampered", sig, pub)
     end
 
     test "a signing failure reports the exception type, not the arguments", %{key_path: key_path} do

@@ -86,13 +86,14 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
   alias Mint.WebSocket, as: MintWs
   alias Recurse.Gateway.LlmProxy.AttestationEmitter
   alias Recurse.Gateway.LlmProxy.BodyHasher
-  alias Recurse.Gateway.LlmProxy.PayloadCapture
   alias Recurse.Gateway.LlmProxy.BypassDnsResolver
   alias Recurse.Gateway.LlmProxy.CedarToolUseGate
   alias Recurse.Gateway.LlmProxy.DenialInjector
   alias Recurse.Gateway.LlmProxy.HeaderFilter
+  alias Recurse.Gateway.LlmProxy.PayloadCapture
   alias Recurse.Gateway.LlmProxy.PrincipalExtractor
   alias Recurse.Providers.Schemas.LlmProviderConfig
+  alias Recurse.Shared.CedarArgsProjection
 
   require Logger
 
@@ -198,7 +199,8 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
       gate_error_kind: nil,
       # Sub-3.4 changes shape: was `[ToolUseIntent.t()]`; now
       # `[{ToolUseIntent.t(), CedarToolUseGate.decision()}]`.
-      intents_seen: []
+      intents_seen: [],
+      tls_info: Recurse.Gateway.Tls.ConnectionInfo.from_conn(conn)
     }
 
     # WebSockAdapter.upgrade/4 hands control to Bandit; on negotiation
@@ -250,9 +252,12 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
     end
   end
 
-  # Inbound text frame from client → forward verbatim upstream.
+  # Inbound text frame from client → capture declared tool schemas (e.g.
+  # OpenAI Responses `response.create` or Realtime `session.update`) and
+  # forward verbatim upstream.
   @impl WebSock
   def handle_in({payload, opcode: :text}, state) do
+    state = maybe_capture_tool_schemas(state, payload)
     forward_to_upstream(state, {:text, payload})
   end
 
@@ -443,6 +448,12 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
       # The policy snapshot the gate actually evaluated for this call
       # (`:no_bundle` when none was loaded), for the evidence record.
       policy_bundle: state.cedar_bundle,
+      args_inline_threshold_bytes:
+        Map.get(
+          base,
+          :args_inline_threshold_bytes,
+          CedarToolUseGate.default_args_inline_threshold_bytes()
+        ),
       upstream_status_code: state.upstream_status || 0,
       error_kind: error_kind_for(state),
       intents: state.intents_seen,
@@ -451,7 +462,10 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
       chatgpt_account_id: principal.chatgpt_account_id,
       # Spec 012 S4 (plan §11) — recognizer identity + completeness.
       parser: AttestationEmitter.parser_identity(state.parser_module, summary, cfg.api_format),
-      parse: AttestationEmitter.parse_completeness(summary)
+      parse: AttestationEmitter.parse_completeness(summary),
+      tls_selected_group: get_in(state, [:tls_info, :selected_group]),
+      tls_protocol: get_in(state, [:tls_info, :protocol]),
+      tls_cipher_suite: get_in(state, [:tls_info, :cipher_suite])
     }
   end
 
@@ -606,7 +620,7 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
   defp tls_opts(:https) do
     Application.get_env(:recurse_gateway, :llm_proxy_outbound_tls_opts,
       verify: :verify_peer,
-      cacerts: :public_key.cacerts_get()
+      cacerts: Recurse.Shared.TlsCacerts.get()
     )
   rescue
     _ -> [verify: :verify_peer]
@@ -807,7 +821,7 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
   end
 
   defp ws_process_cedar_eval(intent, acc, state) do
-    decision = ws_evaluate_intent(state, intent)
+    {decision, gate_meta} = ws_evaluate_intent(state, intent)
 
     case decision do
       {:error, reason} ->
@@ -816,11 +830,21 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
             "tool=#{inspect(intent.tool_name)} reason=#{inspect(reason)}"
         end)
 
+        error_meta =
+          Map.merge(gate_meta, %{
+            evaluation_source: :error,
+            args_inlined: false,
+            cache_hit: false,
+            cedar_decision: nil,
+            effective_disposition: :error,
+            errored_forbid_policies: []
+          })
+
         {:halt,
          %{
            acc
            | gate_error_kind: reason,
-             intent_decisions: acc.intent_decisions ++ [{intent, {:error, reason}}]
+             intent_decisions: acc.intent_decisions ++ [{intent, {:error, reason}, error_meta}]
          }}
 
       {:allow} ->
@@ -834,7 +858,7 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
            acc
            | pushes: acc.pushes ++ new_pushes,
              parser_state: parser_state,
-             intent_decisions: acc.intent_decisions ++ [{intent, {:allow}}]
+             intent_decisions: acc.intent_decisions ++ [{intent, {:allow}, gate_meta}]
          }}
 
       {:deny, deny_payload} ->
@@ -866,16 +890,31 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
            acc
            | pushes: acc.pushes ++ suppressed_pushes ++ synth_pushes,
              parser_state: parser_state,
-             intent_decisions: acc.intent_decisions ++ [{intent, {:deny, deny_payload}}]
+             intent_decisions:
+               acc.intent_decisions ++ [{intent, {:deny, deny_payload}, gate_meta}]
          }}
     end
   end
 
-  defp ws_evaluate_intent(%{cedar_bundle: :no_bundle}, _intent), do: {:allow}
+  defp ws_evaluate_intent(%{cedar_bundle: :no_bundle}, intent) do
+    {{:allow},
+     %{
+       evaluation_source: nil,
+       args_inlined: false,
+       args_readable: intent.tool_args_readable == true,
+       cache_hit: false,
+       cedar_decision: nil,
+       effective_disposition: :allow,
+       errored_forbid_policies: [],
+       args_uncomparable_paths: [],
+       args_null_paths: [],
+       cached_from_decision_ref: nil
+     }}
+  end
 
   defp ws_evaluate_intent(state, intent) do
     ctx = CedarToolUseGate.gate_context_for_intent(state.gate_context_base, intent)
-    CedarToolUseGate.evaluate(intent, ctx)
+    CedarToolUseGate.evaluate_with_meta(intent, ctx)
   end
 
   defp drained_to_pushes(directives) do
@@ -1101,6 +1140,7 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
 
   defp build_gate_context_base(%LlmProviderConfig{} = cfg, tenant_id, bundle, principal) do
     threshold = CedarToolUseGate.resolve_args_inline_threshold(cfg.metadata)
+    deny_on_any_error = CedarToolUseGate.resolve_deny_on_any_policy_error(cfg.metadata)
 
     %{
       principal: %{
@@ -1112,8 +1152,8 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
       model: "unknown",
       tenant: tenant_id,
       session_id: tenant_id <> ":" <> Recurse.Shared.Ulid.generate(),
-      prompt_hash: <<0::256>>,
-      response_so_far_hash: <<0::256>>,
+      prompt_hash: <<0::384>>,
+      response_so_far_hash: <<0::384>>,
       estimated_completion_tokens: 0,
       cedar_bundle_hash: bundle.canonical_hash,
       upstream_domain: cfg.upstream_host,
@@ -1121,7 +1161,39 @@ defmodule Recurse.Gateway.LlmProxy.WebSocketBridge do
       started_at: DateTime.utc_now(),
       bundle: bundle,
       args_inline_threshold_bytes: threshold,
+      deny_on_any_policy_error: deny_on_any_error,
+      tool_schemas: extract_config_tool_schemas(cfg.metadata),
       parallel_tool_call_index: nil
     }
   end
+
+  defp maybe_capture_tool_schemas(%{gate_context_base: base} = state, payload)
+       when is_map(base) and map_size(base) > 0 and is_binary(payload) do
+    with true <- :binary.match(payload, "\"tools\"") != :nomatch,
+         {:ok, %{} = decoded} <- JSON.decode(payload),
+         extracted when map_size(extracted) > 0 <-
+           CedarArgsProjection.extract_tool_schemas(decoded) do
+      existing = Map.get(base, :tool_schemas, %{})
+      %{state | gate_context_base: Map.put(base, :tool_schemas, Map.merge(existing, extracted))}
+    else
+      _ -> state
+    end
+  end
+
+  defp maybe_capture_tool_schemas(state, _payload), do: state
+
+  defp extract_config_tool_schemas(metadata) when is_map(metadata) do
+    from_map =
+      case Map.get(metadata, "tool_schemas") do
+        %{} = schemas ->
+          Map.filter(schemas, fn {k, v} -> is_binary(k) and is_map(v) end)
+
+        _ ->
+          %{}
+      end
+
+    Map.merge(from_map, CedarArgsProjection.extract_tool_schemas(metadata))
+  end
+
+  defp extract_config_tool_schemas(_), do: %{}
 end

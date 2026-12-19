@@ -49,7 +49,9 @@ defmodule Recurse.Gateway.Admin.BrowserSessionPlugPropertyTest do
     property "encrypt → decrypt recovers byte-equal payload" do
       check all(payload <- payload_gen(), max_runs: 1000) do
         cookie = BrowserSessionPlug.encrypt_payload(payload, secret_key_base: @primary_key)
-        assert {:ok, ^payload} = BrowserSessionPlug.decrypt_cookie(cookie, secret_key_base: @primary_key)
+
+        assert {:ok, ^payload} =
+                 BrowserSessionPlug.decrypt_cookie(cookie, secret_key_base: @primary_key)
       end
     end
   end
@@ -179,7 +181,10 @@ defmodule Recurse.Gateway.Admin.BrowserSessionPlugPropertyTest do
           # nor write a Set-Cookie. Authorization header IS lifted from
           # the JWT inside the envelope.
           refute out.halted
-          refute Enum.any?(out.resp_cookies, fn {name, _opts} -> name == BrowserSessionPlug.cookie_name() end)
+
+          refute Enum.any?(out.resp_cookies, fn {name, _opts} ->
+                   name == BrowserSessionPlug.cookie_name()
+                 end)
         end
       end
     end
@@ -281,10 +286,12 @@ defmodule Recurse.Gateway.Admin.BrowserSessionPlugPropertyTest do
   # ---------------------------------------------------------------------------
 
   defp payload_gen do
-    gen all jwt <- jwt_string_gen(),
-            issued_offset <- StreamData.integer(-3_000..1_000),
-            activity_offset <- StreamData.integer(-3_000..1_000),
-            bsid <- string_id_gen() do
+    gen all(
+          jwt <- jwt_string_gen(),
+          issued_offset <- StreamData.integer(-3_000..1_000),
+          activity_offset <- StreamData.integer(-3_000..1_000),
+          bsid <- string_id_gen()
+        ) do
       now = System.system_time(:second)
 
       %{
@@ -301,7 +308,7 @@ defmodule Recurse.Gateway.Admin.BrowserSessionPlugPropertyTest do
   # exercise its decoding path. We do NOT sign these — the plug's exp
   # peek does NOT verify signatures (downstream JwtValidator does).
   defp jwt_string_gen do
-    gen all exp_offset <- StreamData.integer(60..3_600) do
+    gen all(exp_offset <- StreamData.integer(60..3_600)) do
       build_jwt_with_exp(System.system_time(:second) + exp_offset)
     end
   end
@@ -324,8 +331,10 @@ defmodule Recurse.Gateway.Admin.BrowserSessionPlugPropertyTest do
   end
 
   defp mutation_gen do
-    gen all index_seed <- StreamData.positive_integer(),
-            new_byte <- StreamData.integer(0..255) do
+    gen all(
+          index_seed <- StreamData.positive_integer(),
+          new_byte <- StreamData.integer(0..255)
+        ) do
       {index_seed, new_byte}
     end
   end
@@ -337,7 +346,7 @@ defmodule Recurse.Gateway.Admin.BrowserSessionPlugPropertyTest do
   defp apply_mutation(binary, {index_seed, new_byte}) do
     size = byte_size(binary)
     idx = rem(index_seed, size)
-    <<prefix::binary-size(idx), _::8, suffix::binary>> = binary
+    <<prefix::binary-size(^idx), _::8, suffix::binary>> = binary
     <<prefix::binary, new_byte::8, suffix::binary>>
   end
 

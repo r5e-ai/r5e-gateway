@@ -57,7 +57,7 @@ defmodule RecurseBroker.JWKS.Endpoint do
   def call(%Plug.Conn{method: "GET"} = conn, _opts) do
     case KeyRing.all_active_keys() do
       {:ok, keys_map} ->
-        body = Jason.encode!(%{"keys" => build_key_list(keys_map)})
+        body = JSON.encode!(%{"keys" => build_key_list(keys_map)})
 
         conn
         |> put_resp_content_type("application/json", "utf-8")
@@ -66,7 +66,7 @@ defmodule RecurseBroker.JWKS.Endpoint do
 
       {:error, _reason} ->
         body =
-          Jason.encode!(%{
+          JSON.encode!(%{
             "error" => "temporarily_unavailable",
             "error_description" => "keyring not ready"
           })
@@ -78,7 +78,7 @@ defmodule RecurseBroker.JWKS.Endpoint do
   end
 
   def call(conn, _opts) do
-    body = Jason.encode!(%{"error" => "method_not_allowed"})
+    body = JSON.encode!(%{"error" => "method_not_allowed"})
 
     conn
     |> put_resp_content_type("application/json", "utf-8")

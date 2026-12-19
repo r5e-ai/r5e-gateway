@@ -71,7 +71,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStaging do
     case Spool.epoch_of(path) do
       # Sealed as it streamed, hashed as it streamed; checked again, byte
       # for byte, when it is shipped.
-      {:ok, _epoch} when is_binary(expected) and byte_size(expected) == 32 ->
+      {:ok, _epoch} when is_binary(expected) and byte_size(expected) == 48 ->
         {:ok, expected}
 
       {:ok, _epoch} ->
@@ -134,27 +134,24 @@ defmodule Recurse.Gateway.Provenance.SpoolStaging do
   end
 
   @doc """
-  How many plain bytes the file at `path` holds: computed from its size
-  for a sealed file, its size for a plain one.
+  How many plain bytes the file at `path` holds: read from the authenticated
+  trailer (`R5ES2`), computed from its size (`R5ES1`), or its size for a
+  plain file.
   """
   @spec plain_size(Path.t()) :: {:ok, non_neg_integer()} | :error
   def plain_size(path) do
-    with {:ok, %{size: size}} <- File.stat(path) do
-      case Spool.epoch_of(path) do
-        {:ok, _} ->
-          case Spool.plain_size(size) do
-            nil -> :error
-            n -> {:ok, n}
-          end
+    case Spool.plain_size_of_file(path) do
+      {:ok, n} ->
+        {:ok, n}
 
-        :plain ->
-          {:ok, size}
+      :plain ->
+        case File.stat(path) do
+          {:ok, %{size: size}} -> {:ok, size}
+          _ -> :error
+        end
 
-        _ ->
-          :error
-      end
-    else
-      _ -> :error
+      :error ->
+        :error
     end
   end
 
@@ -188,7 +185,9 @@ defmodule Recurse.Gateway.Provenance.SpoolStaging do
           end
         end
 
-        {:ok, {device, :crypto.hash_init(:sha256)}, guarded(state, path, read),
+        alg = if byte_size(expected) == 32, do: :sha256, else: :sha384
+
+        {:ok, {device, :crypto.hash_init(alg)}, guarded(state, path, read),
          fn -> :file.close(device) end}
       end
     end
@@ -225,6 +224,7 @@ defmodule Recurse.Gateway.Provenance.SpoolStaging do
 
   defp expected(path) do
     case Base.decode16(Path.basename(path), case: :lower) do
+      {:ok, <<_::384>> = sha} -> {:ok, sha}
       {:ok, <<_::256>> = sha} -> {:ok, sha}
       _ -> {:error, {:staged_content_unreadable, :not_named_by_reference}}
     end

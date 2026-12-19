@@ -297,7 +297,7 @@ defmodule Recurse.Gateway.Importers.ClaudeCodeSession.EntryClassifier do
   end
 
   defp tool_metadata(tool_block, result) do
-    encoded_input = Jason.encode!(Map.get(tool_block, "input", %{}))
+    encoded_input = JSON.encode!(Map.get(tool_block, "input", %{}))
     tool_id = tool_block["id"] || tool_block["tool_use_id"]
 
     %{
@@ -313,7 +313,7 @@ defmodule Recurse.Gateway.Importers.ClaudeCodeSession.EntryClassifier do
   defp tool_result_metadata(nil), do: %{"present" => false}
 
   defp tool_result_metadata(%{content: content, is_error?: is_error?}) do
-    encoded = Jason.encode!(content)
+    encoded = JSON.encode!(content)
 
     encoded
     |> redacted_value_metadata()
@@ -327,9 +327,13 @@ defmodule Recurse.Gateway.Importers.ClaudeCodeSession.EntryClassifier do
   defp string_value(_value), do: nil
 
   defp stable_json_hash(value) do
-    value
-    |> Jason.encode!()
-    |> sha256_hex()
+    bytes =
+      case Recurse.Shared.ToolArgsDecode.encode_term_to_json(value) do
+        {:ok, canonical} -> canonical
+        {:error, _} -> JSON.encode!(value)
+      end
+
+    sha256_hex(bytes)
   end
 
   defp redacted_string_metadata(value) when is_binary(value) do

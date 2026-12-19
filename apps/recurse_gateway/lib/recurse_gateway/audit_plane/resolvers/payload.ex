@@ -39,8 +39,6 @@ defmodule Recurse.Gateway.AuditPlane.Resolvers.Payload do
 
   alias Recurse.Gateway.ProviderRegistry
 
-  require Logger
-
   @doc """
   Store `bytes` in the configured StorageProvider and return the URI the
   provider addresses them by (spec 012 S6b). The mirror of `fetch/2`:

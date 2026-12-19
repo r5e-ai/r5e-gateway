@@ -73,7 +73,7 @@ defmodule Recurse.Provenance.Publication do
       |> Enum.map(fn {kind, ref} -> kind <> " " <> ref end)
       |> Kernel.++([signer.key_id, to_string(Keyword.get(opts, :proposal))])
       |> Enum.join("\n")
-      |> then(&:crypto.hash(:sha256, &1))
+      |> then(&:crypto.hash(:sha384, &1))
       |> Base.encode16(case: :lower)
       |> binary_part(0, 16)
 

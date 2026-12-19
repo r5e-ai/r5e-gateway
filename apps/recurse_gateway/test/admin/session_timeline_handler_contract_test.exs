@@ -333,7 +333,7 @@ defmodule Recurse.Gateway.Admin.SessionTimelineHandlerContractTest do
         state: :active,
         session_start: now,
         principal_kind: :obo_human,
-        principal_canonical: Jason.encode!(sp.principal)
+        principal_canonical: JSON.encode!(sp.principal)
       }
     )
     |> Repo.insert(on_conflict: :nothing, conflict_target: :session_id)

@@ -20,7 +20,7 @@ defmodule RecurseRuntime.MixProject do
       config_path: "../../config/config.exs",
       deps_path: "../../deps",
       lockfile: "../../mix.lock",
-      elixir: "~> 1.19",
+      elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       deps: deps()
     ]
@@ -66,12 +66,12 @@ defmodule RecurseRuntime.MixProject do
       {:recurse_providers, in_umbrella: true},
       # Runtime's own persistent state — NOT a Provider Interface boundary.
       # See the scoped-exception comment above.
-      {:ecto_sql, "~> 3.13"},
-      {:postgrex, "~> 0.22"},
+      {:ecto_sql, "~> 3.15"},
+      {:postgrex, "~> 0.23"},
       # Async pipeline for session-chain commit workflow.
       {:broadway, "~> 1.3"},
       # Scheduled jobs: interim-epoch ticks, SVID rotation reminders, ledger backoff retry.
-      {:oban, "~> 2.21"},
+      {:oban, "~> 2.24"},
       # Test-only.
       {:stream_data, "~> 1.3", only: :test},
       {:mox, "~> 1.2", only: :test}

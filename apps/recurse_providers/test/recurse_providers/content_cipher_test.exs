@@ -61,10 +61,11 @@ defmodule Recurse.Providers.ContentCipherTest do
 
     assert refused == ContentCipher.decrypt(plain, k, @ref)
 
-    # Relabelled as the uncompressed format: the marker is bound into
-    # every chunk, so this must not come back as raw compressed bytes.
-    <<"R5EC2", body::binary>> = sealed
+    # Relabelled as legacy formats: the marker is bound into every chunk,
+    # so this must not come back as raw compressed bytes or under v2 KDF.
+    <<"R5EC3", body::binary>> = sealed
     assert refused == ContentCipher.decrypt(<<"R5EC1", body::binary>>, k, @ref)
+    assert refused == ContentCipher.decrypt(<<"R5EC2", body::binary>>, k, @ref)
 
     # One bit flipped in the middle.
     <<head::binary-70_000, byte, tail::binary>> = sealed
@@ -73,15 +74,15 @@ defmodule Recurse.Providers.ContentCipherTest do
              ContentCipher.decrypt(<<head::binary, Bitwise.bxor(byte, 1), tail::binary>>, k, @ref)
 
     # The last chunk dropped: what is left ends on a chunk not marked last.
-    <<"R5EC2", size::32, first::binary-size(size), _rest::binary>> = sealed
-    assert refused == ContentCipher.decrypt(<<"R5EC2", size::32, first::binary>>, k, @ref)
+    <<"R5EC3", size::32, first::binary-size(size), _rest::binary>> = sealed
+    assert refused == ContentCipher.decrypt(<<"R5EC3", size::32, first::binary>>, k, @ref)
 
     # The first two chunks swapped.
-    <<"R5EC2", a::32, one::binary-size(a), b::32, two::binary-size(b), rest::binary>> = sealed
+    <<"R5EC3", a::32, one::binary-size(a), b::32, two::binary-size(b), rest::binary>> = sealed
 
     assert refused ==
              ContentCipher.decrypt(
-               <<"R5EC2", b::32, two::binary, a::32, one::binary, rest::binary>>,
+               <<"R5EC3", b::32, two::binary, a::32, one::binary, rest::binary>>,
                k,
                @ref
              )
@@ -103,9 +104,42 @@ defmodule Recurse.Providers.ContentCipherTest do
 
     assert {:ok, ^plain} = ContentCipher.decrypt(stored, k, @ref)
 
-    # And cannot be relabelled as the compressed format.
+    # And cannot be relabelled as the compressed formats.
     <<"R5EC1", body::binary>> = stored
     assert {:error, :not_decryptable} = ContentCipher.decrypt(<<"R5EC2", body::binary>>, k, @ref)
+    assert {:error, :not_decryptable} = ContentCipher.decrypt(<<"R5EC3", body::binary>>, k, @ref)
+  end
+
+  test "content stored in R5EC2 (zstd + HKDF-SHA256) still opens" do
+    k = key()
+    plain = "stored in R5EC2 before HKDF-SHA384"
+    compressed = IO.iodata_to_binary(:zstd.compress(plain))
+    extracted = :crypto.mac(:hmac, :sha256, <<0::256>>, k)
+    working = :crypto.mac(:hmac, :sha256, extracted, ["r5e content v2 ", @ref, <<1>>])
+    nonce = <<0::64, 1::8, 0::24>>
+
+    {text, tag} =
+      :crypto.crypto_one_time_aead(
+        :aes_256_gcm,
+        working,
+        nonce,
+        compressed,
+        ["R5EC2", " ", @ref],
+        16,
+        true
+      )
+
+    stored = <<"R5EC2", byte_size(text) + 16::32, text::binary, tag::binary>>
+
+    assert ContentCipher.encrypted?(stored)
+    assert {:ok, ^plain} = ContentCipher.decrypt(stored, k, @ref)
+
+    assert {:error, :not_decryptable} =
+             ContentCipher.decrypt(
+               <<"R5EC3", byte_size(text) + 16::32, text::binary, tag::binary>>,
+               k,
+               @ref
+             )
   end
 
   test "a content key locked for a session opens only with that session's key and that reference" do

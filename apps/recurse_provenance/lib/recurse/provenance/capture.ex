@@ -12,7 +12,7 @@ defmodule Recurse.Provenance.Capture do
   owner is to give it a position, name its predecessor and sign it.
   """
 
-  alias Recurse.Provenance.{Definitions, Evidence, Ref, Staging}
+  alias Recurse.Provenance.{Definitions, Evidence, Ref, Staging, Suite}
   alias RecurseVerify.Canonical
 
   @type attachment ::
@@ -20,7 +20,7 @@ defmodule Recurse.Provenance.Capture do
           | %{
               required(:name) => String.t(),
               required(:path) => Path.t(),
-              optional(:sha256) => <<_::256>>
+              optional(:sha384) => <<_::384>>
             }
 
   @type request :: %{
@@ -85,6 +85,7 @@ defmodule Recurse.Provenance.Capture do
 
   @doc "The local path content with this reference waits at."
   @spec content_path(Path.t(), Ref.t()) :: Path.t()
+  def content_path(content_dir, "bytes:sha384:" <> hex), do: Path.join(content_dir, hex)
   def content_path(content_dir, "bytes:sha256:" <> hex), do: Path.join(content_dir, hex)
 
   # Seals and checkpoints are issued by the recorder itself and cannot be
@@ -117,7 +118,19 @@ defmodule Recurse.Provenance.Capture do
       {:error, :definition_is_for_another_kind} ->
         {:error, :definition_is_for_another_kind}
 
-      {:error, violations} ->
+      {:error, :invalid_definition} ->
+        {:error, :invalid_definition}
+
+      {:error, :core_definition_mismatch} ->
+        {:error, :core_definition_mismatch}
+
+      {:error, :algorithm_not_allowed_for_role} ->
+        {:error, :algorithm_not_allowed_for_role}
+
+      {:error, :body_does_not_match_definition} ->
+        {:error, {:invalid_evidence, [{"/body", "body_does_not_match_definition"}]}}
+
+      {:error, violations} when is_list(violations) ->
         {:error,
          {:invalid_evidence,
           Enum.map(violations, &{"/body" <> String.trim_leading(&1.path, "$"), &1.code})}}
@@ -168,18 +181,20 @@ defmodule Recurse.Provenance.Capture do
   # A file is hashed as a stream and moved into place; it is never read
   # whole into memory.
   defp place(%{name: name, path: path} = attachment, content_dir, staging) do
+    expected = attachment[:sha384]
+
     digest =
-      case Staging.hash_file(staging, path, attachment[:sha256]) do
+      case Staging.hash_file(staging, path, expected) do
         {:ok, digest} -> digest
         {:error, reason} -> throw({:attachment, name, reason})
       end
 
-    case attachment[:sha256] do
-      expected when is_binary(expected) and expected != digest ->
+    case expected do
+      exp when is_binary(exp) and exp != digest ->
         throw({:attachment, name, :does_not_match_expected_hash})
 
       _ ->
-        ref = "bytes:sha256:" <> Base.encode16(digest, case: :lower)
+        ref = "bytes:sha384:" <> Base.encode16(digest, case: :lower)
 
         case Staging.place_file(staging, path, content_path(content_dir, ref)) do
           :ok -> ref
@@ -205,14 +220,17 @@ defmodule Recurse.Provenance.Capture do
   # What a submission handle is bound to, so a retry can be told from a
   # different request reusing the handle.
   defp digest(request, body) do
-    Canonical.hash(%{
-      "kind" => request.kind_path,
-      "body" => body,
-      "actor" => request.actor,
-      "session" => request[:session],
-      "subject" => request[:subject],
-      "causes" => request[:causes] || []
-    })
+    canonical =
+      Canonical.encode(%{
+        "kind" => request.kind_path,
+        "body" => body,
+        "actor" => request.actor,
+        "session" => request[:session],
+        "subject" => request[:subject],
+        "causes" => request[:causes] || []
+      })
+
+    "sha384:" <> Suite.hash_hex(canonical, Suite.default())
   rescue
     ArgumentError -> nil
   end

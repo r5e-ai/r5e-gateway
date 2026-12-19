@@ -67,11 +67,9 @@ defmodule Recurse.Gateway.Provenance.Grants do
          roots = Claim.roots(),
          {:ok, opened, introduced} <- endorsements_and_principals(records),
          {:ok, by_key} <- keys(keys),
-         # A new grant must come from a root in force now.
-         :ok <- holds(set, opened ++ introduced, roots.current, info),
-         # And must stand as a reader pinning this chain will read it:
-         # a grant dated before the chain began would be taken here and
-         # then count for nothing in every export.
+         # A new grant must come from a root in force now and stand as a
+         # reader pinning this chain will read it.
+         :ok <- holds(set, opened ++ introduced, chain, roots.current, info),
          :ok <- stands_on_chain(set, opened, chain),
          :ok <- in_force(opened, info),
          {:ok, refs} <- record(opened, by_key, blobs, :grant),
@@ -424,31 +422,43 @@ defmodule Recurse.Gateway.Provenance.Grants do
     end)
   end
 
-  # Read as an outside reader would read it, trusting only the roots this
-  # deployment declared: every grant must be signed, well formed and have
-  # authority, and one must be to this gateway's key.
-  defp holds(set, opened, roots, info) do
-    wire =
-      for %{"keyid" => id, "algorithm" => algorithm, "bytes" => text} <- set["keys"],
-          do: %{key_id: id, algorithm: algorithm, public_key: Base.decode64!(text)}
+  # Read as an outside reader pinning this deployment's chain would read
+  # it: every record in the set must be signed, well formed and have
+  # authority, every top-level grant must be signed by current roots, and
+  # one must be to this gateway's key.
+  defp holds(set, opened, chain, current_roots, info) do
+    {:ok, bare} = Export.build(records: [])
 
-    {:ok, bundle} =
-      Export.build(
-        records: Enum.map(opened, & &1.envelope),
-        keys: wire,
-        blobs: for(%{"base64" => text} <- set["blobs"], do: {Base.decode64!(text), nil})
-      )
+    bundle =
+      bare
+      |> Recurse.Gateway.Provenance.Carried.carry()
+      |> Recurse.Provenance.Publication.carry([set])
 
-    report = Export.verify(bundle, trusted_roots: roots)
+    report = Export.verify(bundle, trusted_chain: chain)
+    refs = MapSet.new(opened, & &1.ref)
+    current = MapSet.new(current_roots)
 
     sound? =
       Enum.all?(report.findings, fn f ->
-        f.check not in [:signature, :body, :identity, :authority, :profile_bounds] or
+        not MapSet.member?(refs, f.subject) or
+          f.check not in [:signature, :body, :identity, :authority, :profile_bounds] or
           f.result == :ok
       end)
 
+    current_top_roots? =
+      Enum.all?(opened, fn item ->
+        evidence = item.evidence
+
+        if Evidence.kind_path(evidence) == @endorsement and is_nil(evidence["body"]["parent"]) do
+          signers = Envelope.signers(item)
+          signers != [] and Enum.all?(signers, &MapSet.member?(current, &1))
+        else
+          true
+        end
+      end)
+
     cond do
-      not sound? ->
+      not sound? or not current_top_roots? ->
         {:error, :grant_does_not_hold}
 
       not Enum.any?(opened, &(&1.evidence["body"]["subject"] == info.key_id)) ->
@@ -482,14 +492,15 @@ defmodule Recurse.Gateway.Provenance.Grants do
     if live?, do: :ok, else: {:error, :grant_not_in_force}
   end
 
-  # Only what the accepted grants themselves cite is kept.
+  # Only what the accepted grants themselves cite is kept (including all
+  # co-signers of R1 quorum-signed grants and revocations).
   defp minimal(set, opened) do
-    issuers = MapSet.new(opened, & &1.evidence["issuer"])
+    signers = opened |> Enum.flat_map(&Envelope.signers/1) |> MapSet.new()
     profiles = MapSet.new(opened, & &1.evidence["profileRef"])
 
     %{
       "records" => for(o <- opened, do: %{"ref" => o.ref, "envelope" => o.envelope}),
-      "keys" => Enum.filter(set["keys"], &MapSet.member?(issuers, &1["keyid"])),
+      "keys" => Enum.filter(set["keys"], &MapSet.member?(signers, &1["keyid"])),
       "blobs" => Enum.filter(set["blobs"], &MapSet.member?(profiles, &1["ref"]))
     }
   end
@@ -524,7 +535,7 @@ defmodule Recurse.Gateway.Provenance.Grants do
              Pipeline.accept(
                Runtime.pipeline(),
                grant.envelope,
-               Map.take(by_key, [issuer]),
+               Map.take(by_key, Envelope.signers(grant)),
                profile,
                under
              ) do
@@ -601,12 +612,27 @@ defmodule Recurse.Gateway.Provenance.Grants do
     own = %{key_id: info.key_id, algorithm: info.algorithm, public_key: info.public_key}
     roots = Claim.roots()
 
-    # Read from every key that has been a root, since a grant an earlier
-    # root gave while it was one still stands; badges are issued under a
-    # grant from a root now in place when there is one.
-    case Enrolment.standing(held(info.dir), info.key_id, own, roots.ever, roots.current) do
+    # Combine the deployment's start chain, root-change records, seals,
+    # and held grants so verification pins this deployment's chain under
+    # Amendment A12 Ruling 2 (no standalone trusted_roots).
+    held_grants = held(info.dir)
+    start = Claim.carried()
+    root_changes = Recurse.Gateway.Provenance.Roots.carried(info.dir)
+    seals = Recurse.Gateway.Provenance.Carried.seals_over([start, root_changes, held_grants])
+
+    combined =
+      [start, root_changes, seals, held_grants]
+      |> Enum.reduce(%{"records" => [], "keys" => [], "blobs" => []}, &merge(&2, &1))
+      |> Map.put("seals", Map.get(seals, "seals", []))
+
+    case Enrolment.standing(combined, info.key_id, own, roots.ever, roots.current) do
       {:ok, standing} ->
-        Runtime.put_authority(standing)
+        Runtime.put_authority(%{
+          standing
+          | records: held_grants["records"],
+            keys: held_grants["keys"],
+            blobs: Map.get(held_grants, "blobs", [])
+        })
 
       {:error, :no_endorsement_names_this_key} ->
         :ok
@@ -632,7 +658,7 @@ defmodule Recurse.Gateway.Provenance.Grants do
 
   defp held(dir) do
     with {:ok, text} <- File.read(file(dir)),
-         {:ok, %{"records" => _, "keys" => _} = set} <- Jason.decode(text) do
+         {:ok, %{"records" => _, "keys" => _} = set} <- JSON.decode(text) do
       set
     else
       _ -> %{"records" => [], "keys" => [], "blobs" => []}

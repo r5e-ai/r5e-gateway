@@ -86,23 +86,12 @@ defmodule Recurse.Provenance.Grammar.Validate do
   """
 
   alias Recurse.Provenance.Grammar.Schema
-  alias Recurse.Provenance.Key
+  alias Recurse.Provenance.{Key, Suite}
 
   @max_safe_integer 9_007_199_254_740_991
 
-  # Reference forms, as pattern sources. They are compiled when a plan is
-  # prepared and carried in it, so that checking a reference never compiles.
-  @kind_path "[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+"
-  @ref_forms %{
-    bytes: {"\\Abytes:sha256:[0-9a-f]{64}\\z", "expected_bytes_ref"},
-    event: {"\\Aevent:sha256:[0-9a-f]{64}\\z", "expected_event_ref"},
-    evidence: {"\\Aevidence:sha256:[0-9a-f]{64}\\z", "expected_evidence_ref"},
-    definition:
-      {"\\Abytes:sha256:[0-9a-f]{64}#" <> @kind_path <> "\\z", "expected_definition_ref"},
-    resource: {"\\A" <> @kind_path <> "/[^\\s#]+\\z", "expected_resource_ref"}
-  }
-  # A chain is named by the reference of the record that founded it.
-  @chain_id "\\Aevidence:sha256:[0-9a-f]{64}\\z"
+  @resource_re ~r/\A[a-z0-9.-]+\/v[0-9a-z]+\/[A-Za-z0-9]+\/[^\s#]+\z/
+  @checkpoint_cross_suite_exempt_fields MapSet.new(["chain", "root", "seal"])
 
   @codes [
     "wrong_type",
@@ -146,6 +135,7 @@ defmodule Recurse.Provenance.Grammar.Validate do
 
     defstruct types: ["object"],
               enum: nil,
+              pattern: nil,
               regex: nil,
               timestamp?: false,
               ref: nil,
@@ -169,9 +159,16 @@ defmodule Recurse.Provenance.Grammar.Validate do
               at_most_one: [],
               requires: []
 
-    @type ref_rule ::
-            {chain_id :: Regex.t() | nil,
-             {:form, Regex.t(), code :: String.t()} | {:any_of, [ref_rule()]} | :invalid}
+    @type ref_form ::
+            :bytes
+            | :event
+            | :evidence
+            | :definition
+            | :resource
+            | {:any_of, [ref_rule()]}
+            | :invalid
+
+    @type ref_rule :: {cross_chain? :: boolean(), ref_form()}
 
     @type requires_rule ::
             {:field, String.t(), term(), [String.t()]}
@@ -180,6 +177,7 @@ defmodule Recurse.Provenance.Grammar.Validate do
     @type t :: %__MODULE__{
             types: [String.t()],
             enum: [term()] | nil,
+            pattern: String.t() | nil,
             regex: Regex.t() | nil,
             timestamp?: boolean(),
             ref: ref_rule() | nil,
@@ -229,6 +227,7 @@ defmodule Recurse.Provenance.Grammar.Validate do
     %Plan{
       types: types,
       enum: Map.get(schema, "enum"),
+      pattern: pattern,
       regex: prepare_pattern(pattern),
       timestamp?: pattern == Schema.timestamp_pattern(),
       ref: prepare_ref_keyword(types, Map.get(schema, "ref")),
@@ -277,7 +276,13 @@ defmodule Recurse.Provenance.Grammar.Validate do
   def validate(plan_or_schema, value, opts \\ [])
 
   def validate(%Plan{} = plan, value, opts) do
-    context = %{envelope: Keyword.get(opts, :envelope), signers: Keyword.get(opts, :signers)}
+    context = %{
+      envelope: Keyword.get(opts, :envelope),
+      signers: Keyword.get(opts, :signers),
+      suite: Suite.resolve(Keyword.get(opts, :suite)),
+      exempt_citation_array_prop: Keyword.get(opts, :exempt_citation_array_prop),
+      exempt_scalar_depth: 0
+    }
 
     case check(value, plan, [], context, []) do
       [] -> :ok
@@ -296,9 +301,10 @@ defmodule Recurse.Provenance.Grammar.Validate do
 
   Returns the code `validate/3` would report for it.
   """
-  @spec check_ref(String.t(), map()) :: :ok | {:error, String.t()}
-  def check_ref(value, ref_spec) when is_binary(value) and is_map(ref_spec) do
-    ref_verdict(value, prepare_ref(ref_spec))
+  @spec check_ref(String.t(), map(), Suite.t()) :: :ok | {:error, String.t()}
+  def check_ref(value, ref_spec, suite \\ Suite.default())
+      when is_binary(value) and is_map(ref_spec) do
+    ref_verdict(value, prepare_ref(ref_spec), Suite.resolve(suite))
   end
 
   # ---- Preparing ----
@@ -321,29 +327,22 @@ defmodule Recurse.Provenance.Grammar.Validate do
   defp prepare_ref_keyword(["ref"], ref_spec) when is_map(ref_spec), do: prepare_ref(ref_spec)
   defp prepare_ref_keyword(_types, _ref_spec), do: nil
 
-  # A rule is `{chain_id, form}`: `chain_id` is the compiled chain-id pattern
-  # when a `chain:` prefix is allowed and `nil` when it is not.
+  # A rule is `{cross_chain?, form}` evaluated against the active suite at check time.
   defp prepare_ref(ref_spec) do
-    chain_id = if Map.get(ref_spec, "crossChain") == true, do: Regex.compile!(@chain_id)
-    {chain_id, ref_form(ref_spec)}
+    {Map.get(ref_spec, "crossChain") == true, ref_form(ref_spec)}
   end
 
   defp ref_form(%{"anyOf" => branches}) when is_list(branches),
     do: {:any_of, Enum.map(branches, &prepare_ref/1)}
 
-  defp ref_form(%{"bytes" => true}), do: compiled_form(:bytes)
-  defp ref_form(%{"evidence" => true}), do: compiled_form(:evidence)
-  defp ref_form(%{"definition" => true}), do: compiled_form(:definition)
-  defp ref_form(%{"event" => _}), do: compiled_form(:event)
-  defp ref_form(%{"kind" => _}), do: compiled_form(:resource)
+  defp ref_form(%{"bytes" => true}), do: :bytes
+  defp ref_form(%{"evidence" => true}), do: :evidence
+  defp ref_form(%{"definition" => true}), do: :definition
+  defp ref_form(%{"event" => _}), do: :event
+  defp ref_form(%{"kind" => _}), do: :resource
   # The compiler refuses a `ref` with no address form, so this is reached only
   # for a node that was never checked; it then matches nothing.
   defp ref_form(_), do: :invalid
-
-  defp compiled_form(name) do
-    {source, code} = Map.fetch!(@ref_forms, name)
-    {:form, Regex.compile!(source), code}
-  end
 
   defp prepare_requires(%{"when" => %{"field" => field, "equals" => equals}, "then" => then}),
     do: {:field, field, equals, then}
@@ -373,7 +372,7 @@ defmodule Recurse.Provenance.Grammar.Validate do
   end
 
   defp check_typed(value, plan, path, context, acc) when is_binary(value) do
-    acc = check_pattern(value, plan, path, acc)
+    acc = check_pattern(value, plan, path, context, acc)
 
     acc =
       if plan.max_length != nil and byte_size(value) > plan.max_length,
@@ -382,7 +381,7 @@ defmodule Recurse.Provenance.Grammar.Validate do
 
     acc = check_signer(value, plan.matches_signer, context.signers, path, acc)
 
-    case plan.ref && ref_verdict(value, plan.ref) do
+    case plan.ref && ref_verdict(value, plan.ref, context.suite) do
       {:error, code} -> [{path, code} | acc]
       _ -> acc
     end
@@ -412,40 +411,61 @@ defmodule Recurse.Provenance.Grammar.Validate do
     if plan.items == nil, do: acc, else: check_items(value, plan.items, path, 0, envelope, acc)
   end
 
-  defp check_typed(value, plan, path, envelope, acc) when is_map(value) do
+  defp check_typed(value, plan, path, context, acc) when is_map(value) do
     acc =
       if plan.max_entries != nil and map_size(value) > plan.max_entries,
         do: [{path, "too_many_entries"} | acc],
         else: acc
 
-    acc = check_entries(value, plan, path, envelope, acc)
+    acc = check_entries(value, plan, path, context, acc)
     acc = check_present(plan.required, value, path, "missing_required", acc)
-    acc = check_public_key(value, plan.key_bytes?, path, acc)
-    acc = check_derived(plan.derived, value, path, acc)
+    acc = check_public_key(value, plan.key_bytes?, path, context.suite, acc)
+    acc = check_derived(plan.derived, value, path, context.suite, acc)
     acc = check_non_empty(plan.non_empty, value, path, acc)
     acc = check_ordered(plan.ordered, value, path, acc)
     acc = check_groups(plan.exactly_one, value, path, "not_exactly_one", acc)
     acc = check_groups(plan.at_most_one, value, path, "more_than_one", acc)
-    check_requires(plan.requires, value, path, envelope, acc)
+    check_requires(plan.requires, value, path, context, acc)
   end
 
-  defp check_typed(_boolean, _plan, _path, _envelope, acc), do: acc
+  defp check_typed(_boolean, _plan, _path, _context, acc), do: acc
 
-  defp check_pattern(_value, %Plan{regex: nil}, _path, acc), do: acc
+  defp check_pattern(_value, %Plan{regex: nil}, _path, _context, acc), do: acc
 
-  defp check_pattern(value, %Plan{regex: regex, timestamp?: timestamp?}, path, acc) do
+  defp check_pattern(
+         value,
+         %Plan{pattern: pattern, regex: regex, timestamp?: timestamp?},
+         path,
+         context,
+         acc
+       ) do
     cond do
-      not Regex.match?(regex, value) -> [{path, "pattern_mismatch"} | acc]
-      timestamp? and Schema.timestamp_ns(value) == :error -> [{path, "invalid_timestamp"} | acc]
-      true -> acc
+      not Regex.match?(regex, value) ->
+        [{path, "pattern_mismatch"} | acc]
+
+      context.exempt_scalar_depth <= 0 and
+          not Suite.check_suite_string_pattern?(pattern, value, context.suite) ->
+        [{path, "pattern_mismatch"} | acc]
+
+      timestamp? and Schema.timestamp_ns(value) == :error ->
+        [{path, "invalid_timestamp"} | acc]
+
+      true ->
+        acc
     end
   end
 
-  defp check_items([], _item_plan, _path, _index, _envelope, acc), do: acc
+  defp check_items([], _item_plan, _path, _index, _context, acc), do: acc
 
-  defp check_items([item | rest], item_plan, path, index, envelope, acc) do
-    acc = check(item, item_plan, [index | path], envelope, acc)
-    check_items(rest, item_plan, path, index + 1, envelope, acc)
+  defp check_items([item | rest], item_plan, path, index, context, acc) do
+    item_depth =
+      if is_map(item),
+        do: max(0, context.exempt_scalar_depth - 1),
+        else: 0
+
+    child_ctx = %{context | exempt_citation_array_prop: nil, exempt_scalar_depth: item_depth}
+    acc = check(item, item_plan, [index | path], child_ctx, acc)
+    check_items(rest, item_plan, path, index + 1, context, acc)
   end
 
   # One pass over the object's entries: a declared property is checked against
@@ -455,7 +475,7 @@ defmodule Recurse.Provenance.Grammar.Validate do
          value,
          %Plan{properties: props, closed?: closed?, values: values, key_regex: key_regex},
          path,
-         envelope,
+         context,
          acc
        ) do
     Enum.reduce(value, acc, fn {key, item}, acc ->
@@ -466,14 +486,35 @@ defmodule Recurse.Provenance.Grammar.Validate do
           do: [{item_path, "key_mismatch"} | acc],
           else: acc
 
+      child_depth =
+        cond do
+          context.exempt_citation_array_prop != nil and
+            key == context.exempt_citation_array_prop and is_list(item) ->
+            2
+
+          context.exempt_scalar_depth == 1 and
+            MapSet.member?(@checkpoint_cross_suite_exempt_fields, key) and is_binary(item) ->
+            1
+
+          true ->
+            0
+        end
+
+      prop_ctx = %{context | exempt_citation_array_prop: nil, exempt_scalar_depth: child_depth}
+
       acc =
         case props do
-          %{^key => prop_plan} -> check(item, prop_plan, item_path, envelope, acc)
+          %{^key => prop_plan} -> check(item, prop_plan, item_path, prop_ctx, acc)
           _ when closed? -> [{item_path, "unexpected_property"} | acc]
           _ -> acc
         end
 
-      if values == nil, do: acc, else: check(item, values, item_path, envelope, acc)
+      if values == nil do
+        acc
+      else
+        val_ctx = %{context | exempt_citation_array_prop: nil, exempt_scalar_depth: 0}
+        check(item, values, item_path, val_ctx, acc)
+      end
     end)
   end
 
@@ -546,35 +587,35 @@ defmodule Recurse.Provenance.Grammar.Validate do
     check_groups(rest, value, path, code, acc)
   end
 
-  defp check_public_key(_value, false, _path, acc), do: acc
+  defp check_public_key(_value, false, _path, _suite, acc), do: acc
 
-  defp check_public_key(value, true, path, acc) do
-    case public_key_id(value) do
+  defp check_public_key(value, true, path, suite, acc) do
+    case public_key_id(value, suite) do
       {:ok, _id} -> acc
       :error -> [{path, "not_a_public_key"} | acc]
     end
   end
 
-  defp public_key_id(%{"algorithm" => algorithm, "bytes" => text})
+  defp public_key_id(%{"algorithm" => algorithm, "bytes" => text}, suite)
        when is_binary(algorithm) and is_binary(text) do
     with {:ok, bytes} <- Base.decode64(text),
          true <- Base.encode64(bytes) == text,
-         {:ok, id} <- Key.id(algorithm, bytes) do
+         {:ok, id} <- Key.id(algorithm, bytes, suite) do
       {:ok, id}
     else
       _ -> :error
     end
   end
 
-  defp public_key_id(_other), do: :error
+  defp public_key_id(_other, _suite), do: :error
 
-  defp check_derived([], _value, _path, acc), do: acc
+  defp check_derived([], _value, _path, _suite, acc), do: acc
 
-  defp check_derived([{field, key_field} | rest], value, path, acc) do
+  defp check_derived([{field, key_field} | rest], value, path, suite, acc) do
     acc =
       case value do
         %{^field => id, ^key_field => key} ->
-          if public_key_id(key) == {:ok, id},
+          if public_key_id(key, suite) == {:ok, id},
             do: acc,
             else: [{[field | path], "not_the_key_id_of"} | acc]
 
@@ -582,7 +623,7 @@ defmodule Recurse.Provenance.Grammar.Validate do
           acc
       end
 
-    check_derived(rest, value, path, acc)
+    check_derived(rest, value, path, suite, acc)
   end
 
   defp check_signer(_value, nil, _signers, _path, acc), do: acc
@@ -628,16 +669,20 @@ defmodule Recurse.Provenance.Grammar.Validate do
 
   # ---- References ----
 
-  defp ref_verdict("chain:" <> _, {nil, _form}), do: {:error, "cross_chain_forbidden"}
+  defp ref_verdict("chain:" <> _ = value, {false, {:any_of, branches}}, suite) do
+    form_verdict(value, {:any_of, branches}, suite)
+  end
 
-  defp ref_verdict("chain:" <> rest, {chain_id, form}) do
+  defp ref_verdict("chain:" <> _, {false, _form}, _suite), do: {:error, "cross_chain_forbidden"}
+
+  defp ref_verdict("chain:" <> rest, {true, form}, suite) do
     case String.split(rest, "/", parts: 2) do
       [_id, "chain:" <> _] ->
         {:error, "malformed_cross_chain_ref"}
 
       [id, inner] ->
-        if Regex.match?(chain_id, id),
-          do: form_verdict(inner, form),
+        if Suite.valid_evidence_ref?(id, suite),
+          do: form_verdict(inner, form, suite),
           else: {:error, "malformed_cross_chain_ref"}
 
       _ ->
@@ -645,19 +690,38 @@ defmodule Recurse.Provenance.Grammar.Validate do
     end
   end
 
-  defp ref_verdict(value, {_chain_id, form}), do: form_verdict(value, form)
+  defp ref_verdict(value, {_cross_chain?, form}, suite), do: form_verdict(value, form, suite)
 
-  defp form_verdict(value, {:form, regex, code}) do
-    if Regex.match?(regex, value), do: :ok, else: {:error, code}
-  end
+  defp form_verdict(value, :bytes, suite),
+    do: if(Suite.valid_bytes_ref?(value, suite), do: :ok, else: {:error, "expected_bytes_ref"})
 
-  defp form_verdict(value, {:any_of, branches}) do
-    if Enum.any?(branches, &(ref_verdict(value, &1) == :ok)),
+  defp form_verdict(value, :event, suite),
+    do: if(Suite.valid_event_ref?(value, suite), do: :ok, else: {:error, "expected_event_ref"})
+
+  defp form_verdict(value, :evidence, suite),
+    do:
+      if(Suite.valid_evidence_ref?(value, suite),
+        do: :ok,
+        else: {:error, "expected_evidence_ref"}
+      )
+
+  defp form_verdict(value, :definition, suite),
+    do:
+      if(Suite.valid_definition_ref?(value, suite),
+        do: :ok,
+        else: {:error, "expected_definition_ref"}
+      )
+
+  defp form_verdict(value, :resource, _suite),
+    do: if(Regex.match?(@resource_re, value), do: :ok, else: {:error, "expected_resource_ref"})
+
+  defp form_verdict(value, {:any_of, branches}, suite) do
+    if Enum.any?(branches, &(ref_verdict(value, &1, suite) == :ok)),
       do: :ok,
       else: {:error, "ref_alternatives_mismatch"}
   end
 
-  defp form_verdict(_value, :invalid), do: {:error, "ref_alternatives_mismatch"}
+  defp form_verdict(_value, :invalid, _suite), do: {:error, "ref_alternatives_mismatch"}
 
   # ---- Reporting ----
 

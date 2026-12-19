@@ -1,25 +1,19 @@
 defmodule Recurse.Provenance.Export do
   @moduledoc """
-  The offline export bundle and its verification (contract §8).
+  The offline export bundle and its verification (contract §8, Amendment A12).
 
   A bundle carries a selected set of signed records together with what a
   reader needs to check them without calling anyone: definitions and
   profiles as raw bytes, public keys, seals, membership proofs, and an
-  explicit list of what was left out. It can hold one call or a bounded
-  neighbourhood; it never has to hold an origin's whole history.
+  explicit list of what was left out.
 
-  `verify/2` reports in layers and never collapses them into one flag:
-
-    1. identity and signature of each record
-    2. each record's body against its definition, its profile's bounds,
-       same-stream links, and the bytes behind its references
-    3. seals: a complete epoch when every covered record is present,
-       otherwise each supplied membership proof
-
-  Three outcomes are kept apart for every check: it held, it failed, or
-  it could not be performed with what the bundle carries. A missing key,
-  an omitted record or an untrusted profile is the third kind, and is
-  never reported as success.
+  `verify/2` defaults to `r5e.suite/cnsa2-v1` (SHA-384, ML-DSA-87,
+  root-only ES384 bounded by `count(es384) < threshold`, R1 Uniform
+  Quorum, frozen `core.r5e.io/*` & `provenance.r5e.io/*` definition
+  pinning, namespace-scoped extension trust, and Ruling 2 requiring
+  `:trusted_chain` whenever `:trusted_roots` is given). Historical
+  pre-A12 bundles such as Founding Block 0 require explicit opt-in via
+  `profile: "r5e-api"` or `suite: :legacy_v2_sha256`.
   """
 
   alias Recurse.Provenance.{
@@ -32,20 +26,39 @@ defmodule Recurse.Provenance.Export do
     Ref,
     Retention,
     Schema,
-    Start
+    Start,
+    Suite
   }
 
   alias RecurseVerify.Canonical
 
   @format "r5e.provenance-export/v2"
-  @seal_path "provenance.r5e.io/v2/EpochSeal"
+  @report_format "r5e.provenance-verify-report/v2"
+  @max_safe_integer 9_007_199_254_740_991
 
-  @typedoc """
-  One check and its outcome. `code` is a fixed word for what happened
-  and `about` is the reference or key it concerns, when there is one.
-  Both are part of the contract: every implementation of this verifier
-  reports the same codes for the same bundle.
-  """
+  @base "provenance.r5e.io/v2/"
+  @seal_path @base <> "EpochSeal"
+  @checkpoint_path @base <> "Checkpoint"
+  @publication_path @base <> "DefinitionPublished"
+  @chain_started_path @base <> "ChainStarted"
+  @endorsement_path @base <> "Endorsement"
+  @revocation_path @base <> "Revocation"
+  @approval_path @base <> "RootChangeApproval"
+  @principal_path @base <> "Principal"
+  @succession_path @base <> "Succession"
+
+  @auth_def_exempt_kinds [
+    @chain_started_path,
+    @base <> "Deployment",
+    @base <> "RootsChanged",
+    @approval_path,
+    @publication_path
+  ]
+  @a5_exempt_kinds [@principal_path, @succession_path | @auth_def_exempt_kinds]
+
+  @r5e_api_chain_ref "evidence:sha256:7c45caf3de9a3014b662d67c44705b6fdb180c06492abbb9e4a216828ef686c5"
+  @r5e_api_publisher_pin "key:es256:sha256:2685eeac8d06dd75811f6b14fb45bde55c657957e3adface2ff8b0379c31cc33=r5e.io"
+
   @type finding :: %{
           layer: 1 | 2 | 3,
           subject: String.t(),
@@ -67,12 +80,14 @@ defmodule Recurse.Provenance.Export do
     * `:seals`, `:checkpoints` — evidence references among the records
     * `:proofs` — `[%{record:, seal:, index:, siblings:}]`
     * `:omissions` — `[%{ref:, reason:, detail: nil}]`
+    * `:suite` — cryptographic suite (default `Suite.default()`)
   """
   @spec build(keyword() | map()) :: {:ok, map()} | {:error, term()}
   def build(fields) do
     f = Map.new(fields)
+    suite = Suite.resolve(Map.get(f, :suite))
 
-    with {:ok, records} <- records(Map.get(f, :records, [])) do
+    with {:ok, records} <- records(Map.get(f, :records, []), suite) do
       bundle = %{
         "format" => @format,
         "scope" => %{"query" => Map.get(f, :query, %{}), "at" => Map.get(f, :at, [])},
@@ -82,7 +97,7 @@ defmodule Recurse.Provenance.Export do
           |> Map.get(:blobs, [])
           |> Enum.map(fn {bytes, media_type} ->
             put_optional(
-              %{"ref" => Ref.bytes(bytes), "base64" => Base.encode64(bytes)},
+              %{"ref" => Ref.bytes(bytes, suite), "base64" => Base.encode64(bytes)},
               "mediaType",
               media_type
             )
@@ -117,64 +132,71 @@ defmodule Recurse.Provenance.Export do
           end)
       }
 
-      case Schema.validate(Definitions.export_schema(), bundle) do
+      case Schema.validate(Definitions.export_schema(), bundle, suite) do
         :ok -> {:ok, bundle}
         {:error, problems} -> {:error, {:malformed_export, problems}}
       end
     end
   end
 
-  defp records(envelopes) do
-    Enum.reduce_while(envelopes, {:ok, []}, fn envelope, {:ok, acc} ->
-      case Envelope.open(envelope) do
-        {:ok, %{ref: ref}} -> {:cont, {:ok, acc ++ [%{"ref" => ref, "envelope" => envelope}]}}
+  defp records(envelopes, suite) do
+    envelopes
+    |> Enum.reduce_while({:ok, []}, fn envelope, {:ok, acc} ->
+      case Envelope.open(envelope, suite: suite) do
+        {:ok, %{ref: ref}} -> {:cont, {:ok, [%{"ref" => ref, "envelope" => envelope} | acc]}}
         {:error, reason} -> {:halt, {:error, {:unreadable_record, reason}}}
       end
     end)
+    |> case do
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      error -> error
+    end
   end
 
   # -- verifying ---------------------------------------------------------
-
-  @report_format "r5e.provenance-verify-report/v2"
 
   @doc """
   Verify a bundle offline.
 
   Options:
 
+    * `:profile` — optional verification profile (`"r5e-api"` pins
+      `Suite.legacy_v2_sha256()`, the Founding Block 0 chain reference,
+      and the r5e.io publisher pin).
+    * `:suite` — `Suite.t() | :cnsa2_v1 | :legacy_v2_sha256 | String.t()`
+      (default `Suite.default()`).
     * `:trusted_profiles` — `profileRef`s the reader accepts as in force.
-      Without one, authority is reported as unestablished.
-    * `:trusted_publishers` — the publishers whose word the reader takes
-      for which definition belongs to which kind. Each is a key id, or a
-      key id, `=` and a comma-separated list of domains
-      (`key:…=r5e.io,example.com`). With domains, the publisher is
-      believed only about kinds whose group is one of those domains or
-      lies under one, so a customer's publisher cannot speak for r5e's
-      kinds on the strength of being trusted for its own. A bare key id
-      is believed about every kind. Without any publisher, whose
-      definition a record cites is reported as unestablished.
-    * `:definitions` — `schemaRef -> {:ok, bytes}` for definition
-      documents the reader has installed beyond the base set and the
-      bundle's blobs.
-
-  With `:trusted_roots` (a list of key ids), each record's authority is
-  established by following endorsements and badges from those keys
-  (`Recurse.Provenance.Authority`); without it, from `:trusted_profiles`.
-
-  Returns `%{findings: [...], summary: %{ok:, failed:, incomplete:}}`,
-  with findings in a fixed order.
+    * `:trusted_publishers` — publisher pins (`<keyid>` or `<keyid>=<d1>,<d2>`).
+    * `:r5e_endorsers` — R5E endorsement publisher key IDs for `report.definitions`.
+    * `:trusted_roots` — pinned root key IDs (under `cnsa2-v1`, requires
+      `:trusted_chain` per A12 §4.2 Ruling 2).
+    * `:trusted_chain` — pinned `Deployment` chain reference.
+    * `:min_start_seq` — minimum required start-stream head sequence (>= 2).
+    * `:definitions` — `(schema_ref -> {:ok, bytes} | :error)` or map `%{ref => bytes}`
+      for reader-installed extension definitions.
   """
-  @spec verify(map(), keyword()) :: %{findings: [finding()], summary: map()}
+  @spec verify(map(), keyword()) :: %{
+          start: map() | nil,
+          definitions: [map()] | nil,
+          findings: [finding()],
+          summary: map()
+        }
   def verify(bundle, opts \\ []) do
-    {findings, start} =
-      with :ok <- Schema.validate(Definitions.export_schema(), bundle),
+    {suite, opts} = resolve_profile_and_suite!(opts)
+    validate_reader_options!(opts, suite)
+
+    export_schema_suite = if suite.enforce_pq_quorum?, do: nil, else: suite
+
+    {findings, start, definitions} =
+      with true <- is_map(bundle),
+           :ok <- Schema.validate(Definitions.export_schema(), bundle, export_schema_suite),
+           true <-
+             not suite.enforce_pq_quorum? or bundle_top_level_refs_match_suite?(bundle, suite),
            refs = Enum.map(bundle["records"], & &1["ref"]),
            true <- refs == Enum.uniq(refs) do
-        verify_bundle(bundle, opts)
+        verify_bundle(bundle, opts, suite)
       else
-        # Two entries under one reference would report under one subject
-        # and could not be told apart.
-        _ -> {[finding(1, "bundle", :shape, :failed, "malformed_bundle")], nil}
+        _ -> {[finding(1, "bundle", :shape, :failed, "malformed_bundle")], nil, nil}
       end
 
     findings =
@@ -185,6 +207,7 @@ defmodule Recurse.Provenance.Export do
 
     %{
       start: start,
+      definitions: definitions,
       findings: findings,
       summary: %{
         ok: Enum.count(findings, &(&1.result == :ok)),
@@ -199,16 +222,12 @@ defmodule Recurse.Provenance.Export do
   def sound?(%{summary: %{failed: failed}}), do: failed == 0
 
   @doc """
-  The report as a plain JSON value, the same from every implementation
+  The report as a plain JSON value, byte-identical across implementations
   for the same bundle and trust input.
   """
   @spec report(%{findings: [finding()], summary: map()}) :: map()
   def report(%{findings: findings, summary: summary} = result) do
-    # How far the carried start stream goes is part of the report, so a
-    # reader can see when a file stops short of what they expected.
-    start = if head = Map.get(result, :start), do: %{"start" => head}, else: %{}
-
-    Map.merge(start, %{
+    base = %{
       "format" => @report_format,
       "summary" => %{
         "ok" => summary.ok,
@@ -226,125 +245,456 @@ defmodule Recurse.Provenance.Export do
             "about" => f.about
           }
         end)
-    })
+    }
+
+    base =
+      case Map.get(result, :start) do
+        nil -> base
+        head -> Map.put(base, "start", head)
+      end
+
+    case Map.get(result, :definitions) do
+      [_ | _] = defs -> Map.put(base, "definitions", defs)
+      _ -> base
+    end
   end
 
   @doc "The report in Core canonical JSON bytes."
   @spec report_json(%{findings: [finding()], summary: map()}) :: binary()
   def report_json(result), do: Canonical.encode(report(result))
 
-  defp verify_bundle(bundle, opts) do
-    {blobs, blob_findings} = blobs(bundle["blobs"])
+  @doc """
+  Load reader-installed extension definitions from a directory tree (`*.json`),
+  keyed by `bytes:<hash>:<hex>` under `suite`.
+  """
+  @spec load_definitions_dir(Path.t(), Suite.t()) ::
+          {:ok, %{String.t() => binary()}} | {:error, String.t()}
+  def load_definitions_dir(dir, suite \\ Suite.default()) do
+    suite = Suite.resolve(suite)
+
+    if File.dir?(dir) do
+      files = Path.wildcard(Path.join(dir, "**/*.json")) |> Enum.sort()
+
+      Enum.reduce_while(files, {:ok, %{}}, fn path, {:ok, acc} ->
+        if File.regular?(path) do
+          case File.read(path) do
+            {:ok, raw} -> {:cont, {:ok, Map.put(acc, Ref.bytes(raw, suite), raw)}}
+            {:error, reason} -> {:halt, {:error, "cannot read #{path}: #{inspect(reason)}"}}
+          end
+        else
+          {:cont, {:ok, acc}}
+        end
+      end)
+    else
+      {:error, "no definitions directory at #{dir}"}
+    end
+  end
+
+  # -- option & top-level suite checks -----------------------------------------
+
+  defp resolve_profile_and_suite!(opts) do
+    case Keyword.get(opts, :profile) do
+      nil ->
+        {Suite.resolve(Keyword.get(opts, :suite)), opts}
+
+      "r5e-api" ->
+        suite = Suite.legacy_v2_sha256()
+        roots = Keyword.get(opts, :trusted_roots)
+        chain = Keyword.get(opts, :trusted_chain)
+
+        chain =
+          if roots == nil do
+            if chain != nil do
+              raise ArgumentError,
+                    "trusted_chain cannot be specified together with profile r5e-api"
+            end
+
+            @r5e_api_chain_ref
+          else
+            chain
+          end
+
+        pubs = Keyword.get(opts, :trusted_publishers, [])
+        pubs = if @r5e_api_publisher_pin in pubs, do: pubs, else: pubs ++ [@r5e_api_publisher_pin]
+
+        updated =
+          opts
+          |> Keyword.put(:trusted_chain, chain)
+          |> Keyword.put(:trusted_publishers, pubs)
+
+        {suite, updated}
+
+      other ->
+        raise ArgumentError, "unknown profile #{inspect(other)} (supported: \"r5e-api\")"
+    end
+  end
+
+  defp validate_reader_options!(opts, suite) do
+    roots = Keyword.get(opts, :trusted_roots)
+    chain = Keyword.get(opts, :trusted_chain)
+    min_seq = Keyword.get(opts, :min_start_seq)
+    pubs = Keyword.get(opts, :trusted_publishers, [])
+    endorsers = Keyword.get(opts, :r5e_endorsers, [])
+
+    if suite.enforce_pq_quorum? do
+      if roots != nil do
+        if chain == nil do
+          raise ArgumentError, "trusted_roots requires trusted_chain under r5e.suite/cnsa2-v1"
+        end
+
+        if not is_list(roots) or roots == [] do
+          raise ArgumentError, "trusted_roots cannot be empty under r5e.suite/cnsa2-v1"
+        end
+
+        Enum.each(roots, fn r ->
+          if not is_binary(r) or r == "",
+            do: raise(ArgumentError, "invalid trusted_root entry: #{inspect(r)}")
+        end)
+      end
+    else
+      if roots != nil and chain != nil do
+        raise ArgumentError, "trusted_roots and trusted_chain are mutually exclusive"
+      end
+    end
+
+    if chain != nil and not Suite.valid_evidence_ref?(chain, suite) do
+      raise ArgumentError, "invalid trusted_chain reference: #{inspect(chain)}"
+    end
+
+    if min_seq != nil and
+         (not is_integer(min_seq) or min_seq < 2 or min_seq > @max_safe_integer) do
+      raise ArgumentError, "min_start_seq must be an integer >= 2, got #{inspect(min_seq)}"
+    end
+
+    _ = parse_publishers!(pubs)
+
+    Enum.each(endorsers, fn e ->
+      if not is_binary(e) or e == "",
+        do: raise(ArgumentError, "invalid r5e_endorser entry: #{inspect(e)}")
+    end)
+
+    :ok
+  end
+
+  defp bundle_top_level_refs_match_suite?(bundle, suite) do
+    scope_ok? =
+      case bundle["scope"] do
+        %{"at" => at_entries} when is_list(at_entries) ->
+          Enum.all?(at_entries, &(is_map(&1) and Suite.valid_evidence_ref?(&1["event"], suite)))
+
+        _ ->
+          true
+      end
+
+    seals_ok? = Enum.all?(bundle["seals"] || [], &Suite.valid_evidence_ref?(&1, suite))
+    cps_ok? = Enum.all?(bundle["checkpoints"] || [], &Suite.valid_evidence_ref?(&1, suite))
+
+    omissions_ok? =
+      Enum.all?(
+        bundle["omissions"] || [],
+        &(is_map(&1) and Suite.valid_exact_ref?(&1["ref"], suite))
+      )
+
+    keys_ok? =
+      Enum.all?(bundle["keys"] || [], &(is_map(&1) and Suite.valid_key_id?(&1["keyid"], suite)))
+
+    proofs_ok? =
+      Enum.all?(bundle["proofs"] || [], fn p ->
+        is_map(p) and
+          Suite.valid_evidence_ref?(p["record"], suite) and
+          Suite.valid_evidence_ref?(p["seal"], suite) and
+          Enum.all?(p["siblings"] || [], &Suite.valid_digest?(&1, suite))
+      end)
+
+    pub_proofs_ok? =
+      Enum.all?(bundle["publicationProofs"] || [], fn pp ->
+        is_map(pp) and
+          Suite.valid_bytes_ref?(pp["targetProfileRef"], suite) and
+          Suite.valid_evidence_ref?(pp["commitment"], suite) and
+          Suite.valid_bytes_ref?(pp["proofRef"], suite)
+      end)
+
+    scope_ok? and seals_ok? and cps_ok? and omissions_ok? and keys_ok? and proofs_ok? and
+      pub_proofs_ok?
+  end
+
+  # -- main verification pipeline ----------------------------------------------
+
+  defp verify_bundle(bundle, opts, suite) do
+    {blobs, blob_findings} = blobs(bundle["blobs"], suite)
     {keys, key_findings} = keys(bundle["keys"])
-    # The first reason given for a reference is the one reported.
+
     omitted =
       Enum.reduce(bundle["omissions"], %{}, &Map.put_new(&2, &1["ref"], &1["reason"]))
 
-    trusted = MapSet.new(Keyword.get(opts, :trusted_profiles, []))
+    trusted_profiles = MapSet.new(Keyword.get(opts, :trusted_profiles, []))
+    publisher_domains = parse_publishers!(Keyword.get(opts, :trusted_publishers, []))
+    r5e_endorsers = MapSet.new(Keyword.get(opts, :r5e_endorsers, []))
+    installed_fn = normalize_installed_defs(Keyword.get(opts, :definitions))
 
     ctx = %{
+      suite: suite,
       blobs: blobs,
       keys: keys,
       omitted: omitted,
-      trusted: trusted,
+      trusted: trusted_profiles,
+      publishers: publisher_domains,
+      r5e_endorsers: r5e_endorsers,
+      installed_fn: installed_fn,
       roots: Keyword.get(opts, :trusted_roots),
       chain: Keyword.get(opts, :trusted_chain),
       opts: opts
     }
 
-    {opened, record_findings} =
-      Enum.reduce(bundle["records"], {%{}, []}, fn entry, {opened, acc} ->
+    # Layer 1: identity, ChainStarted.body.suite revision, and signatures
+    {opened, opened_order_rev, suite_failed_refs, record_findings_rev} =
+      Enum.reduce(bundle["records"], {%{}, [], MapSet.new(), []}, fn entry,
+                                                                     {opened, order, sf, acc} ->
         case layer1(entry, ctx) do
-          {:ok, record, fs} -> {Map.put(opened, record.ref, record), acc ++ fs}
-          {:error, fs} -> {opened, acc ++ fs}
+          {:ok, record, suite_failed?, fs} ->
+            sf = if suite_failed?, do: MapSet.put(sf, record.ref), else: sf
+            {Map.put(opened, record.ref, record), [record | order], sf, Enum.reverse(fs, acc)}
+
+          {:error, fs} ->
+            {opened, order, sf, Enum.reverse(fs, acc)}
         end
       end)
+
+    opened_list = Enum.reverse(opened_order_rev)
+    record_findings = Enum.reverse(record_findings_rev)
 
     signature_results =
       for %{check: :signature, subject: s, result: r} <- record_findings, reduce: %{} do
         acc -> Map.update(acc, s, [r], &[r | &1])
       end
 
+    all_sigs_ok_by_ref =
+      Map.new(opened_list, fn rec ->
+        sigs = Map.get(signature_results, rec.ref, [])
+        {rec.ref, sigs != [] and Enum.all?(sigs, &(&1 == :ok))}
+      end)
+
+    any_sig_failed_by_ref =
+      Map.new(opened_list, fn rec ->
+        sigs = Map.get(signature_results, rec.ref, [])
+        {rec.ref, :failed in sigs}
+      end)
+
+    # Layer 2 Pass 1a: evaluate DefinitionPublished bodies first
+    {dp_recs, other_recs} =
+      Enum.split_with(opened_list, &(Evidence.kind_path(&1.evidence) == @publication_path))
+
+    body_state = %{
+      findings: [],
+      body_results: %{},
+      core_mismatch: MapSet.new(),
+      extension_pairs: MapSet.new(),
+      sig_mismatch_multi: MapSet.new()
+    }
+
+    body_state =
+      Enum.reduce(dp_recs, body_state, fn rec, acc -> evaluate_record_body(rec, ctx, acc) end)
+
+    # Collect verified DefinitionPublished statements & separate R5E endorser evidence
+    {pub_statements, r5e_endorsed_by_pair} =
+      collect_publications(
+        dp_recs,
+        all_sigs_ok_by_ref,
+        body_state.body_results,
+        r5e_endorsers,
+        suite
+      )
+
+    # Layer 2 Pass 1b: evaluate remaining record bodies
+    body_state =
+      Enum.reduce(other_recs, body_state, fn rec, acc -> evaluate_record_body(rec, ctx, acc) end)
+
+    body_findings = Enum.reverse(body_state.findings)
+    body_results = body_state.body_results
+    core_mismatch = body_state.core_mismatch
+
     ctx =
       ctx
-      |> Map.put(:signature_results, signature_results)
       |> Map.put(:records, opened)
-      |> Map.put(:publications, publications(opened, keys))
-      |> Map.put(:publishers, publishers(Keyword.get(opts, :trusted_publishers, [])))
+      |> Map.put(:signature_results, signature_results)
+      |> Map.put(:all_sigs_ok, all_sigs_ok_by_ref)
+      |> Map.put(:any_sig_failed, any_sig_failed_by_ref)
+      |> Map.put(:body_results, body_results)
+      |> Map.put(:pub_statements, pub_statements)
+      |> Map.put(:core_mismatch, core_mismatch)
+
+    # Layer 2 Pass 2: publication, def_authenticated, profile_bounds, and profile-mode authority
+    {pass2_findings_rev, pub_results, def_authenticated} =
+      Enum.reduce(opened_list, {[], %{}, %{}}, fn rec, {f_acc, pub_acc, def_acc} ->
+        pub_f = evaluate_publication(rec, ctx)
+        pub_res = pub_f.result
+        def_auth? = compute_def_authenticated(rec, pub_res, ctx)
+
+        prof_fs = evaluate_profile(rec, def_auth?, pub_res, ctx)
+
+        {Enum.reverse([pub_f | prof_fs], f_acc), Map.put(pub_acc, rec.ref, pub_res),
+         Map.put(def_acc, rec.ref, def_auth?)}
+      end)
+
+    pass2_findings = Enum.reverse(pass2_findings_rev)
+    def_auth_fn = fn ref -> Map.get(def_authenticated, ref, false) end
+    pub_res_fn = fn ref -> Map.get(pub_results, ref, :incomplete) end
+
+    # Layer 2 stream links & Layer 3 seals, proofs, and cross-suite citations
+    stream_findings = stream_links(opened_list)
+
+    seal_findings =
+      bundle
+      |> seals_to_check()
+      |> Enum.flat_map(&layer3_seal(&1, ctx))
+      |> one_line(bundle, ctx)
+
+    proof_findings = Enum.flat_map(bundle["proofs"], &layer3_proof(&1, ctx))
+
+    cross_suite_findings =
+      if suite.enforce_pq_quorum? do
+        layer3_cross_suite_citations(opened_list, body_results)
+      else
+        []
+      end
 
     findings =
       blob_findings ++
         key_findings ++
         record_findings ++
-        Enum.flat_map(Map.values(opened), &layer2(&1, ctx)) ++
-        stream_links(opened) ++
-        (bundle
-         |> seals_to_check()
-         |> Enum.flat_map(&layer3_seal(&1, ctx))
-         |> one_line(bundle, ctx)) ++
-        Enum.flat_map(bundle["proofs"], &layer3_proof(&1, ctx))
+        body_findings ++
+        pass2_findings ++
+        stream_findings ++
+        seal_findings ++
+        proof_findings ++
+        cross_suite_findings
 
     held = fn ref ->
-      body = Enum.find(findings, &(&1.check == :body and &1.subject == ref))
-      %{body: body && body.result, signatures: Map.get(signature_results, ref, [])}
+      %{body: Map.get(body_results, ref), signatures: Map.get(signature_results, ref, [])}
     end
 
-    {records, seal_cover} = for_authority(opened, findings, ctx)
+    {records, seal_cover} = for_authority(opened, findings, body_state.sig_mismatch_multi, ctx)
 
     start =
       Start.check(opened, held,
+        suite: suite,
         trusted_roots: ctx.roots,
         trusted_chain: ctx.chain,
         min_start_seq: Keyword.get(opts, :min_start_seq),
-        binding: &binding(&1, &2, &3, &4, &5, records, seal_cover)
+        def_authenticated?: def_auth_fn,
+        pub_result: pub_res_fn,
+        suite_failed?: &MapSet.member?(suite_failed_refs, &1),
+        binding: &binding(&1, &2, &3, &4, &5, &6, records, seal_cover, suite, def_auth_fn)
       )
 
     start_findings =
       for {subject, result, code, about} <- start.findings,
           do: finding(2, subject, :start, result, code, about)
 
-    findings = findings ++ start_findings ++ authority(records, seal_cover, ctx, start)
-    {findings ++ content(opened, findings, records, seal_cover, ctx, start), start.head}
+    auth_opts = [
+      suite: suite,
+      revisions: start.revisions,
+      def_authenticated?: def_auth_fn,
+      pub_result: pub_res_fn,
+      core_mismatch_refs: core_mismatch
+    ]
+
+    auth_findings =
+      authority(opened_list, records, seal_cover, ctx, start, auth_opts)
+
+    findings = findings ++ start_findings ++ auth_findings
+
+    content_findings =
+      content(opened, findings, records, seal_cover, ctx, start, auth_opts)
+
+    definitions_member =
+      build_definitions_report(body_state.extension_pairs, r5e_endorsed_by_pair)
+
+    {findings ++ content_findings, start.head, definitions_member}
   end
 
-  # Authority from the reader's trusted roots or pinned chain (amendment
-  # A5). With neither, authority comes from the profile and nothing is
-  # produced here.
-  defp authority(_records, _seal_cover, %{roots: nil, chain: nil}, _start), do: []
+  defp build_definitions_report(extension_pairs, r5e_endorsed_by_pair) do
+    if MapSet.size(extension_pairs) == 0 do
+      nil
+    else
+      extension_pairs
+      |> MapSet.to_list()
+      |> Enum.sort()
+      |> Enum.map(fn {kp, sref} ->
+        refs = Map.get(r5e_endorsed_by_pair, {kp, sref}, [])
 
-  # A reader who pins a chain by name gets the roots that chain declared
-  # and each one's time as a root, once the start is established. If the
-  # start could not be established for want of something in the file,
-  # nothing under it is established either, and that is said as such; if
-  # the start failed, nothing has standing.
-  defp authority(records, seal_cover, %{roots: nil} = ctx, start) do
-    case start.state do
-      :established ->
-        walk(records, start.tenures, seal_cover)
-
-      :failed ->
-        walk(records, [], seal_cover)
-
-      _incomplete ->
-        for %{subject: ref} <- walk(records, [], seal_cover),
-            do: finding(2, ref, :authority, :incomplete, "chain_not_carried", ctx.chain)
+        %{
+          "kind" => kp,
+          "r5eEndorsed" => refs != [],
+          "r5eEndorsementRef" => if(refs != [], do: Enum.min(refs), else: nil),
+          "schemaRef" => sref
+        }
+      end)
     end
   end
 
-  # Pinned root keys: each for all time, except one the carried start
-  # stream shows was removed.
-  defp authority(records, seal_cover, _ctx, start), do: walk(records, start.tenures, seal_cover)
+  # -- authority dispatch ------------------------------------------------------
 
-  defp walk(records, roots, seal_cover) do
-    for {ref, {result, code, about}} <- Authority.outcomes(records, roots, seal_cover) do
+  defp authority(_opened_list, _records, _seal_cover, %{roots: nil, chain: nil}, _start, _opts),
+    do: []
+
+  defp authority(opened_list, records, seal_cover, %{chain: chain} = ctx, start, auth_opts)
+       when chain != nil do
+    case start.state do
+      :established ->
+        walk(records, start.tenures, seal_cover, auth_opts)
+
+      :failed ->
+        walk(records, [], seal_cover, Keyword.put(auth_opts, :revisions, []))
+
+      _incomplete ->
+        incomplete_chain_authority(opened_list, ctx, auth_opts)
+    end
+  end
+
+  defp authority(_opened_list, records, seal_cover, _ctx, start, auth_opts),
+    do: walk(records, start.tenures, seal_cover, auth_opts)
+
+  defp incomplete_chain_authority(opened_list, ctx, auth_opts) do
+    def_auth? = Keyword.fetch!(auth_opts, :def_authenticated?)
+    pub_res = Keyword.fetch!(auth_opts, :pub_result)
+
+    for rec <- opened_list,
+        kpath = Evidence.kind_path(rec.evidence),
+        f = incomplete_chain_finding(rec, kpath, ctx, def_auth?, pub_res),
+        f != nil,
+        do: f
+  end
+
+  defp incomplete_chain_finding(rec, kpath, ctx, def_auth?, pub_res) do
+    s_ref = if is_binary(rec.evidence["schemaRef"]), do: rec.evidence["schemaRef"], else: nil
+
+    cond do
+      kpath in @auth_def_exempt_kinds ->
+        nil
+
+      MapSet.member?(ctx.core_mismatch, rec.ref) ->
+        finding(2, rec.ref, :authority, :failed, "core_definition_mismatch", s_ref)
+
+      Map.get(ctx.body_results, rec.ref) == :ok and Map.get(ctx.all_sigs_ok, rec.ref, false) and
+        not def_auth?.(rec.ref) and pub_res.(rec.ref) == :failed ->
+        finding(2, rec.ref, :authority, :failed, "unauthenticated_definition", s_ref)
+
+      kpath in @a5_exempt_kinds ->
+        nil
+
+      true ->
+        finding(2, rec.ref, :authority, :incomplete, "chain_not_carried", ctx.chain)
+    end
+  end
+
+  defp walk(records, roots, seal_cover, auth_opts) do
+    for {ref, {result, code, about}} <- Authority.outcomes(records, roots, seal_cover, auth_opts) do
       finding(2, ref, :authority, result, code, about)
     end
   end
 
-  # What the authority walk reads from the earlier checks: which records
-  # are signed and well formed, and which records each seal was shown to
-  # cover.
-  defp for_authority(opened, findings, ctx) do
+  defp for_authority(opened, findings, sig_mismatch_multi, ctx) do
     held = fn check ->
       for %{check: ^check, subject: s, result: r} <- findings, reduce: %{} do
         acc -> Map.update(acc, s, r == :ok, &(&1 and r == :ok))
@@ -360,13 +710,6 @@ defmodule Recurse.Provenance.Export do
           into: MapSet.new(),
           do: s
 
-    # A record whose kind asks for more signers than it carries is not
-    # judged on the signers it happens to have.
-    miscounted =
-      for %{check: :body, code: "signature_count_differs_from_definition", subject: s} <- findings,
-          into: MapSet.new(),
-          do: s
-
     records =
       Map.new(opened, fn {ref, record} ->
         {ref,
@@ -377,7 +720,7 @@ defmodule Recurse.Provenance.Export do
            body_ok?: Map.get(body, ref, false),
            broken?: MapSet.member?(broken, ref),
            signers: Envelope.signers(record),
-           count_differs?: MapSet.member?(miscounted, ref)
+           count_differs?: MapSet.member?(sig_mismatch_multi, ref)
          }}
       end)
 
@@ -391,7 +734,6 @@ defmodule Recurse.Provenance.Export do
       for %{check: :membership, result: :ok, subject: record, about: seal_ref} <- findings,
           do: {seal_ref, [record]}
 
-    # A seal out of line with its stream's other seals shows nothing.
     out_of_line =
       for %{check: :seal_chain, result: :failed, subject: seal_ref} <- findings,
           into: MapSet.new(),
@@ -407,11 +749,7 @@ defmodule Recurse.Provenance.Export do
     {records, seal_cover}
   end
 
-  # What became of each piece of content a record refers to. This comes
-  # last, because whether a hold or a disposal counts depends on its
-  # signatures, its body and its authority, and whether a disposal is
-  # fixed in time depends on the seals.
-  defp content(opened, findings, records, seal_cover, ctx, start) do
+  defp content(opened, findings, records, seal_cover, ctx, start, auth_opts) do
     sound =
       for %{check: check, subject: s, result: r} <- findings,
           check in [:signature, :body, :authority],
@@ -430,8 +768,6 @@ defmodule Recurse.Provenance.Export do
     qualifying =
       cond do
         ctx.roots == nil and ctx.chain == nil ->
-          # Authority from the profile: a seal qualifies when its sealer
-          # is authorised by a profile the reader trusts.
           for {seal_ref, _} <- seal_cover,
               holds?.(seal_ref),
               Enum.all?(findings, fn f ->
@@ -441,17 +777,18 @@ defmodule Recurse.Provenance.Export do
               into: MapSet.new(),
               do: seal_ref
 
-        ctx.roots == nil and start.state != :established ->
+        ctx.chain != nil and start.state != :established ->
           MapSet.new()
 
         true ->
-          Authority.qualifying_seals(records, start.tenures, seal_cover)
+          Authority.qualifying_seals(records, start.tenures, seal_cover, auth_opts)
       end
 
     facts = %{
+      suite: ctx.suite,
       blobs: ctx.blobs,
       omitted: ctx.omitted,
-      base?: &Definitions.base_document?/1,
+      base?: &Definitions.base_document?(&1, ctx.suite),
       holds?: holds?,
       seal_cover: seal_cover,
       qualifying: qualifying
@@ -463,33 +800,50 @@ defmodule Recurse.Provenance.Export do
     end
   end
 
-  @endorsement_path "provenance.r5e.io/v2/Endorsement"
-  @revocation_path "provenance.r5e.io/v2/Revocation"
-  @approval_path "provenance.r5e.io/v2/RootChangeApproval"
-
-  # Whether a person's own key, not named in a deployment's terms, was
-  # bound to them by one of the roots then in force, and shown to have
-  # been before the change it is used to approve. The showing is a seal
-  # made before the change by a sealer who stood under those same roots.
-  defp binding(key, who, terms, approval, change, records, seal_cover) do
+  # Late-bound custodian endorsement check (A6 Slice 2 §3.5 + A12 R1).
+  defp binding(
+         key,
+         who,
+         terms,
+         prior_ref,
+         approval,
+         change,
+         records,
+         seal_cover,
+         suite,
+         def_auth?
+       ) do
     roots = Enum.map(terms["roots"], & &1["key"])
+    root_set = MapSet.new(roots)
+    threshold = terms["threshold"]
     changed = instant(change["capturedAt"])
     approved = instant(approval["capturedAt"])
 
+    root_signers_ok? = fn r ->
+      if suite.enforce_r1_quorum? do
+        length(r.signers) >= threshold and Enum.all?(r.signers, &MapSet.member?(root_set, &1))
+      else
+        r.evidence["issuer"] in roots
+      end
+    end
+
     revoked? = fn ref ->
       Enum.any?(records, fn {_ref, r} ->
-        r.signed? and r.body_ok? and Evidence.kind_path(r.evidence) == @revocation_path and
-          r.evidence["body"]["target"] == ref and r.evidence["issuer"] in roots and
+        r.signed? and r.body_ok? and def_auth?.(r.ref) and
+          Evidence.kind_path(r.evidence) == @revocation_path and
+          r.evidence["body"]["target"] == ref and
+          root_signers_ok?.(r) and
           instant(r.evidence["capturedAt"]) <= changed
       end)
     end
 
     bindings =
-      for {ref, %{signed?: true, body_ok?: true, evidence: e}} <- records,
+      for {ref, %{signed?: true, body_ok?: true, evidence: e} = r} <- records,
+          def_auth?.(ref),
           Evidence.kind_path(e) == @endorsement_path,
           body = e["body"],
           is_nil(body["parent"]),
-          e["issuer"] in roots,
+          root_signers_ok?.(r),
           body["subject"] == key,
           body["actsFor"] == who,
           @approval_path in body["kinds"],
@@ -497,11 +851,26 @@ defmodule Recurse.Provenance.Export do
           not revoked?.(ref),
           do: {ref, instant(e["capturedAt"])}
 
-    standing = Authority.outcomes(records, roots, seal_cover)
+    prior_revisions = [
+      %{
+        ref: prior_ref,
+        roots: root_set,
+        threshold: threshold,
+        admitted_at: nil,
+        superseded_by: nil
+      }
+    ]
+
+    qualifying =
+      Authority.qualifying_seals(records, roots, seal_cover,
+        suite: suite,
+        revisions: prior_revisions,
+        def_authenticated?: def_auth?
+      )
 
     sealed? = fn ref ->
       Enum.any?(seal_cover, fn {seal_ref, covered} ->
-        MapSet.member?(covered, ref) and match?({:ok, _, _}, standing[seal_ref]) and
+        MapSet.member?(covered, ref) and MapSet.member?(qualifying, seal_ref) and
           instant(records[seal_ref].evidence["capturedAt"]) < changed
       end)
     end
@@ -515,50 +884,64 @@ defmodule Recurse.Provenance.Export do
     end
   end
 
-  defp instant(text) do
+  defp instant(text) when is_binary(text) do
     case Recurse.Provenance.Grammar.Schema.timestamp_ns(text) do
       {:ok, ns} -> ns
       :error -> 0
     end
   end
 
-  defp blobs(entries) do
-    Enum.reduce(entries, {%{}, []}, fn %{"ref" => ref, "base64" => b64}, {map, fs} ->
-      case Base.decode64(b64) do
-        {:ok, bytes} ->
-          if Ref.matches?(ref, bytes),
-            do: {Map.put(map, ref, bytes), fs},
-            else:
-              {map,
-               fs ++ [finding(2, ref, :content_hash, :failed, "bytes_do_not_match_reference")]}
+  defp instant(_other), do: 0
 
-        :error ->
-          {map, fs ++ [finding(2, ref, :content_hash, :failed, "invalid_base64")]}
-      end
-    end)
+  # -- blobs, keys, Layer 1 ----------------------------------------------------
+
+  defp blobs(entries, suite) do
+    {map, fs_rev} =
+      Enum.reduce(entries, {%{}, []}, fn %{"ref" => ref, "base64" => b64}, {map, fs} ->
+        case Base.decode64(b64) do
+          {:ok, bytes} ->
+            if Ref.matches?(ref, bytes, suite),
+              do: {Map.put(map, ref, bytes), fs},
+              else:
+                {map,
+                 [finding(2, ref, :content_hash, :failed, "bytes_do_not_match_reference") | fs]}
+
+          :error ->
+            {map, [finding(2, ref, :content_hash, :failed, "invalid_base64") | fs]}
+        end
+      end)
+
+    {map, Enum.reverse(fs_rev)}
   end
 
   defp keys(entries) do
-    Enum.reduce(entries, {%{}, []}, fn %{"keyid" => id, "algorithm" => alg, "bytes" => b64},
-                                       {map, fs} ->
-      with {:ok, bytes} <- Base.decode64(b64),
-           false <- Map.has_key?(map, id) and map[id].bytes != bytes do
-        {Map.put(map, id, %{algorithm: alg, bytes: bytes}), fs}
-      else
-        _ -> {map, fs ++ [finding(1, id, :key, :failed, "conflicting_or_unreadable_key")]}
-      end
-    end)
+    {map, fs_rev} =
+      Enum.reduce(entries, {%{}, []}, fn %{"keyid" => id, "algorithm" => alg, "bytes" => b64},
+                                         {map, fs} ->
+        with {:ok, bytes} <- Base.decode64(b64),
+             false <- Map.has_key?(map, id) and map[id].bytes != bytes do
+          {Map.put(map, id, %{algorithm: alg, bytes: bytes}), fs}
+        else
+          _ -> {map, [finding(1, id, :key, :failed, "conflicting_or_unreadable_key") | fs]}
+        end
+      end)
+
+    {map, Enum.reverse(fs_rev)}
   end
 
-  # Layer 1: the record is what its reference says, and its issuer signed it.
   defp layer1(%{"ref" => ref, "envelope" => envelope}, ctx) do
-    case Envelope.open(envelope) do
+    suite = ctx.suite
+
+    case Envelope.open(envelope, suite: suite) do
       {:ok, %{ref: ^ref} = record} ->
+        {suite_failed?, suite_findings} = check_chain_started_suite(ref, record.evidence, suite)
+
         signatures =
-          for {keyid, result} <- Envelope.verify_each(record, ctx.keys),
+          for {keyid, result} <- Envelope.verify_each(record, ctx.keys, suite: suite),
               do: signature_finding(ref, keyid, result)
 
-        {:ok, record, [finding(1, ref, :identity, :ok, "ok") | signatures]}
+        {:ok, record, suite_failed?,
+         [finding(1, ref, :identity, :ok, "ok")] ++ suite_findings ++ signatures}
 
       {:ok, %{ref: actual}} ->
         {:error,
@@ -568,6 +951,28 @@ defmodule Recurse.Provenance.Export do
         {:error, [finding(1, ref, :identity, :failed, open_code(reason))]}
     end
   end
+
+  defp check_chain_started_suite(ref, evidence, %Suite{require_suite_field?: true} = suite) do
+    if Evidence.kind_path(evidence) == @chain_started_path do
+      body = evidence["body"]
+      raw_suite = if is_map(body), do: body["suite"], else: nil
+
+      cond do
+        not is_map(body) or not is_binary(raw_suite) or raw_suite == "" ->
+          {true, [finding(1, ref, :suite, :failed, "missing_suite_revision", nil)]}
+
+        raw_suite != suite.name ->
+          {true, [finding(1, ref, :suite, :failed, "unsupported_suite_revision", raw_suite)]}
+
+        true ->
+          {false, [finding(1, ref, :suite, :ok, "ok", suite.name)]}
+      end
+    else
+      {false, []}
+    end
+  end
+
+  defp check_chain_started_suite(_ref, _evidence, _suite), do: {false, []}
 
   defp signature_finding(ref, keyid, :ok), do: finding(1, ref, :signature, :ok, "ok", keyid)
 
@@ -583,257 +988,510 @@ defmodule Recurse.Provenance.Export do
   defp open_code({:payload_not_canonical, _reason}), do: "payload_not_canonical"
   defp open_code(reason) when is_atom(reason), do: Atom.to_string(reason)
 
-  # Layer 2: body, profile bounds, authority, and the bytes behind references.
-  defp layer2(%{ref: ref, evidence: evidence} = record, ctx) do
-    definitions = fn schema_ref -> definition(schema_ref, ctx) end
+  # -- Layer 2: body & publications --------------------------------------------
 
-    body =
-      case envelope_then_body(evidence, definitions, Envelope.signers(record)) do
-        :envelope ->
-          finding(2, ref, :body, :failed, "envelope_does_not_match_schema")
+  defp evaluate_record_body(%{ref: ref, evidence: evidence} = record, ctx, state) do
+    suite = ctx.suite
+    signers = Envelope.signers(record)
+    definitions = fn schema_ref -> definition_bytes(schema_ref, ctx) end
 
-        {:ok, :validated} ->
-          finding(2, ref, :body, :ok, "ok", Evidence.kind_path(evidence))
+    case Schema.validate(Definitions.envelope_schema(), evidence, suite) do
+      {:error, _problems} ->
+        f = finding(2, ref, :body, :failed, "envelope_does_not_match_schema")
+        record_body_state(state, ref, f, false, nil, false)
 
-        {:ok, :body_unsupported} ->
-          finding(2, ref, :body, :incomplete, "definition_not_available", evidence["schemaRef"])
+      :ok ->
+        causes = evidence["causes"]
 
-        {:error, [{path, _message} | _]} ->
-          finding(2, ref, :body, :failed, body_code(path))
-      end
-
-    [body, publication(ref, evidence, ctx, body.result)] ++
-      profile(ref, evidence, ctx)
+        if is_list(causes) and (causes != Enum.sort(causes) or causes != Enum.uniq(causes)) do
+          f = finding(2, ref, :body, :failed, "causes_not_sorted_and_unique")
+          record_body_state(state, ref, f, false, nil, false)
+        else
+          evaluate_validated_envelope_body(ref, evidence, signers, definitions, suite, state)
+        end
+    end
   end
 
-  @publication_path "provenance.r5e.io/v2/DefinitionPublished"
+  defp evaluate_validated_envelope_body(ref, evidence, signers, definitions, suite, state) do
+    kind_path = Evidence.kind_path(evidence)
+    schema_ref = evidence["schemaRef"]
+    core_ns? = Definitions.pinned_core_namespace?(kind_path)
 
-  # Every carried, correctly signed statement of "this kind's definition
-  # is this document", with who made it. A publication whose signature
-  # cannot be checked says nothing.
-  defp publications(opened, keys) do
-    for %{ref: ref, evidence: evidence} = record <- Map.values(opened),
-        Evidence.kind_path(evidence) == @publication_path,
-        Envelope.verify(record, keys) == :ok,
-        %{"kind" => kind, "definition" => definition} <-
-          List.wrap(evidence["body"]["definitions"]),
-        do: %{ref: ref, issuer: evidence["issuer"], kind: kind, definition: definition}
+    ext_pair = if not core_ns?, do: {kind_path, schema_ref}, else: nil
+
+    case Evidence.validate(evidence, definitions: definitions, signers: signers, suite: suite) do
+      {:ok, :validated} ->
+        f = finding(2, ref, :body, :ok, "ok", kind_path)
+        record_body_state(state, ref, f, false, ext_pair, false)
+
+      {:ok, :body_unsupported} ->
+        f = finding(2, ref, :body, :incomplete, "definition_not_available", schema_ref)
+        record_body_state(state, ref, f, false, ext_pair, false)
+
+      {:error, [{"/coreDefinition", _} | _]} ->
+        f = finding(2, ref, :body, :failed, "core_definition_mismatch", schema_ref)
+        record_body_state(state, ref, f, true, ext_pair, false)
+
+      {:error, [{"/definition", _} | _]} ->
+        f = finding(2, ref, :body, :failed, "invalid_definition", schema_ref)
+        record_body_state(state, ref, f, false, ext_pair, false)
+
+      {:error, [{"/signatures", _} | _]} ->
+        f = finding(2, ref, :body, :failed, "signature_count_differs_from_definition")
+        multi_sig? = declared_multi_signature?(schema_ref, definitions, suite)
+        record_body_state(state, ref, f, false, ext_pair, multi_sig?)
+
+      {:error, [{path, _message} | _]} ->
+        f = finding(2, ref, :body, :failed, body_code(path))
+        record_body_state(state, ref, f, false, ext_pair, false)
+    end
   end
 
-  # A definition is identified by its content, so anyone can carry one
-  # under any kind name. Whose it is comes from a publisher the reader
-  # trusts having said so.
-  @chain_started_path "provenance.r5e.io/v2/ChainStarted"
-
-  # A start record names the publication the node was built from. That
-  # claim is checked against the publication itself: it must be carried,
-  # be by the publisher named, and list exactly the definitions the start
-  # record restates, before the reader's trust in that publisher counts.
-  defp publication(
-         ref,
-         %{"kind" => "ChainStarted", "body" => body} = evidence,
-         %{publishers: publishers} = ctx,
-         :ok
-       ) do
-    cited = body["publication"]
-    record = ctx.records[cited]
-    signatures = Map.get(ctx.signature_results, cited, [])
-    pairs = fn list -> MapSet.new(list, &{&1["kind"], &1["definition"]}) end
-    kinds = Enum.map(body["definitions"], & &1["kind"])
-
-    {result, code} =
-      cond do
-        Evidence.kind_path(evidence) != @chain_started_path ->
-          {nil, nil}
-
-        record == nil ->
-          {:incomplete, "publication_not_carried"}
-
-        Evidence.kind_path(record.evidence) != @publication_path or
-          not body_ok?(record, ctx) or record.evidence["issuer"] != body["publisher"] or
-            :failed in signatures ->
-          {:failed, "cited_publication_mismatch"}
-
-        :incomplete in signatures ->
-          {:incomplete, "publication_not_verified"}
-
-        kinds != Enum.uniq(kinds) or
-          pairs.(body["definitions"]) != pairs.(record.evidence["body"]["definitions"]) or
-            {@chain_started_path, evidence["schemaRef"]} not in pairs.(body["definitions"]) ->
-          {:failed, "definitions_differ_from_publication"}
-
-        not Enum.all?(kinds, &speaks_for?(publishers, body["publisher"], &1)) ->
-          {:incomplete, "publisher_not_trusted"}
-
-        true ->
-          {:ok, "ok"}
-      end
-
-    if result,
-      do: finding(2, ref, :publication, result, code, cited),
-      else: publication(ref, evidence, ctx, nil)
-  end
-
-  defp publication(ref, evidence, ctx, _body) do
-    kind = Evidence.kind_path(evidence)
-    cited = evidence["schemaRef"]
-    for_kind = ctx.publications |> Enum.filter(&(&1.kind == kind)) |> Enum.sort_by(& &1.ref)
-    {trusted, others} = Enum.split_with(for_kind, &speaks_for?(ctx.publishers, &1.issuer, kind))
-
-    # A publication is itself a claim to be a publisher. One made by a key
-    # the reader does not trust as a publisher establishes nothing, however
-    # well formed, and must not pass as "ok" on the strength of a trusted
-    # publisher having published the publication kind. The same holds for
-    # a publisher the reader believes about some domains that here speaks
-    # about a kind outside them: the whole statement is one it was not
-    # trusted to make.
-    stranger? =
-      kind == @publication_path and
-        not Enum.all?(
-          for(
-            %{"kind" => k} when is_binary(k) <- List.wrap(evidence["body"]["definitions"]),
-            do: k
+  defp record_body_state(state, ref, f, core_mismatch?, ext_pair, multi_sig_mismatch?) do
+    %{
+      state
+      | findings: [f | state.findings],
+        body_results: Map.put(state.body_results, ref, f.result),
+        core_mismatch:
+          if(core_mismatch?, do: MapSet.put(state.core_mismatch, ref), else: state.core_mismatch),
+        extension_pairs:
+          if(ext_pair,
+            do: MapSet.put(state.extension_pairs, ext_pair),
+            else: state.extension_pairs
           ),
-          &speaks_for?(ctx.publishers, evidence["issuer"], &1)
-        )
+        sig_mismatch_multi:
+          if(multi_sig_mismatch?,
+            do: MapSet.put(state.sig_mismatch_multi, ref),
+            else: state.sig_mismatch_multi
+          )
+    }
+  end
+
+  defp declared_multi_signature?(schema_ref, definitions, suite) do
+    bytes =
+      case Definitions.base_document?(schema_ref, suite) and suite.enforce_pq_quorum? do
+        true ->
+          case Enum.find(Definitions.documents(), &(&1.ref == schema_ref)) do
+            %{bytes: b} -> b
+            _ -> nil
+          end
+
+        false ->
+          case definitions.(schema_ref) do
+            {:ok, b} -> b
+            _ -> nil
+          end
+      end
+
+    with true <- is_binary(bytes),
+         {:ok, %{"signatures" => n}} when is_integer(n) and n > 1 <- Canonical.decode_json(bytes) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp body_code("/causes" <> _), do: "causes_not_sorted_and_unique"
+  defp body_code("/definition" <> _), do: "invalid_definition"
+  defp body_code("/schemaRef" <> _), do: "definition_is_for_another_kind"
+  defp body_code("/session" <> _), do: "session_differs_from_body"
+  defp body_code("/signatures" <> _), do: "signature_count_differs_from_definition"
+  defp body_code("/roleAlgorithm" <> _), do: "algorithm_not_allowed_for_role"
+  defp body_code("/body" <> _), do: "body_does_not_match_definition"
+
+  defp collect_publications(dp_recs, all_sigs_ok, body_results, r5e_endorsers, suite) do
+    Enum.reduce(dp_recs, {%{}, %{}}, fn %{ref: ref, evidence: evidence}, {stmts, endorsed} ->
+      if Map.get(all_sigs_ok, ref, false) and Map.get(body_results, ref) == :ok do
+        issuer = evidence["issuer"]
+        defs = if is_map(evidence["body"]), do: evidence["body"]["definitions"], else: nil
+
+        if is_binary(issuer) and is_list(defs) do
+          Enum.reduce(defs, {stmts, endorsed}, fn
+            %{"kind" => item_kind, "definition" => item_def}, {s_acc, e_acc}
+            when is_binary(item_kind) and is_binary(item_def) ->
+              cond do
+                Definitions.pinned_core_namespace?(item_kind) ->
+                  if Definitions.base_ref(item_kind, suite) == item_def do
+                    {Map.update(
+                       s_acc,
+                       item_kind,
+                       [{ref, issuer, item_def}],
+                       &[{ref, issuer, item_def} | &1]
+                     ), e_acc}
+                  else
+                    {s_acc, e_acc}
+                  end
+
+                true ->
+                  e_acc =
+                    if MapSet.member?(r5e_endorsers, issuer) do
+                      Map.update(e_acc, {item_kind, item_def}, [ref], &[ref | &1])
+                    else
+                      e_acc
+                    end
+
+                  {Map.update(
+                     s_acc,
+                     item_kind,
+                     [{ref, issuer, item_def}],
+                     &[{ref, issuer, item_def} | &1]
+                   ), e_acc}
+              end
+
+            _other, acc ->
+              acc
+          end)
+        else
+          {stmts, endorsed}
+        end
+      else
+        {stmts, endorsed}
+      end
+    end)
+  end
+
+  defp evaluate_publication(%{ref: ref, evidence: evidence}, ctx) do
+    kpath = Evidence.kind_path(evidence)
+    body_ok? = Map.get(ctx.body_results, ref) == :ok
 
     cond do
-      stranger? ->
+      kpath == @publication_path and publication_from_stranger?(evidence, ctx) ->
         finding(2, ref, :publication, :incomplete, "publisher_not_trusted", ref)
 
-      found = Enum.find(trusted, &(&1.definition == cited)) ->
-        finding(2, ref, :publication, :ok, "ok", found.ref)
+      kpath == @chain_started_path and body_ok? ->
+        verify_chain_started_publication(ref, evidence, ctx)
 
-      # A trusted publisher has spoken for this kind, and not for this document.
+      true ->
+        evaluate_ordinary_publication(ref, kpath, evidence["schemaRef"], ctx)
+    end
+  end
+
+  defp publication_from_stranger?(evidence, ctx) do
+    issuer = evidence["issuer"]
+
+    cond do
+      not is_binary(issuer) ->
+        true
+
+      MapSet.member?(ctx.r5e_endorsers, issuer) ->
+        false
+
+      not Map.has_key?(ctx.publishers, issuer) ->
+        true
+
+      true ->
+        defs = if is_map(evidence["body"]), do: evidence["body"]["definitions"], else: nil
+
+        if is_list(defs) do
+          Enum.any?(defs, fn
+            %{"kind" => k} when is_binary(k) -> not speaks_for?(ctx.publishers, issuer, k)
+            _ -> false
+          end)
+        else
+          false
+        end
+    end
+  end
+
+  defp verify_chain_started_publication(ref, evidence, ctx) do
+    body = if is_map(evidence["body"]), do: evidence["body"], else: %{}
+    schema_ref = if is_binary(evidence["schemaRef"]), do: evidence["schemaRef"], else: nil
+    cited = body["publication"]
+    pub_key = body["publisher"]
+
+    if not is_binary(cited) do
+      finding(2, ref, :publication, :incomplete, "publication_not_carried", nil)
+    else
+      case Map.get(ctx.records, cited) do
+        nil ->
+          finding(2, ref, :publication, :incomplete, "publication_not_carried", cited)
+
+        p_rec ->
+          p_body_ok? = Map.get(ctx.body_results, p_rec.ref) == :ok
+          p_any_sig_failed? = Map.get(ctx.any_sig_failed, p_rec.ref, false)
+          p_all_sigs_ok? = Map.get(ctx.all_sigs_ok, p_rec.ref, false)
+
+          cond do
+            Evidence.kind_path(p_rec.evidence) != @publication_path or
+              not p_body_ok? or not is_binary(pub_key) or
+              p_rec.evidence["issuer"] != pub_key or p_any_sig_failed? ->
+              finding(2, ref, :publication, :failed, "cited_publication_mismatch", cited)
+
+            not p_all_sigs_ok? ->
+              finding(2, ref, :publication, :incomplete, "publication_not_verified", cited)
+
+            true ->
+              cs_extracted = extract_def_pairs(body["definitions"])
+
+              p_extracted =
+                extract_def_pairs(
+                  if(is_map(p_rec.evidence["body"]), do: p_rec.evidence["body"]["definitions"])
+                )
+
+              case {cs_extracted, p_extracted} do
+                {{cs_kinds, cs_pairs}, {_p_kinds, p_pairs}}
+                when is_binary(schema_ref) ->
+                  cond do
+                    cs_kinds != Enum.uniq(cs_kinds) or
+                      cs_pairs != p_pairs or
+                        not MapSet.member?(cs_pairs, {@chain_started_path, schema_ref}) ->
+                      finding(
+                        2,
+                        ref,
+                        :publication,
+                        :failed,
+                        "definitions_differ_from_publication",
+                        cited
+                      )
+
+                    not Enum.all?(cs_kinds, &speaks_for?(ctx.publishers, pub_key, &1)) ->
+                      finding(2, ref, :publication, :incomplete, "publisher_not_trusted", cited)
+
+                    true ->
+                      finding(2, ref, :publication, :ok, "ok", cited)
+                  end
+
+                _ ->
+                  finding(
+                    2,
+                    ref,
+                    :publication,
+                    :failed,
+                    "definitions_differ_from_publication",
+                    cited
+                  )
+              end
+          end
+      end
+    end
+  end
+
+  defp extract_def_pairs(list) when is_list(list) do
+    Enum.reduce_while(list, {[], MapSet.new()}, fn
+      %{"kind" => k, "definition" => d}, {ks, ps} when is_binary(k) and is_binary(d) ->
+        {:cont, {[k | ks], MapSet.put(ps, {k, d})}}
+
+      _other, _acc ->
+        {:halt, nil}
+    end)
+    |> case do
+      nil -> nil
+      {ks, ps} -> {Enum.reverse(ks), ps}
+    end
+  end
+
+  defp extract_def_pairs(_other), do: nil
+
+  defp evaluate_ordinary_publication(ref, kpath, schema_ref, ctx) do
+    cited = if is_binary(schema_ref), do: schema_ref, else: nil
+    stmts = if is_binary(kpath), do: Map.get(ctx.pub_statements, kpath, []), else: []
+
+    {trusted, untrusted} =
+      Enum.split_with(stmts, fn {_r, issuer, _def} ->
+        speaks_for?(ctx.publishers, issuer, kpath)
+      end)
+
+    matching_trusted = for {r, _i, d} <- trusted, d == cited, do: r
+    matching_untrusted = for {r, _i, d} <- untrusted, d == cited, do: r
+
+    cond do
+      matching_trusted != [] ->
+        finding(2, ref, :publication, :ok, "ok", Enum.min(matching_trusted))
+
       trusted != [] ->
+        first_ref = trusted |> Enum.map(&elem(&1, 0)) |> Enum.min()
+        finding(2, ref, :publication, :failed, "definition_differs_from_published", first_ref)
+
+      matching_untrusted != [] ->
         finding(
           2,
           ref,
           :publication,
-          :failed,
-          "definition_differs_from_published",
-          hd(trusted).ref
+          :incomplete,
+          "publisher_not_trusted",
+          Enum.min(matching_untrusted)
         )
-
-      found = Enum.find(others, &(&1.definition == cited)) ->
-        finding(2, ref, :publication, :incomplete, "publisher_not_trusted", found.ref)
 
       true ->
         finding(2, ref, :publication, :incomplete, "publication_not_carried", cited)
     end
   end
 
-  # The reader's publishers, as key id to `:every` or the domains the key
-  # is believed about. A key given more than once is believed about the
-  # union.
-  defp publishers(entries) do
-    Enum.reduce(entries, %{}, fn entry, acc ->
-      {key, scope} =
-        case String.split(entry, "=", parts: 2) do
-          [key] -> {key, :every}
-          [key, domains] -> {key, String.split(domains, ",", trim: true)}
-        end
+  defp compute_def_authenticated(%{ref: ref, evidence: evidence}, pub_res, ctx) do
+    kpath = Evidence.kind_path(evidence)
+    schema_ref = if is_binary(evidence["schemaRef"]), do: evidence["schemaRef"], else: nil
 
-      Map.update(acc, key, scope, fn
-        :every -> :every
-        _held when scope == :every -> :every
-        held -> Enum.uniq(held ++ scope)
-      end)
+    cond do
+      MapSet.member?(ctx.core_mismatch, ref) ->
+        false
+
+      Definitions.pinned_core_namespace?(kpath) ->
+        is_binary(schema_ref) and Definitions.base_ref(kpath, ctx.suite) == schema_ref
+
+      true ->
+        installed? =
+          is_binary(schema_ref) and
+            case ctx.installed_fn.(schema_ref) do
+              {:ok, bytes} when is_binary(bytes) -> Ref.matches?(schema_ref, bytes, ctx.suite)
+              _ -> false
+            end
+
+        pub_res == :ok or installed?
+    end
+  end
+
+  defp parse_publishers!(entries) do
+    Enum.reduce(entries, %{}, fn entry, acc ->
+      if not is_binary(entry) or entry == "" do
+        raise ArgumentError, "invalid trusted_publisher entry: #{inspect(entry)}"
+      end
+
+      case String.split(entry, "=", parts: 2) do
+        [""] ->
+          raise ArgumentError, "invalid trusted_publisher entry: #{inspect(entry)}"
+
+        [key] ->
+          Map.put(acc, key, :every)
+
+        ["", _] ->
+          raise ArgumentError, "invalid trusted_publisher entry: #{inspect(entry)}"
+
+        [key, domains_raw] ->
+          domains = String.split(domains_raw, ",")
+
+          if domains == [] or Enum.any?(domains, &(&1 == "")) do
+            raise ArgumentError, "invalid trusted_publisher domains in #{inspect(entry)}"
+          end
+
+          Map.update(acc, key, domains, fn
+            :every -> :every
+            held -> Enum.uniq(held ++ domains)
+          end)
+      end
     end)
   end
 
-  # Whether the reader takes this publisher's word about this kind. A
-  # kind path begins with its group, a domain name; the publisher speaks
-  # for it when the group is one of its domains or a name under one.
-  defp speaks_for?(publishers, issuer, kind) do
+  defp speaks_for?(publishers, issuer, kind) when is_binary(issuer) and is_binary(kind) do
     case publishers do
       %{^issuer => :every} ->
         true
 
       %{^issuer => domains} ->
-        [group | _] = String.split(kind, "/", parts: 2)
-        Enum.any?(domains, &(group == &1 or String.ends_with?(group, "." <> &1)))
+        case String.split(kind, "/", parts: 2) do
+          [group, _rest] ->
+            Enum.any?(domains, &(group == &1 or String.ends_with?(group, "." <> &1)))
+
+          _ ->
+            false
+        end
 
       _ ->
         false
     end
   end
 
-  defp body_ok?(record, ctx) do
-    definitions = fn schema_ref -> definition(schema_ref, ctx) end
+  defp speaks_for?(_publishers, _issuer, _kind), do: false
 
-    match?(
-      {:ok, :validated},
-      envelope_then_body(record.evidence, definitions, Envelope.signers(record))
-    )
-  end
+  defp normalize_installed_defs(nil), do: fn _ -> :error end
+  defp normalize_installed_defs(fun) when is_function(fun, 1), do: fun
 
-  # The common fields are checked first and on their own, so a failure
-  # there is never mistaken for one of the later, named rules.
-  defp envelope_then_body(evidence, definitions, signers) do
-    case Schema.validate(Definitions.envelope_schema(), evidence) do
-      :ok -> Evidence.validate(evidence, definitions: definitions, signers: signers)
-      {:error, _problems} -> :envelope
-    end
-  end
+  defp normalize_installed_defs(map) when is_map(map),
+    do: fn ref -> Map.fetch(map, ref) end
 
-  # Which rule was broken. The wording of a validator's message is not
-  # part of the contract; this word is.
-  defp body_code("/causes" <> _), do: "causes_not_sorted_and_unique"
-  defp body_code("/schemaRef" <> _), do: "definition_is_for_another_kind"
-  defp body_code("/session" <> _), do: "session_differs_from_body"
-  defp body_code("/signatures" <> _), do: "signature_count_differs_from_definition"
-  defp body_code("/body" <> _), do: "body_does_not_match_definition"
-
-  # A definition document: one the reader installed, else one carried as
-  # a blob. Either way it is used only if its bytes hash to the
-  # reference asked for.
-  defp definition(schema_ref, ctx) do
-    installed = Keyword.get(ctx.opts, :definitions, fn _ -> :error end)
-
-    case installed.(schema_ref) do
+  defp definition_bytes(schema_ref, ctx) do
+    case ctx.installed_fn.(schema_ref) do
       {:ok, bytes} when is_binary(bytes) -> {:ok, bytes}
       _ -> Map.fetch(ctx.blobs, schema_ref)
     end
   end
 
-  defp profile(ref, evidence, ctx) do
-    profile_ref = evidence["profileRef"]
+  # -- Layer 2: profile bounds & profile-mode authority ------------------------
 
-    with {:ok, bytes} <- Map.fetch(ctx.blobs, profile_ref),
-         {:ok, profile} when is_map(profile) <- Canonical.decode_json(bytes),
-         :ok <- Profile.validate(profile) do
-      bounds =
-        case Profile.check(profile, evidence) do
-          :ok ->
-            finding(2, ref, :profile_bounds, :ok, "ok", profile_ref)
+  defp evaluate_profile(%{ref: ref, evidence: evidence}, def_auth?, pub_res, ctx) do
+    profile_ref = if is_binary(evidence["profileRef"]), do: evidence["profileRef"], else: nil
+    schema_ref = if is_binary(evidence["schemaRef"]), do: evidence["schemaRef"], else: nil
 
-          {:error, reason} ->
-            finding(2, ref, :profile_bounds, :failed, Atom.to_string(reason), profile_ref)
+    case profile_ref && Map.fetch(ctx.blobs, profile_ref) do
+      {:ok, bytes} ->
+        with {:ok, profile} when is_map(profile) <- Canonical.decode_json(bytes),
+             true <- Canonical.encode(profile) == bytes,
+             :ok <- Schema.validate(Definitions.profile_schema(), profile, ctx.suite) do
+          bounds =
+            case check_profile_bounds(profile, evidence) do
+              :ok ->
+                finding(2, ref, :profile_bounds, :ok, "ok", profile_ref)
+
+              {:error, reason} ->
+                finding(2, ref, :profile_bounds, :failed, Atom.to_string(reason), profile_ref)
+            end
+
+          if ctx.roots == nil and ctx.chain == nil do
+            auth =
+              cond do
+                MapSet.member?(ctx.core_mismatch, ref) ->
+                  finding(2, ref, :authority, :failed, "core_definition_mismatch", schema_ref)
+
+                Map.get(ctx.body_results, ref) == :ok and
+                  Map.get(ctx.all_sigs_ok, ref, false) and not def_auth? ->
+                  auth_res = if pub_res == :failed, do: :failed, else: :incomplete
+                  finding(2, ref, :authority, auth_res, "unauthenticated_definition", schema_ref)
+
+                MapSet.member?(ctx.trusted, profile_ref) ->
+                  finding(2, ref, :authority, :ok, "ok", profile_ref)
+
+                true ->
+                  finding(2, ref, :authority, :incomplete, "profile_not_trusted", profile_ref)
+              end
+
+            [bounds, auth]
+          else
+            [bounds]
+          end
+        else
+          _ ->
+            [finding(2, ref, :profile_bounds, :failed, "unreadable_profile", profile_ref)]
         end
 
-      authority =
-        if MapSet.member?(ctx.trusted, profile_ref),
-          do: finding(2, ref, :authority, :ok, "ok", profile_ref),
-          else: finding(2, ref, :authority, :incomplete, "profile_not_trusted", profile_ref)
-
-      # With trusted roots, authority comes from the chain of records
-      # and the profile says only what the operator claims.
-      if ctx.roots || ctx.chain, do: [bounds], else: [bounds, authority]
-    else
-      :error ->
-        [finding(2, ref, :profile_bounds, :incomplete, "profile_not_available", profile_ref)]
-
       _ ->
-        [finding(2, ref, :profile_bounds, :failed, "unreadable_profile", profile_ref)]
+        [finding(2, ref, :profile_bounds, :incomplete, "profile_not_available", profile_ref)]
     end
   end
 
-  # Adjacent positions of one stream must link; two payloads at one
-  # position are a fork, whatever else is true of them.
-  defp stream_links(opened) do
-    opened
-    |> Map.values()
+  defp check_profile_bounds(profile, evidence) do
+    path = Evidence.kind_path(evidence)
+    stream = evidence["stream"]
+    actor = evidence["actor"]
+    issuer = evidence["issuer"]
+    body = evidence["body"]
+
+    bound? =
+      is_binary(stream) and is_binary(actor) and is_binary(issuer) and
+        Profile.issuer_bound?(profile, evidence)
+
+    cond do
+      path == nil or Map.get(profile["schemas"], path) != evidence["schemaRef"] ->
+        {:error, :kind_not_in_profile}
+
+      not bound? ->
+        {:error, :issuer_not_bound}
+
+      path in profile["policyRequiredKinds"] and
+          not is_map(if(is_map(body), do: body["policy"])) ->
+        {:error, :policy_required}
+
+      true ->
+        :ok
+    end
+  end
+
+  # -- Layer 2: stream links ---------------------------------------------------
+
+  defp stream_links(opened_list) do
+    opened_list
+    |> Enum.filter(fn rec ->
+      is_binary(rec.evidence["stream"]) and is_integer(rec.evidence["seq"]) and
+        rec.evidence["seq"] >= 1
+    end)
     |> Enum.group_by(& &1.evidence["stream"])
     |> Enum.flat_map(fn {stream, records} ->
       by_seq = Enum.group_by(records, & &1.evidence["seq"])
@@ -861,20 +1519,17 @@ defmodule Recurse.Provenance.Export do
     end)
   end
 
-  # A seal is checked when the bundle lists it and also when a proof
-  # rests on it. A proof says a record is under a root; that is worth
-  # nothing unless whoever signed the root was allowed to seal, so a
-  # bundle cannot avoid that question by leaving the seal off its list.
+  # -- Layer 3: seals, proofs, cross-suite citations ---------------------------
+
   defp seals_to_check(bundle),
     do: Enum.uniq(bundle["seals"] ++ Enum.map(bundle["proofs"], & &1["seal"]))
 
-  # Layer 3: a seal, complete when its manifest and every covered record are here.
   defp layer3_seal(seal_ref, ctx) do
     with {:ok, %{evidence: seal}} <- Map.fetch(ctx.records, seal_ref),
          true <- Evidence.kind_path(seal) == @seal_path || :not_a_seal do
-      body = seal["body"]
+      body = if is_map(seal["body"]), do: seal["body"], else: %{}
 
-      [sealer(seal_ref, seal, ctx)] ++
+      [sealer(seal_ref, seal, body, ctx)] ++
         complete(seal_ref, body, ctx) ++ predecessor(seal_ref, body, ctx)
     else
       :error -> [finding(3, seal_ref, :seal, :incomplete, "seal_record_not_carried")]
@@ -882,23 +1537,15 @@ defmodule Recurse.Provenance.Export do
     end
   end
 
-  # Two seals of one stream that cover any position in common cannot both
-  # be on the line, whatever each says of its predecessor: a sealer could
-  # otherwise seal positions 1 to 5 and, later and without contradiction
-  # on its own stream, seal 1 to 3 again over different records. Neither
-  # can be preferred from the bundle alone, so both fail, each about the
-  # other. A seal that already failed on its predecessor keeps that
-  # finding.
   defp one_line(findings, bundle, ctx) do
     ranges =
       for ref <- seals_to_check(bundle),
           %{
             evidence:
               %{"body" => %{"stream" => stream, "firstSeq" => first, "lastSeq" => last}} = seal
-          } <-
-            [ctx.records[ref]],
+          } <- [ctx.records[ref]],
           Evidence.kind_path(seal) == @seal_path,
-          is_integer(first) and is_integer(last),
+          is_binary(stream) and is_integer(first) and is_integer(last) and first <= last,
           do: {ref, stream, first, last}
 
     overlapping =
@@ -925,69 +1572,100 @@ defmodule Recurse.Provenance.Export do
           do: finding(3, ref, :seal_chain, :failed, "seal_ranges_overlap", other)
   end
 
-  # A stream's seals form one line: the first covers position 1 and names
-  # no seal before it; every later one names the seal whose range ends
-  # just before its own begins. A seal that breaks this is refused, since
-  # it would let a stream be sealed with positions left out between two
-  # seals. When the named seal is not carried there is nothing to compare
-  # and nothing is reported, as with a record whose predecessor is absent.
   defp predecessor(seal_ref, %{"firstSeq" => 1} = body, _ctx) do
-    if is_map_key(body, "previousSeal"),
+    if body["previousSeal"] != nil,
       do: [finding(3, seal_ref, :seal_chain, :failed, "first_seal_names_a_predecessor")],
       else: []
   end
 
-  defp predecessor(seal_ref, %{"previousSeal" => previous} = body, ctx) do
-    case Map.fetch(ctx.records, previous) do
-      {:ok, %{evidence: %{"body" => %{"stream" => stream, "lastSeq" => last}} = before}} ->
-        if Evidence.kind_path(before) == @seal_path and stream == body["stream"] and
-             last + 1 == body["firstSeq"],
-           do: [finding(3, seal_ref, :seal_chain, :ok, "ok", previous)],
-           else: [
-             finding(
-               3,
-               seal_ref,
-               :seal_chain,
-               :failed,
-               "seal_predecessor_does_not_adjoin",
-               previous
-             )
-           ]
+  defp predecessor(seal_ref, %{"firstSeq" => first} = body, ctx)
+       when is_integer(first) and first > 1 do
+    case body["previousSeal"] do
+      nil ->
+        [finding(3, seal_ref, :seal_chain, :failed, "seal_predecessor_missing")]
 
-      {:ok, _not_a_seal} ->
-        [finding(3, seal_ref, :seal_chain, :failed, "seal_predecessor_does_not_adjoin", previous)]
+      previous when is_binary(previous) ->
+        case Map.fetch(ctx.records, previous) do
+          {:ok, %{evidence: before}} ->
+            pred_body = if is_map(before["body"]), do: before["body"], else: %{}
 
-      :error ->
+            if Evidence.kind_path(before) == @seal_path and
+                 is_binary(body["stream"]) and
+                 pred_body["stream"] == body["stream"] and
+                 is_integer(pred_body["lastSeq"]) and
+                 pred_body["lastSeq"] + 1 == first do
+              [finding(3, seal_ref, :seal_chain, :ok, "ok", previous)]
+            else
+              [
+                finding(
+                  3,
+                  seal_ref,
+                  :seal_chain,
+                  :failed,
+                  "seal_predecessor_does_not_adjoin",
+                  previous
+                )
+              ]
+            end
+
+          :error ->
+            []
+        end
+
+      _other ->
         []
     end
   end
 
-  defp predecessor(seal_ref, _body, _ctx),
-    do: [finding(3, seal_ref, :seal_chain, :failed, "seal_predecessor_missing")]
+  defp predecessor(_seal_ref, _body, _ctx), do: []
 
-  defp sealer(seal_ref, seal, ctx) do
-    with {:ok, bytes} <- Map.fetch(ctx.blobs, seal["profileRef"]),
-         {:ok, profile} <- Canonical.decode_json(bytes) do
-      if Profile.sealer?(profile, seal["body"]["stream"], seal["issuer"]),
-        do: finding(3, seal_ref, :sealer, :ok, "ok", seal["issuer"]),
-        else: finding(3, seal_ref, :sealer, :failed, "unauthorized_seal", seal["issuer"])
+  defp sealer(seal_ref, seal, body, ctx) do
+    profile_ref = if is_binary(seal["profileRef"]), do: seal["profileRef"], else: nil
+    sealed_stream = if is_binary(body["stream"]), do: body["stream"], else: nil
+    seal_issuer = if is_binary(seal["issuer"]), do: seal["issuer"], else: nil
+
+    with true <- is_binary(profile_ref),
+         {:ok, bytes} <- Map.fetch(ctx.blobs, profile_ref),
+         {:ok, profile} <- Canonical.decode_json(bytes),
+         true <- Canonical.encode(profile) == bytes do
+      bindings =
+        case profile do
+          %{"authority" => %{"bindings" => bs}} when is_list(bs) -> bs
+          _ -> []
+        end
+
+      authorized? =
+        sealed_stream != nil and seal_issuer != nil and
+          Enum.any?(bindings, fn b ->
+            is_map(b) and is_binary(b["streamPrefix"]) and
+              String.starts_with?(sealed_stream, b["streamPrefix"]) and
+              is_list(b["sealerKeys"]) and seal_issuer in b["sealerKeys"]
+          end)
+
+      if authorized?,
+        do: finding(3, seal_ref, :sealer, :ok, "ok", seal_issuer),
+        else: finding(3, seal_ref, :sealer, :failed, "unauthorized_seal", seal_issuer)
     else
-      _ -> finding(3, seal_ref, :sealer, :incomplete, "profile_not_available", seal["profileRef"])
+      _ -> finding(3, seal_ref, :sealer, :incomplete, "profile_not_available", profile_ref)
     end
   end
 
   defp complete(seal_ref, body, ctx) do
-    with {:ok, bytes} <- Map.fetch(ctx.blobs, body["manifestRef"]),
-         {:ok, manifest} <- Canonical.decode_json(bytes),
-         :ok <- Schema.validate(Definitions.manifest_schema(), manifest),
-         records = Enum.map(manifest["events"], &Map.get(ctx.records, &1)),
-         false <- Enum.any?(records, &is_nil/1) do
-      case prior_last(body, records) do
-        :unknown ->
-          [finding(3, seal_ref, :epoch, :incomplete, "record_before_range_not_carried")]
+    manifest_ref = if is_binary(body["manifestRef"]), do: body["manifestRef"], else: nil
 
-        prior ->
-          case Epoch.check_complete(body, manifest, records, prior) do
+    with true <- is_binary(manifest_ref),
+         {:ok, bytes} <- Map.fetch(ctx.blobs, manifest_ref) do
+      with {:ok, manifest} when is_map(manifest) <- Canonical.decode_json(bytes),
+           true <- Canonical.encode(manifest) == bytes,
+           :ok <- Schema.validate(Definitions.manifest_schema(), manifest, ctx.suite) do
+        records = Enum.map(manifest["events"], &Map.get(ctx.records, &1))
+
+        if Enum.any?(records, &is_nil/1) do
+          [finding(3, seal_ref, :epoch, :incomplete, "not_every_covered_record_is_carried")]
+        else
+          prior = prior_last(body, records)
+
+          case Epoch.check_complete(body, manifest, records, prior, ctx.suite) do
             :ok ->
               [
                 finding(
@@ -1003,41 +1681,47 @@ defmodule Recurse.Provenance.Export do
             {:error, reason} ->
               [finding(3, seal_ref, :epoch, :failed, "epoch_" <> Atom.to_string(reason))]
           end
+        end
+      else
+        _ ->
+          [finding(3, seal_ref, :epoch, :failed, "unreadable_manifest", manifest_ref)]
       end
     else
-      true ->
-        [finding(3, seal_ref, :epoch, :incomplete, "not_every_covered_record_is_carried")]
-
-      :error ->
-        [finding(3, seal_ref, :epoch, :incomplete, "manifest_not_carried", body["manifestRef"])]
-
       _ ->
-        [finding(3, seal_ref, :epoch, :failed, "unreadable_manifest", body["manifestRef"])]
+        [finding(3, seal_ref, :epoch, :incomplete, "manifest_not_carried", manifest_ref)]
     end
   end
 
-  # The record before a seal's range: nil at the start of a stream;
-  # otherwise the first covered record's own `previous`, which the chain
-  # check then holds the rest to.
   defp prior_last(%{"firstSeq" => 1}, _records), do: nil
-  defp prior_last(_body, [%{evidence: %{"previous" => previous}} | _]), do: previous
-  defp prior_last(_body, _records), do: :unknown
+  defp prior_last(_body, [%{evidence: ev} | _]), do: Map.get(ev, "previous")
+  defp prior_last(_body, _records), do: nil
 
-  # A membership proof for one named record under one carried seal.
   defp layer3_proof(
          %{"record" => record, "seal" => seal_ref, "index" => index, "siblings" => siblings},
          ctx
        ) do
     with {:ok, %{evidence: seal}} <- Map.fetch(ctx.records, seal_ref),
          {:ok, %{evidence: evidence}} <- Map.fetch(ctx.records, record) do
-      body = seal["body"]
-      size = body["lastSeq"] - body["firstSeq"] + 1
+      body = if is_map(seal["body"]), do: seal["body"], else: %{}
+      first_seq = body["firstSeq"]
+      last_seq = body["lastSeq"]
+      sealed_stream = body["stream"]
+      seal_root = body["root"]
 
       cond do
-        evidence["stream"] != body["stream"] or evidence["seq"] != body["firstSeq"] + index ->
+        not is_binary(sealed_stream) or evidence["stream"] != sealed_stream or
+          not is_integer(first_seq) or evidence["seq"] != first_seq + index ->
           [finding(3, record, :membership, :failed, "position_does_not_match_seal", seal_ref)]
 
-        Epoch.verify_proof(record, index, size, siblings, body["root"]) ->
+        is_integer(last_seq) and
+            Epoch.verify_proof(
+              record,
+              index,
+              last_seq - first_seq + 1,
+              siblings,
+              seal_root,
+              ctx.suite
+            ) ->
           [finding(3, record, :membership, :ok, "ok", seal_ref)]
 
         true ->
@@ -1046,6 +1730,24 @@ defmodule Recurse.Provenance.Export do
     else
       :error ->
         [finding(3, record, :membership, :incomplete, "seal_or_record_not_carried", seal_ref)]
+    end
+  end
+
+  defp layer3_cross_suite_citations(opened_list, body_results) do
+    for rec <- opened_list,
+        Evidence.kind_path(rec.evidence) == @checkpoint_path,
+        Map.get(body_results, rec.ref) == :ok,
+        is_map(rec.evidence["body"]),
+        citations when is_list(citations) <- [rec.evidence["body"]["crossSuiteCitations"]],
+        %{"chain" => chain, "root" => root} when is_binary(chain) and is_binary(root) <- citations do
+      finding(
+        3,
+        rec.ref,
+        :cross_suite_citation,
+        :incomplete,
+        "cross_suite_membership_unchecked",
+        "chain:" <> chain <> "/" <> root
+      )
     end
   end
 

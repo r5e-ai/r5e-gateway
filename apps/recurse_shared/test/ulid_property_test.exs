@@ -51,6 +51,27 @@ defmodule Recurse.Shared.UlidPropertyTest do
                "concurrent ULIDs collided — had #{length(ulids) - length(Enum.uniq(ulids))} duplicates"
       end
     end
+
+    test "16 concurrent tasks x 2,000 ULIDs are strictly unique and monotonically increasing per task" do
+      per_task = 2_000
+
+      results =
+        1..16
+        |> Task.async_stream(
+          fn _ ->
+            ulids = for _ <- 1..per_task, do: Ulid.generate()
+            assert ulids == Enum.sort(ulids)
+            assert length(Enum.uniq(ulids)) == per_task
+            ulids
+          end,
+          max_concurrency: 16,
+          timeout: 15_000
+        )
+        |> Enum.flat_map(fn {:ok, ulids} -> ulids end)
+
+      assert length(results) == 16 * per_task
+      assert length(Enum.uniq(results)) == 16 * per_task
+    end
   end
 
   describe "parse/1" do

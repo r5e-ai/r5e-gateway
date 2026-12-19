@@ -1,0 +1,15 @@
+{
+  "description": "Parentless Endorsement L0 with ES384 root as Signer 1 co-signed by ML-DSA-87 root meeting threshold 2.",
+  "minStartSeq": null,
+  "name": "valid-quorum-l0-endorsement-es384-ml-dsa-87",
+  "trustedChain": "evidence:sha384:1ec63cf64b2c621dab8fe80c0e43fb58e3e7d5dae8f5a97c0763aeb2a2aff56522b66d0f8c926e5fb22bbb660113b246",
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:c4b8150eeed9df15226d3bef81569fbee5abdf8dc924ff4009f54fafff932596509fd08a1e467b01ed1d5b642d1acff5",
+    "bytes:sha384:f10f7088627338c69849ad8f27dec9f59ad39287bf3212d08bbbb69f54d307f53d3b5b5627ac9ef5154c2b545fdb2d19"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

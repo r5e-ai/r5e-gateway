@@ -1157,7 +1157,7 @@ defmodule Recurse.Providers.Impls.PostgresMerkleLedger do
 
   defp decode_cursor(cursor) when is_binary(cursor) do
     with {:ok, raw} <- Base.url_decode64(cursor, padding: false),
-         {:ok, decoded} <- Jason.decode(raw),
+         {:ok, decoded} <- JSON.decode(raw),
          %{"ts" => ts_iso, "run_id" => run_id}
          when is_binary(ts_iso) and is_binary(run_id) <- decoded,
          {:ok, ts, _offset} <- DateTime.from_iso8601(ts_iso) do
@@ -1193,7 +1193,7 @@ defmodule Recurse.Providers.Impls.PostgresMerkleLedger do
 
   defp encode_cursor(%Attestation{timestamp: ts, run_id: run_id}) do
     json =
-      Jason.encode!(%{
+      JSON.encode!(%{
         "ts" => DateTime.to_iso8601(ts),
         "run_id" => run_id
       })

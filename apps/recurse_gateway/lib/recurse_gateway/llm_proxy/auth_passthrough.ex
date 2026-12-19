@@ -127,10 +127,10 @@ defmodule Recurse.Gateway.LlmProxy.AuthPassthrough do
     # chatgpt.com, api.openai.com) all use real CA certs. Test-only:
     # `:llm_proxy_outbound_tls_opts` overrides for self-signed mock
     # upstreams. Default is :verify_peer with the OTP-supplied cacerts.
-    Application.get_env(:recurse_gateway, :llm_proxy_outbound_tls_opts, [
+    Application.get_env(:recurse_gateway, :llm_proxy_outbound_tls_opts,
       verify: :verify_peer,
-      cacerts: :public_key.cacerts_get()
-    ])
+      cacerts: Recurse.Shared.TlsCacerts.get()
+    )
   rescue
     _ -> [verify: :verify_peer]
   end
@@ -260,7 +260,8 @@ defmodule Recurse.Gateway.LlmProxy.AuthPassthrough do
         "error" => %{
           "code" => "ERR_UPSTREAM_UNAVAILABLE",
           "kind" => error_kind,
-          "message" => "Upstream unavailable; recurse-gateway could not complete the proxied request."
+          "message" =>
+            "Upstream unavailable; recurse-gateway could not complete the proxied request."
         }
       })
 

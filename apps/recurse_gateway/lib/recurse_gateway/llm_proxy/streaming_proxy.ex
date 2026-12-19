@@ -82,16 +82,17 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
 
   alias Recurse.Gateway.LlmProxy.AttestationEmitter
   alias Recurse.Gateway.LlmProxy.BodyHasher
-  alias Recurse.Gateway.LlmProxy.PayloadCapture
   alias Recurse.Gateway.LlmProxy.BypassDnsResolver
   alias Recurse.Gateway.LlmProxy.CedarToolUseGate
   alias Recurse.Gateway.LlmProxy.DenialInjector
   alias Recurse.Gateway.LlmProxy.HeaderFilter
   alias Recurse.Gateway.LlmProxy.ParserDrift
+  alias Recurse.Gateway.LlmProxy.PayloadCapture
   alias Recurse.Gateway.LlmProxy.PrincipalExtractor
   alias Recurse.Gateway.LlmProxy.RequestKind
   alias Recurse.Gateway.LlmProxy.ZdrRoutes
   alias Recurse.Providers.Schemas.LlmProviderConfig
+  alias Recurse.Shared.CedarArgsProjection
 
   require Logger
 
@@ -271,7 +272,10 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
         credential: credential_fingerprint(conn.req_headers),
         # Fallback for `model` when the parser produced no summary (bypass
         # above, or no Cedar bundle so gate_context_base is empty).
-        request_model: request_params["model"]
+        request_model: request_params["model"],
+        # Inbound TLS connection info (OTP 29 selected_group/protocol/cipher),
+        # nil on plain TCP.
+        tls_info: Recurse.Gateway.Tls.ConnectionInfo.from_conn(conn)
       }
 
       start_loop(state)
@@ -375,7 +379,7 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
       await_window_update(conn, ref, body, early)
     else
       size = min(window, byte_size(body))
-      <<chunk::binary-size(size), rest::binary>> = body
+      <<chunk::binary-size(^size), rest::binary>> = body
 
       case Mint.HTTP.stream_request_body(conn, ref, chunk) do
         {:ok, conn} -> send_windowed(conn, ref, rest, early)
@@ -721,7 +725,7 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
   # apply_verdict on the parser to drain held bytes; dispatch them; then
   # if denied (or undecidable), inject synthetic denial frames.
   defp process_cedar_eval(intent, acc, state) do
-    decision = evaluate_intent(state, intent)
+    {decision, gate_meta} = evaluate_intent(state, intent)
 
     case decision do
       {:error, reason} ->
@@ -738,13 +742,24 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
         # receipt row says why) and the call carries the error via
         # `gate_error_kind` → `error_kind = policy_evaluation_failure`.
         payload = gate_error_payload(reason)
+
+        error_meta =
+          Map.merge(gate_meta, %{
+            evaluation_source: :error,
+            args_inlined: false,
+            cache_hit: false,
+            cedar_decision: nil,
+            effective_disposition: :error,
+            errored_forbid_policies: []
+          })
+
         acc = suppress_and_inject(intent, payload, acc, state)
 
         {:cont,
          %{
            acc
            | gate_error_kind: acc.gate_error_kind || reason,
-             intent_decisions: acc.intent_decisions ++ [{intent, {:deny, payload}}]
+             intent_decisions: acc.intent_decisions ++ [{intent, {:deny, payload}, error_meta}]
          }}
 
       {:allow} ->
@@ -758,7 +773,7 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
            acc
            | plug_conn: plug_conn,
              parser_state: parser_state,
-             intent_decisions: acc.intent_decisions ++ [{intent, {:allow}}]
+             intent_decisions: acc.intent_decisions ++ [{intent, {:allow}, gate_meta}]
          }}
 
       {:deny, deny_payload} ->
@@ -770,7 +785,11 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
         acc = suppress_and_inject(intent, deny_payload, acc, state)
 
         {:cont,
-         %{acc | intent_decisions: acc.intent_decisions ++ [{intent, {:deny, deny_payload}}]}}
+         %{
+           acc
+           | intent_decisions:
+               acc.intent_decisions ++ [{intent, {:deny, deny_payload}, gate_meta}]
+         }}
     end
   end
 
@@ -842,11 +861,62 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
 
   # Single-intent Cedar evaluation. Honors the `:no_bundle` synthetic-
   # allow path so the proxy works in the no-policy deployment case.
-  defp evaluate_intent(%{cedar_bundle: :no_bundle}, _intent), do: {:allow}
+  defp evaluate_intent(%{cedar_bundle: :no_bundle}, intent) do
+    {{:allow},
+     %{
+       evaluation_source: nil,
+       args_inlined: false,
+       args_readable: intent.tool_args_readable == true,
+       cache_hit: false,
+       cedar_decision: nil,
+       effective_disposition: :allow,
+       errored_forbid_policies: [],
+       args_uncomparable_paths: [],
+       args_null_paths: [],
+       cached_from_decision_ref: nil
+     }}
+  end
 
   defp evaluate_intent(state, intent) do
     ctx = CedarToolUseGate.gate_context_for_intent(state.gate_context_base, intent)
-    gate_module().evaluate(intent, ctx)
+    mod = gate_module()
+
+    if Code.ensure_loaded?(mod) and function_exported?(mod, :evaluate_with_meta, 2) do
+      mod.evaluate_with_meta(intent, ctx)
+    else
+      decision = mod.evaluate(intent, ctx)
+      {decision, fallback_gate_meta(intent, decision)}
+    end
+  end
+
+  defp fallback_gate_meta(intent, {:error, _}) do
+    %{
+      evaluation_source: :error,
+      args_inlined: false,
+      args_readable: intent.tool_args_readable == true,
+      cache_hit: false,
+      cedar_decision: nil,
+      effective_disposition: :error,
+      errored_forbid_policies: [],
+      args_uncomparable_paths: [],
+      args_null_paths: [],
+      cached_from_decision_ref: nil
+    }
+  end
+
+  defp fallback_gate_meta(intent, decision) do
+    %{
+      evaluation_source: :cedar,
+      args_inlined: false,
+      args_readable: intent.tool_args_readable == true,
+      cache_hit: false,
+      cedar_decision: if(decision == {:allow}, do: :allow, else: :deny),
+      effective_disposition: if(decision == {:allow}, do: :allow, else: :deny),
+      errored_forbid_policies: [],
+      args_uncomparable_paths: [],
+      args_null_paths: [],
+      cached_from_decision_ref: nil
+    }
   end
 
   # Test seam only (`:llm_proxy_cedar_gate_module`): lets a test stand in
@@ -1149,6 +1219,12 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
       # The policy snapshot the gate actually evaluated for this call
       # (`:no_bundle` when none was loaded), for the evidence record.
       policy_bundle: state.cedar_bundle,
+      args_inline_threshold_bytes:
+        Map.get(
+          base,
+          :args_inline_threshold_bytes,
+          CedarToolUseGate.default_args_inline_threshold_bytes()
+        ),
       upstream_status_code: state.upstream_status || 0,
       error_kind: error_kind_for(state),
       intents: state.intents_seen,
@@ -1167,7 +1243,10 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
       # out unparsed) for the emitter to record as `parse.status`.
       parser: AttestationEmitter.parser_identity(state.parser_module, summary, cfg.api_format),
       parse: AttestationEmitter.parse_completeness(summary),
-      parser_failed?: state.parser_failed?
+      parser_failed?: state.parser_failed?,
+      tls_selected_group: get_in(state, [:tls_info, :selected_group]),
+      tls_protocol: get_in(state, [:tls_info, :protocol]),
+      tls_cipher_suite: get_in(state, [:tls_info, :cipher_suite])
     }
   end
 
@@ -1184,7 +1263,7 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
   defp credential_fingerprint(headers) do
     Enum.find_value(headers, fn {name, value} ->
       if String.downcase(name) in ["authorization", "x-api-key"] and value != "",
-        do: :crypto.hash(:sha256, value)
+        do: :crypto.hash(:sha384, value)
     end)
   end
 
@@ -1327,7 +1406,7 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
   defp tls_opts(:https) do
     Application.get_env(:recurse_gateway, :llm_proxy_outbound_tls_opts,
       verify: :verify_peer,
-      cacerts: :public_key.cacerts_get()
+      cacerts: Recurse.Shared.TlsCacerts.get()
     )
   rescue
     _ -> [verify: :verify_peer]
@@ -1401,11 +1480,22 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
     threshold =
       Recurse.Gateway.LlmProxy.CedarToolUseGate.resolve_args_inline_threshold(cfg.metadata)
 
+    deny_on_any_error =
+      Recurse.Gateway.LlmProxy.CedarToolUseGate.resolve_deny_on_any_policy_error(cfg.metadata)
+
     zdr_ctx =
       case ZdrRoutes.cedar_context_for_config(cfg) do
         {:ok, ctx} -> ctx
         {:error, _reason, _details} -> %{upstream_route_id: "", upstream_zdr_pinned: false}
       end
+
+    request_params = parse_request_params(body)
+
+    tool_schemas =
+      Map.merge(
+        extract_config_tool_schemas(cfg.metadata),
+        CedarArgsProjection.extract_tool_schemas(request_params)
+      )
 
     base = %{
       # Sub-3.7-followon — real principal from JWT (or :anonymous
@@ -1417,11 +1507,11 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
         chatgpt_account_id: principal.chatgpt_account_id,
         claims: principal.claims
       },
-      model: extract_model_from_body(body) || "unknown",
+      model: extract_model_from_params(request_params) || "unknown",
       tenant: tenant_id,
       session_id: tenant_id <> ":" <> Recurse.Shared.Ulid.generate(),
-      prompt_hash: :crypto.hash(:sha256, body || ""),
-      response_so_far_hash: <<0::256>>,
+      prompt_hash: :crypto.hash(:sha384, body || ""),
+      response_so_far_hash: <<0::384>>,
       cedar_bundle_hash: bundle.canonical_hash,
       upstream_domain: cfg.upstream_host,
       upstream_route_id: zdr_ctx.upstream_route_id,
@@ -1430,18 +1520,33 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
       started_at: DateTime.utc_now(),
       bundle: bundle,
       args_inline_threshold_bytes: threshold,
+      deny_on_any_policy_error: deny_on_any_error,
+      tool_schemas: tool_schemas,
       parallel_tool_call_index: nil
     }
 
     # FR-011 closure — populate estimated completion tokens from the
     # request body's max_tokens param (when present) + body byte size.
-    request_params = parse_request_params(body)
-
     Recurse.Gateway.LlmProxy.CedarToolUseGate.populate_estimated_tokens(base, %{
       prompt_byte_size: byte_size(body || ""),
       request_params: request_params
     })
   end
+
+  defp extract_config_tool_schemas(metadata) when is_map(metadata) do
+    from_map =
+      case Map.get(metadata, "tool_schemas") do
+        %{} = schemas ->
+          Map.filter(schemas, fn {k, v} -> is_binary(k) and is_map(v) end)
+
+        _ ->
+          %{}
+      end
+
+    Map.merge(from_map, CedarArgsProjection.extract_tool_schemas(metadata))
+  end
+
+  defp extract_config_tool_schemas(_), do: %{}
 
   defp parse_request_params(nil), do: %{}
   defp parse_request_params(""), do: %{}
@@ -1453,12 +1558,8 @@ defmodule Recurse.Gateway.LlmProxy.StreamingProxy do
     end
   end
 
-  defp extract_model_from_body(body) do
-    case parse_request_params(body) do
-      %{"model" => model} when is_binary(model) -> model
-      _ -> nil
-    end
-  end
+  defp extract_model_from_params(%{"model" => model}) when is_binary(model), do: model
+  defp extract_model_from_params(_), do: nil
 
   defp send_503(plug_conn, error_kind) do
     body =

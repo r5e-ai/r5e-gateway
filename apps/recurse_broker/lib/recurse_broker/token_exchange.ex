@@ -295,7 +295,7 @@ defmodule RecurseBroker.TokenExchange do
 
   defp respond_ok(conn, compact_jws, ttl_seconds) do
     body =
-      Jason.encode!(%{
+      JSON.encode!(%{
         "access_token" => compact_jws,
         "issued_token_type" => @requested_token_type_jwt,
         "token_type" => "Bearer",
@@ -309,7 +309,7 @@ defmodule RecurseBroker.TokenExchange do
 
   defp respond_error(conn, {status, code, description}) do
     body =
-      Jason.encode!(%{
+      JSON.encode!(%{
         "error" => code,
         "error_description" => description
       })

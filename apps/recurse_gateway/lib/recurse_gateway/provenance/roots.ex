@@ -85,7 +85,7 @@ defmodule Recurse.Gateway.Provenance.Roots do
   @spec carried(Path.t()) :: Publication.set()
   def carried(dir) do
     with {:ok, text} <- File.read(file(dir)),
-         {:ok, %{} = set} <- Jason.decode(text) do
+         {:ok, %{} = set} <- JSON.decode(text) do
       Publication.readable(set)
     else
       _ -> %{"records" => [], "keys" => [], "blobs" => []}

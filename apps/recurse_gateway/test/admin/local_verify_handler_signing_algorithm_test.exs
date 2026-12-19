@@ -251,8 +251,8 @@ defmodule Recurse.Gateway.Admin.LocalVerifyHandlerSigningAlgorithmTest do
       StubStorage.preload(
         payload_uri,
         Recurse.Shared.Jcs.encode(%{
-          "request" => Jason.decode!(request_bytes),
-          "response" => Jason.decode!(response_bytes)
+          "request" => JSON.decode!(request_bytes),
+          "response" => JSON.decode!(response_bytes)
         })
       )
 

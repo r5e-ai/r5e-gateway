@@ -409,17 +409,11 @@ if config_env() == :prod do
   # encryption`. Need explicit `:ssl, true` on the Repo config to make
   # Postgrex negotiate TLS during the startup handshake.
   #
-  # `verify: :verify_none` skips CA chain validation. RDS uses Amazon root
-  # CAs; we'd need to bundle the cert chain into the release (or
-  # `:public_key.cacerts_load/0` from system trust) to flip this to
-  # `:verify_peer`. Tracked as a separate hardening pass; for now we accept
-  # transport encryption without server-identity pinning, which still beats
-  # the current "fail with no encryption" state.
-  #
-  # Hardening followup: bundle the AWS RDS root cert chain (rds-ca-rsa2048-g1)
-  # at `priv/certs/rds-ca-bundle.pem` and switch to:
-  #   ssl_opts: [verify: :verify_peer, cacertfile: "/app/lib/recurse_providers-*/priv/certs/rds-ca-bundle.pem"]
-  # See https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.SSL.html.
+  # Peer certificate verification defaults to `:verify_peer` against the OS
+  # trust store (`:public_key.cacerts_get/0`) with HTTPS wildcard hostname
+  # matching, or a custom CA file via `DATABASE_SSL_CACERTFILE` (alias
+  # `R5E_DATABASE_SSL_CACERTFILE`). Self-signed dev databases can explicitly
+  # opt out via `DATABASE_SSL_VERIFY=none` (alias `R5E_DATABASE_SSL_VERIFY=none`).
   #
   # `R5E_DATABASE_SSL=false` turns TLS off for a Postgres that does not
   # speak it — the Compose quickstart's `postgres:16-alpine` on the
@@ -427,6 +421,7 @@ if config_env() == :prod do
   # Strict: only the literals true/false; anything else raises rather
   # than failing open to no-TLS (spec 012 S1 review).
   database_ssl? = Recurse.Gateway.Config.EnvFlags.strict_bool!("R5E_DATABASE_SSL", true)
+  database_ssl_opts = Recurse.Gateway.Config.EnvFlags.database_ssl_opts!(database_ssl?)
 
   # Release log level (spec 012 S2 review). Elixir's Logger defaults to
   # :debug, and at :debug Ecto logs every INSERT with its parameters —
@@ -455,7 +450,7 @@ if config_env() == :prod do
     url: resolved_database_url,
     pool_size: String.to_integer(System.get_env("POSTGRES_POOL_SIZE", "10")),
     ssl: database_ssl?,
-    ssl_opts: if(database_ssl?, do: [verify: :verify_none], else: []),
+    ssl_opts: database_ssl_opts,
     # Some hosts publish their Postgres on an IPv6-only private network.
     # `ECTO_IPV6=true` has the database connection resolve and dial IPv6.
     socket_options: if(env_bool.("ECTO_IPV6", false), do: [:inet6], else: []),
@@ -845,4 +840,99 @@ if env_bool.("R5E_EVIDENCE_PUBLIC_CHAIN_INCLUDE_CONTENT", false) and
   raise ArgumentError,
         "R5E_EVIDENCE_PUBLIC_CHAIN_INCLUDE_CONTENT=true cannot be enabled alongside " <>
           "R5E_PERSONAL_ENABLED=true or R5E_CUSTODY_REQUIRE_RELEASE_GRANT=true"
+end
+
+# ---------------------------------------------------------------------------
+# Gateway-terminated post-quantum TLS 1.3 + PROXY Protocol v2 (OTP 29).
+#
+# Disabled by default in dev/test when `R5E_TLS_CERTFILE` / `R5E_TLS_KEYFILE`
+# are unset. When certs are provided (or `R5E_TLS_ENABLED=true`), terminates
+# TLS 1.3 directly in Bandit preferring `SecP384r1MLKEM1024`,
+# `X25519MLKEM768`, `SecP384r1`, `X25519` and `TLS_AES_256_GCM_SHA384`.
+# Set `R5E_PROXY_PROTOCOL_V2=true` and `R5E_PROXY_PROTOCOL_V2_TRUSTED_PEERS`
+# (comma-separated IP/CIDR allowlist) when fronted by a TCP-passthrough load
+# balancer (e.g. NLB / HAProxy `send-proxy-v2`). The LLM proxy port keeps
+# PROXY Protocol v2 strictly opt-in via `R5E_LLM_PROXY_PROXY_PROTOCOL_V2=true`.
+# ---------------------------------------------------------------------------
+tls_certfile = env.("R5E_TLS_CERTFILE")
+tls_keyfile = env.("R5E_TLS_KEYFILE")
+tls_cacertfile = env.("R5E_TLS_CACERTFILE")
+tls_certs_present? = is_binary(tls_certfile) and is_binary(tls_keyfile)
+tls_enabled? = env_bool.("R5E_TLS_ENABLED", tls_certs_present?)
+proxy_v2? = env_bool.("R5E_PROXY_PROTOCOL_V2", false)
+proxy_v2_timeout_ms = env_int.("R5E_PROXY_PROTOCOL_V2_TIMEOUT_MS", "5000")
+proxy_v2_trusted_peers = env.("R5E_PROXY_PROTOCOL_V2_TRUSTED_PEERS")
+
+if tls_enabled? and not tls_certs_present? do
+  raise ArgumentError,
+        "R5E_TLS_ENABLED=true requires both R5E_TLS_CERTFILE and R5E_TLS_KEYFILE"
+end
+
+if tls_enabled? do
+  if proxy_v2? and
+       (is_nil(proxy_v2_trusted_peers) or
+          proxy_v2_trusted_peers
+          |> String.split(",", trim: true)
+          |> Enum.map(&String.trim/1)
+          |> Enum.reject(&(&1 == "")) == []) do
+    raise ArgumentError,
+          "R5E_PROXY_PROTOCOL_V2=true requires R5E_PROXY_PROTOCOL_V2_TRUSTED_PEERS to be set to a non-empty comma-separated IP/CIDR allowlist"
+  end
+
+  http_tls_opts =
+    [
+      certfile: tls_certfile,
+      keyfile: tls_keyfile,
+      cacertfile: tls_cacertfile,
+      supported_groups: env.("R5E_TLS_SUPPORTED_GROUPS"),
+      min_version: env.("R5E_TLS_MIN_VERSION") || "tlsv1.3",
+      proxy_protocol_v2?: proxy_v2?
+    ] ++
+      if proxy_v2? do
+        [
+          proxy_protocol_v2_timeout: proxy_v2_timeout_ms,
+          proxy_protocol_v2_trusted_peers: proxy_v2_trusted_peers
+        ]
+      else
+        []
+      end
+
+  config :recurse_gateway,
+    http_scheme: :https,
+    http_tls: http_tls_opts
+end
+
+if llm_proxy_enabled? do
+  llm_proxy_v2? = env_bool.("R5E_LLM_PROXY_PROXY_PROTOCOL_V2", false)
+
+  llm_proxy_v2_trusted_peers =
+    env.("R5E_LLM_PROXY_PROXY_PROTOCOL_V2_TRUSTED_PEERS") || proxy_v2_trusted_peers
+
+  if llm_proxy_v2? and
+       (is_nil(llm_proxy_v2_trusted_peers) or
+          llm_proxy_v2_trusted_peers
+          |> String.split(",", trim: true)
+          |> Enum.map(&String.trim/1)
+          |> Enum.reject(&(&1 == "")) == []) do
+    raise ArgumentError,
+          "R5E_LLM_PROXY_PROXY_PROTOCOL_V2=true requires R5E_LLM_PROXY_PROXY_PROTOCOL_V2_TRUSTED_PEERS (or R5E_PROXY_PROTOCOL_V2_TRUSTED_PEERS) to be set to a non-empty comma-separated IP/CIDR allowlist"
+  end
+
+  llm_proxy_tls_opts =
+    [
+      supported_groups: env.("R5E_TLS_SUPPORTED_GROUPS"),
+      min_version: env.("R5E_TLS_MIN_VERSION") || "tlsv1.3",
+      proxy_protocol_v2?: llm_proxy_v2?
+    ] ++
+      if llm_proxy_v2? do
+        [
+          proxy_protocol_v2_timeout: proxy_v2_timeout_ms,
+          proxy_protocol_v2_trusted_peers: llm_proxy_v2_trusted_peers
+        ]
+      else
+        []
+      end
+
+  config :recurse_gateway,
+    llm_proxy_tls: llm_proxy_tls_opts
 end

@@ -81,8 +81,11 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
       )
     ]
 
-    root = Key.generate("ed25519")
-    gateway = Key.generate("ed25519")
+    root = Key.generate("ml-dsa-87")
+    gateway = Key.generate("ml-dsa-87")
+    publisher = Key.generate("ml-dsa-87")
+    {:ok, published} = Publication.issue(publisher, name: "test-steward")
+    deployment = "enrol-#{System.unique_integer([:positive])}"
     endorsed = root_endorsement(root, gateway, Map.get(ctx, :grant, %{}))
 
     stale =
@@ -96,23 +99,24 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
         -80_000
       )
 
+    {start_records, start_keys, start_blobs, dep_ref} = start_chain(root, deployment, published)
+
     chain =
       Map.get(ctx, :chain) ||
         %{
           # Last year's endorsement is still in the file, ahead of the live one.
           "records" =>
-            for(r <- [stale, endorsed], do: %{"ref" => r.ref, "envelope" => r.envelope}),
-          "keys" => [wire(root)]
+            start_records ++
+              for(r <- [stale, endorsed], do: %{"ref" => r.ref, "envelope" => r.envelope}),
+          "keys" => start_keys ++ [wire(root)],
+          "blobs" => start_blobs
         }
-
-    publisher = Key.generate("ed25519")
-    {:ok, published} = Publication.issue(publisher, name: "test-steward")
 
     start_supervised!(
       {Runtime,
        [
          publications: if(Map.get(ctx, :published, false), do: [published], else: []),
-         deployment: "enrol-#{System.unique_integer([:positive])}",
+         deployment: deployment,
          signer: gateway,
          store: {PostgresEvidenceStore, Repo},
          dir: tmp_dir,
@@ -127,7 +131,97 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
       Enum.each(restore, & &1.())
     end)
 
-    %{root: root, gateway: gateway, endorsed: endorsed, publisher: publisher}
+    %{root: root, gateway: gateway, endorsed: endorsed, publisher: publisher, chain_ref: dep_ref}
+  end
+
+  defp start_chain(root, deployment, published) do
+    bootstrap = Key.generate("ml-dsa-87")
+    [%{"ref" => pub_ref, "envelope" => pub_env} | _] = published["records"]
+    {:ok, %{evidence: pub_ev}} = Envelope.open(pub_env)
+    stream = "urn:r5e:stream:#{deployment}:start"
+
+    {:ok, b_profile} =
+      Recurse.Provenance.Profile.new(
+        bindings: [
+          %{
+            stream_prefix: stream,
+            actor_prefixes: ["urn:r5e:node:"],
+            issuer_keys: [bootstrap.key_id],
+            sealer_keys: []
+          }
+        ],
+        failure_domain: "test",
+        deployment_policy_ref: Ref.bytes("bootstrap"),
+        policy_required_kinds: []
+      )
+
+    b_bytes = Recurse.Provenance.Profile.encode(b_profile)
+    t0 = DateTime.add(DateTime.utc_now(), -100_000, :second)
+
+    {:ok, cs} =
+      Evidence.new(
+        kind_path: @base <> "/ChainStarted",
+        schema_ref: elem(Definitions.fetch(@base <> "/ChainStarted"), 1).ref,
+        profile_ref: Recurse.Provenance.Profile.ref(b_profile),
+        issuer: bootstrap.key_id,
+        actor: "urn:r5e:node:" <> deployment,
+        stream: stream,
+        seq: 1,
+        previous: nil,
+        captured_at: t0,
+        body: %{
+          "suite" => Recurse.Provenance.Suite.cnsa2_v1().name,
+          "deployment" => deployment,
+          "bootstrap" => bootstrap.key_id,
+          "bootstrapKey" => %{
+            "algorithm" => bootstrap.algorithm,
+            "bytes" => Base.encode64(bootstrap.public_key)
+          },
+          "publication" => pub_ref,
+          "publisher" => pub_ev["issuer"],
+          "definitions" => pub_ev["body"]["definitions"]
+        }
+      )
+      |> Envelope.sign(bootstrap)
+
+    {:ok, dep} =
+      Evidence.new(
+        kind_path: @base <> "/Deployment",
+        schema_ref: elem(Definitions.fetch(@base <> "/Deployment"), 1).ref,
+        profile_ref: Recurse.Provenance.Profile.ref(b_profile),
+        issuer: bootstrap.key_id,
+        actor: "urn:r5e:node:" <> deployment,
+        stream: stream,
+        seq: 2,
+        previous: cs.ref,
+        captured_at: DateTime.add(t0, 1, :second),
+        body: %{
+          "accepts" => cs.ref,
+          "bootstrap" => bootstrap.key_id,
+          "claimedBy" => root.key_id,
+          "roots" => [
+            %{
+              "key" => root.key_id,
+              "publicKey" => %{
+                "algorithm" => root.algorithm,
+                "bytes" => Base.encode64(root.public_key)
+              }
+            }
+          ],
+          "threshold" => 1
+        }
+      )
+      |> Envelope.sign([bootstrap, root])
+
+    {
+      [
+        %{"ref" => cs.ref, "envelope" => cs.envelope},
+        %{"ref" => dep.ref, "envelope" => dep.envelope}
+      ],
+      [wire(bootstrap)],
+      [%{"ref" => Ref.bytes(b_bytes), "base64" => Base.encode64(b_bytes)}],
+      dep.ref
+    }
   end
 
   defp root_endorsement(root, gateway, overrides, issued \\ -3600) do
@@ -244,8 +338,8 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
   end
 
   test "a helper is given a badge that traces to the root, cut down to what the gateway may grant",
-       %{root: root, endorsed: endorsed} do
-    helper = Key.generate("ed25519")
+       %{root: root, endorsed: endorsed, chain_ref: chain_ref} do
+    helper = Key.generate("ml-dsa-87")
 
     assert {200, %{"payloadType" => type, "payload" => payload, "ticket" => ticket}} =
              post(&ApiHandler.badge_prepare/1, ask(helper))
@@ -320,7 +414,9 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
       Export.build(
         records:
           Enum.map(done["authorityChain"], & &1["envelope"]) ++ [envelope, signed_call.envelope],
-        blobs: [{Recurse.Provenance.Profile.encode(profile), nil}, {"{}", nil}],
+        blobs:
+          [{Recurse.Provenance.Profile.encode(profile), nil}, {"{}", nil}] ++
+            for(%{"base64" => b64} <- done["blobs"], do: {Base.decode64!(b64), nil}),
         keys:
           [%{key_id: helper.key_id, algorithm: helper.algorithm, public_key: helper.public_key}] ++
             for(
@@ -333,16 +429,20 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
             )
       )
 
-    report = Export.verify(bundle, trusted_roots: [root.key_id])
+    report = Export.verify(bundle, trusted_chain: chain_ref, trusted_roots: [root.key_id])
     authority = for %{check: :authority} = f <- report.findings, into: %{}, do: {f.subject, f}
 
     assert %{result: :ok, about: ^badge_ref} = authority[signed_call.ref]
     assert %{result: :ok} = authority[badge_ref]
     assert [] == Enum.filter(report.findings, &(&1.result == :failed))
 
-    # A reader who trusts some other root establishes nothing.
-    other = Export.verify(bundle, trusted_roots: [helper.key_id])
-    assert Enum.any?(other.findings, &(&1.check == :authority and &1.result == :failed))
+    # A reader who pins some other root establishes nothing.
+    other = Export.verify(bundle, trusted_chain: chain_ref, trusted_roots: [helper.key_id])
+
+    assert Enum.any?(
+             other.findings,
+             &(&1.check == :start and &1.code == "pinned_root_not_in_chain")
+           )
 
     # And without the right on-behalf-of, the badge does not cover the call.
     {:ok, bare} = Envelope.sign(Map.delete(call, "onBehalfOf"), helper)
@@ -351,14 +451,14 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
       put_in(bundle, ["records", Access.at(-1)], %{"ref" => bare.ref, "envelope" => bare.envelope})
 
     assert Enum.any?(
-             Export.verify(bundle, trusted_roots: [root.key_id]).findings,
+             Export.verify(bundle, trusted_chain: chain_ref, trusted_roots: [root.key_id]).findings,
              &match?(%{check: :authority, code: "not_covered"}, &1)
            )
   end
 
   # A helper with a badge, and what it needs to sign records of its own.
   defp enrolled(overrides \\ %{}, subject \\ "dana@meridian.example") do
-    helper = Key.generate("ed25519")
+    helper = Key.generate("ml-dsa-87")
 
     {200, %{"payload" => payload, "ticket" => ticket}} =
       post(&ApiHandler.badge_prepare/1, ask(helper), "caller", subject)
@@ -457,7 +557,7 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
            )
        }
   test "a helper's own records are taken, sealed and exported with its session, and nobody else's",
-       %{root: root} do
+       %{root: root, chain_ref: chain_ref} do
     w = enrolled()
     submit = fn body -> post(&ApiHandler.submit/1, body) end
 
@@ -616,7 +716,7 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
     {:ok, [_ | _]} = Runtime.seal()
     {:ok, bundle} = Exporter.session(Runtime.info().store, session)
     exported = Carried.carry(bundle)
-    report = Export.verify(exported, trusted_roots: [root.key_id])
+    report = Export.verify(exported, trusted_chain: chain_ref, trusted_roots: [root.key_id])
 
     authority =
       for %{check: :authority} = f <- report.findings, into: %{}, do: {f.subject, f.result}
@@ -670,7 +770,10 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
     assert {422, %{"error" => "authority_ended"}} = submit.(batch(w, [third]))
 
     {:ok, bundle} = Exporter.session(Runtime.info().store, session)
-    after_revocation = Export.verify(Carried.carry(bundle), trusted_roots: [root.key_id])
+
+    after_revocation =
+      Export.verify(Carried.carry(bundle), trusted_chain: chain_ref, trusted_roots: [root.key_id])
+
     assert revocation in Enum.map(Carried.carry(bundle)["records"], & &1["ref"])
 
     assert [:ok, :ok] ==
@@ -702,8 +805,8 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
 
   @tag published: true
   test "with a publication installed, the reply and every export say whose definitions these are",
-       %{root: root, publisher: publisher} do
-    helper = Key.generate("ed25519")
+       %{root: root, publisher: publisher, chain_ref: chain_ref} do
+    helper = Key.generate("ml-dsa-87")
 
     {200, %{"payload" => payload, "ticket" => ticket}} =
       post(&ApiHandler.badge_prepare/1, ask(helper))
@@ -740,7 +843,11 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
       Publication.carry(bundle, [%{"keys" => done["keys"], "blobs" => done["blobs"]}])
 
     report =
-      Export.verify(bundle, trusted_roots: [root.key_id], trusted_publishers: [publisher.key_id])
+      Export.verify(bundle,
+        trusted_chain: chain_ref,
+        trusted_roots: [root.key_id],
+        trusted_publishers: [publisher.key_id]
+      )
 
     # All that is left unestablished is the root's own profile, which this
     # test's root never wrote down.
@@ -755,7 +862,11 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
 
     # Without the gateway's additions the same badge establishes neither.
     alone =
-      Export.verify(bare, trusted_roots: [root.key_id], trusted_publishers: [publisher.key_id])
+      Export.verify(bare,
+        trusted_chain: chain_ref,
+        trusted_roots: [root.key_id],
+        trusted_publishers: [publisher.key_id]
+      )
 
     assert Enum.any?(alone.findings, &(&1.code == "publication_not_carried"))
     assert Enum.any?(alone.findings, &(&1.check == :authority and &1.result != :ok))
@@ -766,7 +877,7 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
          "kinds" => [@tool, @base <> "/ToolResult", @base <> "/EpochSeal"]
        }
   test "a session the gateway recorded itself, exported, traces to the root and to the publisher",
-       %{root: root, publisher: publisher} do
+       %{root: root, publisher: publisher, chain_ref: chain_ref} do
     session = "urn:r5e:session:enrol:#{System.unique_integer([:positive])}"
 
     {:ok, %{ref: call}} =
@@ -791,6 +902,7 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
 
     report =
       Export.verify(exported,
+        trusted_chain: chain_ref,
         trusted_roots: [root.key_id],
         trusted_publishers: [publisher.key_id]
       )
@@ -815,12 +927,12 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
 
     # As the gateway built it, before adding what it carries, the same
     # session has no standing a reader can see.
-    bare = Export.verify(bundle, trusted_roots: [root.key_id])
+    bare = Export.verify(bundle, trusted_chain: chain_ref, trusted_roots: [root.key_id])
     assert Enum.any?(bare.findings, &(&1.check == :authority and &1.result != :ok))
   end
 
   test "a helper that did not hear the answer asks again and gets the same badge" do
-    helper = Key.generate("ed25519")
+    helper = Key.generate("ml-dsa-87")
 
     {200, %{"payload" => payload, "ticket" => ticket}} =
       post(&ApiHandler.badge_prepare/1, ask(helper))
@@ -843,7 +955,7 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
   end
 
   test "without a publication installed, the reply carries none" do
-    helper = Key.generate("ed25519")
+    helper = Key.generate("ml-dsa-87")
 
     {200, %{"payload" => payload, "ticket" => ticket}} =
       post(&ApiHandler.badge_prepare/1, ask(helper))
@@ -857,8 +969,8 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
   end
 
   test "the exchange refuses what it should", %{} do
-    helper = Key.generate("ed25519")
-    thief = Key.generate("ed25519")
+    helper = Key.generate("ml-dsa-87")
+    thief = Key.generate("ml-dsa-87")
 
     {200, %{"payload" => payload, "ticket" => ticket}} =
       post(&ApiHandler.badge_prepare/1, ask(helper))
@@ -907,7 +1019,7 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
     assert {422, %{"error" => "not_a_public_key"}} =
              post(
                &ApiHandler.badge_prepare/1,
-               ask(helper, %{"subjectKey" => %{"algorithm" => "ed25519", "bytes" => "AAAA"}})
+               ask(helper, %{"subjectKey" => %{"algorithm" => "ml-dsa-87", "bytes" => "AAAA"}})
              )
 
     assert {403, _} = post(&ApiHandler.badge_prepare/1, ask(helper), "tenant_auditor")
@@ -927,7 +1039,7 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
 
   @tag standing: false
   test "a gateway that was given no standing enrols nobody" do
-    helper = Key.generate("ed25519")
+    helper = Key.generate("ml-dsa-87")
 
     assert {409, %{"error" => "gateway_has_no_endorsement"}} =
              post(&ApiHandler.badge_prepare/1, ask(helper))
@@ -935,7 +1047,7 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
 
   @tag grant: %{"mayEndorse" => false}
   test "nor does one whose endorsement does not let it vouch" do
-    helper = Key.generate("ed25519")
+    helper = Key.generate("ml-dsa-87")
 
     assert {409, %{"error" => "gateway_has_no_endorsement"}} =
              post(&ApiHandler.badge_prepare/1, ask(helper))
@@ -944,13 +1056,13 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
   @tag grant: %{"notBefore" => "2999-01-01T00:00:00Z", "notAfter" => "2999-02-01T00:00:00Z"}
   test "an endorsement that is not yet in force issues nothing" do
     assert {422, %{"error" => "gateway_endorsement_not_yet_in_force"}} =
-             post(&ApiHandler.badge_prepare/1, ask(Key.generate("ed25519")))
+             post(&ApiHandler.badge_prepare/1, ask(Key.generate("ml-dsa-87")))
   end
 
   @tag grant: %{"streamPrefixes" => ["urn:acme:prod:"]}
   test "an endorsement that does not reach the endpoint's streams issues nothing" do
     assert {422, %{"error" => "gateway_endorsement_does_not_cover_endpoint_streams"}} =
-             post(&ApiHandler.badge_prepare/1, ask(Key.generate("ed25519")))
+             post(&ApiHandler.badge_prepare/1, ask(Key.generate("ml-dsa-87")))
   end
 
   @tag chain: %{
@@ -961,6 +1073,56 @@ defmodule Recurse.Gateway.Evidence.EnrolmentTest do
     assert Runtime.running?()
 
     assert {409, %{"error" => "gateway_has_no_endorsement"}} =
-             post(&ApiHandler.badge_prepare/1, ask(Key.generate("ed25519")))
+             post(&ApiHandler.badge_prepare/1, ask(Key.generate("ml-dsa-87")))
+  end
+
+  test "Enrolment.standing/5 returns {:error, :chain_has_no_top} when tops is empty", %{
+    root: root,
+    gateway: gateway
+  } do
+    alias Recurse.Gateway.Provenance.Enrolment
+
+    delegated = root_endorsement(root, gateway, %{"parent" => Ref.evidence("missing-parent")})
+
+    chain = %{
+      "records" => [%{"ref" => delegated.ref, "envelope" => delegated.envelope}],
+      "keys" => [wire(root)]
+    }
+
+    own_key = %{
+      key_id: gateway.key_id,
+      algorithm: gateway.algorithm,
+      public_key: gateway.public_key
+    }
+
+    assert {:error, :chain_has_no_top} = Enrolment.standing(chain, gateway.key_id, own_key)
+
+    parentless = root_endorsement(root, gateway, %{})
+
+    chain_with_top = %{
+      "records" => [%{"ref" => parentless.ref, "envelope" => parentless.envelope}],
+      "keys" => [wire(root)]
+    }
+
+    assert {:error, :chain_has_no_top} =
+             Enrolment.standing(chain_with_top, gateway.key_id, own_key, [])
+  end
+
+  test "Admission maps bare :error from SessionName.parts/1 and badge/1 to caller-visible error tuples" do
+    alias Recurse.Gateway.Provenance.Admission
+
+    # Empty tenant produces a session name that SessionName.parts/1 rejects
+    # with bare `:error`, which open_session/2 maps to `:invalid_session_scope`.
+    assert {:error, :invalid_session_scope} =
+             Admission.open_session(
+               %{"clientSessionId" => "client-1"},
+               %{tenant: "", principal: "urn:r5e:principal:t:alice"}
+             )
+
+    # Unknown or malformed badge ref causes badge/1 to return bare `:error`,
+    # which revoke_badge/2 maps to `:no_such_badge`.
+    missing_ref = "evidence:sha384:" <> String.duplicate("00", 48)
+    assert {:error, :no_such_badge} = Admission.revoke_badge(missing_ref, "lost key")
+    assert {:error, :no_such_badge} = Admission.revoke_badge("not-a-badge-ref", "lost key")
   end
 end

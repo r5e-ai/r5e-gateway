@@ -18,7 +18,7 @@ defmodule Recurse.Gateway.Policy.OciBundleManagerTest do
   conservative.
   """
 
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true, group: :policy_active
 
   alias Recurse.Gateway.Policy.OciBundleManager
 

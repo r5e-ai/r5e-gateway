@@ -67,11 +67,12 @@ defmodule Recurse.Gateway.Boot.EnvProviderInstaller do
   @doc false
   @spec start_link(any()) :: GenServer.on_start()
   def start_link(_init_arg) do
-    GenServer.start_link(__MODULE__, [], name: __MODULE__)
+    GenServer.start_link(__MODULE__, [], name: __MODULE__, hibernate_after: 30_000)
   end
 
   @impl GenServer
   def init(_init_arg) do
+    Process.set_label(:recurse_env_provider_installer)
     EnvProviderRegistry.install!()
     {:ok, :installed}
   end

@@ -88,7 +88,7 @@ defmodule Recurse.Gateway.LlmProxy.PayloadCapture do
   @type result ::
           {:ok, binary()}
           | {:file, Path.t()}
-          | {:sealed_file, Path.t(), <<_::256>>, non_neg_integer()}
+          | {:sealed_file, Path.t(), <<_::384>>, non_neg_integer()}
           | :truncated
           | :disabled
 
@@ -244,8 +244,8 @@ defmodule Recurse.Gateway.LlmProxy.PayloadCapture do
     Recurse.Gateway.Provenance.SpoolKeys.unwatch(path)
 
     case Recurse.Gateway.Provenance.Spool.finish(writer) do
-      {:ok, %{sha256: sha256, size: size}} ->
-        {:sealed_file, path, sha256, size}
+      {:ok, %{sha384: sha384, size: size}} ->
+        {:sealed_file, path, sha384, size}
 
       {:error, _reason} ->
         _ = File.rm(path)

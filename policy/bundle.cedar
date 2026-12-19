@@ -80,19 +80,27 @@
 // 1. Tool calls (LLM proxy)
 // ===========================================================================
 
-// Baseline: allow any tool call not forbidden below. Scoped to
-// `invoke_tool` on purpose. This bundle also governs the audit plane
+// Baseline: allow any tool call with readable arguments not forbidden below.
+// Scoped to `invoke_tool` on purpose. This bundle also governs the audit plane
 // (section 3), where an unscoped `permit (principal, action, resource)`
 // would hand every role every console action.
+//
+// Tool calls whose arguments could not be decoded (`tool_args_readable == false`)
+// do not match this baseline permit and therefore default-deny under Cedar's
+// deny-by-default semantics. Customers can explicitly override that default for
+// a specific server or tool by adding a targeted `permit` rule.
 permit (
   principal,
   action == Action::"invoke_tool",
   resource
-);
+) unless {
+  context has tool_args_readable && context.tool_args_readable == false
+};
 
 // ---------------------------------------------------------------------------
 // Fail closed: a shell tool whose arguments were not inlined (over the size
-// threshold, or the parser could not extract them) is denied outright.
+// threshold, or the parser could not extract them), or whose command/cmd
+// field was explicitly null, is denied outright.
 // ---------------------------------------------------------------------------
 forbid (
   principal,
@@ -124,8 +132,28 @@ forbid (
   resource == ToolUse::"unified_exec"
 ) unless { context has tool_args };
 
+forbid (
+  principal,
+  action == Action::"invoke_tool",
+  resource
+) when {
+  (resource == ToolUse::"Bash"
+   || resource == ToolUse::"shell"
+   || resource == ToolUse::"exec_command"
+   || resource == ToolUse::"local_shell"
+   || resource == ToolUse::"unified_exec")
+  && context has tool_args_null_paths
+  && (context.tool_args_null_paths.contains("/command")
+      || context.tool_args_null_paths.contains("/cmd"))
+};
+
 // ---------------------------------------------------------------------------
-// Claude Code: the Bash tool's input is `{ "command": "..." }`.
+// Bash tool: input is `{ "command": "..." }` (or an argv string list).
+// Uses `context.tool_args_text` when projected by the gateway so both string
+// and string-list commands evaluate without Cedar Set/String type errors,
+// failing closed if `command` is neither a string nor a list of strings.
+// Note: `context.tool_args_text` joins homogeneous string argv lists with
+// single spaces and covers top-level `tool_args` fields only.
 // ---------------------------------------------------------------------------
 forbid (
   principal,
@@ -134,20 +162,24 @@ forbid (
 ) when {
   context has tool_args
   && context.tool_args has "command"
-  && (context.tool_args.command like "*rm -rf*"
-      || context.tool_args.command like "*DROP DATABASE*"
-      || context.tool_args.command like "*git push --force*"
-      || context.tool_args.command like "*> /dev/sd*")
+  && ((context has tool_args_text
+       && (!(context.tool_args_text has "command")
+           || context.tool_args_text.command like "*rm -rf*"
+           || context.tool_args_text.command like "*DROP DATABASE*"
+           || context.tool_args_text.command like "*git push --force*"
+           || context.tool_args_text.command like "*> /dev/sd*"))
+      || (!(context has tool_args_text)
+          && (context.tool_args.command like "*rm -rf*"
+              || context.tool_args.command like "*DROP DATABASE*"
+              || context.tool_args.command like "*git push --force*"
+              || context.tool_args.command like "*> /dev/sd*")))
 };
 
 // ---------------------------------------------------------------------------
-// Codex (appendix path, last validated on Codex 0.149). Its shell tools
-// have moved names + argument keys across releases; every shape the
-// gateway's parser knows is listed so the same bundle serves both clients.
-//   pre-0.125   `shell`         `command`
-//   0.125+      `exec_command`  `cmd`
-//   0.149       `local_shell`, `unified_exec`  (argument key not yet
-//               confirmed on the wire; both `cmd` and `command` are checked)
+// Shell tool shapes across providers:
+//   `shell`                      `command` (string or argv list)
+//   `exec_command`               `cmd`     (string or argv list)
+//   `local_shell`, `unified_exec`  both `cmd` and `command` are checked
 // ---------------------------------------------------------------------------
 forbid (
   principal,
@@ -156,10 +188,17 @@ forbid (
 ) when {
   context has tool_args
   && context.tool_args has "command"
-  && (context.tool_args.command like "*rm -rf*"
-      || context.tool_args.command like "*DROP DATABASE*"
-      || context.tool_args.command like "*git push --force*"
-      || context.tool_args.command like "*> /dev/sd*")
+  && ((context has tool_args_text
+       && (!(context.tool_args_text has "command")
+           || context.tool_args_text.command like "*rm -rf*"
+           || context.tool_args_text.command like "*DROP DATABASE*"
+           || context.tool_args_text.command like "*git push --force*"
+           || context.tool_args_text.command like "*> /dev/sd*"))
+      || (!(context has tool_args_text)
+          && (context.tool_args.command like "*rm -rf*"
+              || context.tool_args.command like "*DROP DATABASE*"
+              || context.tool_args.command like "*git push --force*"
+              || context.tool_args.command like "*> /dev/sd*")))
 };
 
 forbid (
@@ -169,10 +208,17 @@ forbid (
 ) when {
   context has tool_args
   && context.tool_args has "cmd"
-  && (context.tool_args.cmd like "*rm -rf*"
-      || context.tool_args.cmd like "*DROP DATABASE*"
-      || context.tool_args.cmd like "*git push --force*"
-      || context.tool_args.cmd like "*> /dev/sd*")
+  && ((context has tool_args_text
+       && (!(context.tool_args_text has "cmd")
+           || context.tool_args_text.cmd like "*rm -rf*"
+           || context.tool_args_text.cmd like "*DROP DATABASE*"
+           || context.tool_args_text.cmd like "*git push --force*"
+           || context.tool_args_text.cmd like "*> /dev/sd*"))
+      || (!(context has tool_args_text)
+          && (context.tool_args.cmd like "*rm -rf*"
+              || context.tool_args.cmd like "*DROP DATABASE*"
+              || context.tool_args.cmd like "*git push --force*"
+              || context.tool_args.cmd like "*> /dev/sd*")))
 };
 
 forbid (
@@ -182,15 +228,29 @@ forbid (
 ) when {
   context has tool_args
   && ((context.tool_args has "cmd"
-       && (context.tool_args.cmd like "*rm -rf*"
-           || context.tool_args.cmd like "*DROP DATABASE*"
-           || context.tool_args.cmd like "*git push --force*"
-           || context.tool_args.cmd like "*> /dev/sd*"))
+       && ((context has tool_args_text
+            && (!(context.tool_args_text has "cmd")
+                || context.tool_args_text.cmd like "*rm -rf*"
+                || context.tool_args_text.cmd like "*DROP DATABASE*"
+                || context.tool_args_text.cmd like "*git push --force*"
+                || context.tool_args_text.cmd like "*> /dev/sd*"))
+           || (!(context has tool_args_text)
+               && (context.tool_args.cmd like "*rm -rf*"
+                   || context.tool_args.cmd like "*DROP DATABASE*"
+                   || context.tool_args.cmd like "*git push --force*"
+                   || context.tool_args.cmd like "*> /dev/sd*"))))
       || (context.tool_args has "command"
-          && (context.tool_args.command like "*rm -rf*"
-              || context.tool_args.command like "*DROP DATABASE*"
-              || context.tool_args.command like "*git push --force*"
-              || context.tool_args.command like "*> /dev/sd*")))
+          && ((context has tool_args_text
+               && (!(context.tool_args_text has "command")
+                   || context.tool_args_text.command like "*rm -rf*"
+                   || context.tool_args_text.command like "*DROP DATABASE*"
+                   || context.tool_args_text.command like "*git push --force*"
+                   || context.tool_args_text.command like "*> /dev/sd*"))
+              || (!(context has tool_args_text)
+                  && (context.tool_args.command like "*rm -rf*"
+                      || context.tool_args.command like "*DROP DATABASE*"
+                      || context.tool_args.command like "*git push --force*"
+                      || context.tool_args.command like "*> /dev/sd*")))))
 };
 
 forbid (
@@ -200,15 +260,29 @@ forbid (
 ) when {
   context has tool_args
   && ((context.tool_args has "cmd"
-       && (context.tool_args.cmd like "*rm -rf*"
-           || context.tool_args.cmd like "*DROP DATABASE*"
-           || context.tool_args.cmd like "*git push --force*"
-           || context.tool_args.cmd like "*> /dev/sd*"))
+       && ((context has tool_args_text
+            && (!(context.tool_args_text has "cmd")
+                || context.tool_args_text.cmd like "*rm -rf*"
+                || context.tool_args_text.cmd like "*DROP DATABASE*"
+                || context.tool_args_text.cmd like "*git push --force*"
+                || context.tool_args_text.cmd like "*> /dev/sd*"))
+           || (!(context has tool_args_text)
+               && (context.tool_args.cmd like "*rm -rf*"
+                   || context.tool_args.cmd like "*DROP DATABASE*"
+                   || context.tool_args.cmd like "*git push --force*"
+                   || context.tool_args.cmd like "*> /dev/sd*"))))
       || (context.tool_args has "command"
-          && (context.tool_args.command like "*rm -rf*"
-              || context.tool_args.command like "*DROP DATABASE*"
-              || context.tool_args.command like "*git push --force*"
-              || context.tool_args.command like "*> /dev/sd*")))
+          && ((context has tool_args_text
+               && (!(context.tool_args_text has "command")
+                   || context.tool_args_text.command like "*rm -rf*"
+                   || context.tool_args_text.command like "*DROP DATABASE*"
+                   || context.tool_args_text.command like "*git push --force*"
+                   || context.tool_args_text.command like "*> /dev/sd*"))
+              || (!(context has tool_args_text)
+                  && (context.tool_args.command like "*rm -rf*"
+                      || context.tool_args.command like "*DROP DATABASE*"
+                      || context.tool_args.command like "*git push --force*"
+                      || context.tool_args.command like "*> /dev/sd*")))))
 };
 
 // ===========================================================================

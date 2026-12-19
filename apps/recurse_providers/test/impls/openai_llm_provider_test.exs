@@ -107,7 +107,7 @@ defmodule Recurse.Providers.Impls.OpenAiLlmProviderTest do
 
         conn
         |> Plug.Conn.put_resp_header("content-type", "application/json")
-        |> Plug.Conn.send_resp(200, Jason.encode!(sample_response()))
+        |> Plug.Conn.send_resp(200, JSON.encode!(sample_response()))
       end)
 
       request = sample_request()
@@ -115,7 +115,7 @@ defmodule Recurse.Providers.Impls.OpenAiLlmProviderTest do
 
       assert_received {:upstream_body, raw, _headers, path}
       assert path == "/chat/completions"
-      assert Jason.decode!(raw) == request
+      assert JSON.decode!(raw) == request
     end
 
     test "injects Authorization: Bearer <api_key> on outbound request", %{
@@ -136,7 +136,7 @@ defmodule Recurse.Providers.Impls.OpenAiLlmProviderTest do
 
         conn
         |> Plug.Conn.put_resp_header("content-type", "application/json")
-        |> Plug.Conn.send_resp(200, Jason.encode!(sample_response()))
+        |> Plug.Conn.send_resp(200, JSON.encode!(sample_response()))
       end)
 
       assert {:ok, _} = OpenAiLlmProvider.chat_complete(state, sample_request(), identity_ctx())
@@ -159,7 +159,7 @@ defmodule Recurse.Providers.Impls.OpenAiLlmProviderTest do
 
         conn
         |> Plug.Conn.put_resp_header("content-type", "application/json")
-        |> Plug.Conn.send_resp(200, Jason.encode!(sample_response()))
+        |> Plug.Conn.send_resp(200, JSON.encode!(sample_response()))
       end)
 
       assert {:ok, _} = OpenAiLlmProvider.chat_complete(state, sample_request(), identity_ctx())
@@ -178,7 +178,7 @@ defmodule Recurse.Providers.Impls.OpenAiLlmProviderTest do
       MockHttpUpstream.expect(upstream, fn conn ->
         conn
         |> Plug.Conn.put_resp_header("content-type", "application/json")
-        |> Plug.Conn.send_resp(200, Jason.encode!(response_body))
+        |> Plug.Conn.send_resp(200, JSON.encode!(response_body))
       end)
 
       assert {:ok, resp} =

@@ -53,8 +53,6 @@ defmodule Recurse.Gateway.Admin.PolicySuggestionsHandler do
   alias Recurse.Gateway.AuditPlane.Authz
   alias Recurse.Shared.IdentityContext
 
-  require Logger
-
   @action_dashboard_query "Recurse::Action::\"DashboardQuery\""
   @action_view "Recurse::Action::\"PolicySuggestionView\""
   @action_adopt "Recurse::Action::\"PolicySuggestionAdopt\""

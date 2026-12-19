@@ -250,4 +250,32 @@ defmodule Recurse.Gateway.LlmProxy.BypassDnsResolverTest do
       assert {:error, {:resolver_error, _}} = BypassDnsResolver.resolve("crash.example")
     end
   end
+
+  describe "ETS table lifecycle" do
+    test "cache table is owned by supervised EtsTables and survives ephemeral caller exit" do
+      owner = Process.whereis(Recurse.Gateway.EtsTables)
+      assert is_pid(owner) and Process.alive?(owner)
+
+      if :ets.whereis(:r5e_bypass_dns_cache) != :undefined do
+        :ets.delete(:r5e_bypass_dns_cache)
+      end
+
+      StubDns.expect([{198, 51, 100, 42}])
+
+      {pid, ref} =
+        spawn_monitor(fn ->
+          assert {:ok, [{198, 51, 100, 42}]} = BypassDnsResolver.resolve("ephemeral.example")
+        end)
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 2_000
+      refute Process.alive?(pid)
+
+      assert :ets.whereis(:r5e_bypass_dns_cache) != :undefined
+      assert :ets.info(:r5e_bypass_dns_cache, :owner) == owner
+
+      # Cached entry populated by the now-exited process must still hit cache.
+      assert {:ok, [{198, 51, 100, 42}]} = BypassDnsResolver.resolve("ephemeral.example")
+      assert length(StubDns.calls()) == 1
+    end
+  end
 end

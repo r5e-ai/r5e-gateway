@@ -15,7 +15,7 @@ defmodule Recurse.Gateway.Provenance.SessionName do
   up. The same id from two people names two different sessions, and
   neither can reach the other's.
 
-  The fingerprint is the first sixteen hex characters of the SHA-256 of
+  The fingerprint is the first sixteen hex characters of the SHA-384 of
   the principal's name. It is there to keep sessions apart, not to hide
   who the principal is: every record in the session names its actor.
   """
@@ -29,7 +29,7 @@ defmodule Recurse.Gateway.Provenance.SessionName do
   @doc "The fingerprint of a principal, as it appears in a session's name."
   @spec fingerprint(String.t()) :: String.t()
   def fingerprint(principal) when is_binary(principal) do
-    :crypto.hash(:sha256, principal) |> Base.encode16(case: :lower) |> binary_part(0, 16)
+    :crypto.hash(:sha384, principal) |> Base.encode16(case: :lower) |> binary_part(0, 16)
   end
 
   @doc """

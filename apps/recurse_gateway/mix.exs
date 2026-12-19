@@ -18,7 +18,7 @@ defmodule RecurseGateway.MixProject do
       config_path: "../../config/config.exs",
       deps_path: "../../deps",
       lockfile: "../../mix.lock",
-      elixir: "~> 1.19",
+      elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps()
@@ -45,8 +45,8 @@ defmodule RecurseGateway.MixProject do
       {:recurse_provenance, in_umbrella: true},
       {:recurse_providers, in_umbrella: true},
       # HTTP server (Data Plane hot path; HTTP/1.1 + HTTP/2 + SSE).
-      {:bandit, "~> 1.7"},
-      {:plug, "~> 1.19"},
+      {:bandit, "~> 1.15"},
+      {:plug, "~> 1.20"},
       # Hands a `Plug.Conn` over to a `WebSock` handler under Bandit, for
       # the evidence tail (`Recurse.Gateway.Evidence.TailSocket`).
       {:websock_adapter, "~> 0.5"},
@@ -75,8 +75,7 @@ defmodule RecurseGateway.MixProject do
       {:telemetry_poller, "~> 1.0"},
       # In-memory token-bucket rate limiter for FR-030 — T092. Backend is
       # ETS-owned by Hammer; our Plug is stateless.
-      {:hammer, "~> 7.1"},
-      {:telemetry_metrics_prometheus, "~> 1.1"},
+      {:hammer, "~> 7.6"},
       # F004 T001 — background job runner for the audit console:
       #   * 3 retention purgers (PolicyDrafts, PolicySuggestions, ChatHistory)
       #   * SuggestionEngine.HeuristicRunner (hourly per FR-030)
@@ -86,7 +85,7 @@ defmodule RecurseGateway.MixProject do
       # services per Constitution Principle I (Air-Gap Native).
       # Gateway is sole owner of console scheduled work; do NOT add to
       # other umbrella apps.
-      {:oban, "~> 2.18"},
+      {:oban, "~> 2.24"},
       # F004 T002 — CORS allowlist for the public schema-publication
       # endpoints (`/v1/schemas/*` and `/.well-known/r5e-audit.json`)
       # so third-party verifier tooling can fetch JSON Schemas
@@ -106,7 +105,11 @@ defmodule RecurseGateway.MixProject do
       # topology. `only: :test` keeps the prod compile graph free of
       # broker code so Principle V (Provider-Interface Neutrality; no
       # hidden cross-app coupling) still holds at release time.
-      {:recurse_broker, in_umbrella: true, only: :test}
+      {:recurse_broker, in_umbrella: true, only: :test},
+      # Test-only HTTP mock substrate for `MockHttpUpstream`
+      # (`test/support/mock_http_upstream.ex`). Scoped `only: :test` so
+      # cowboy/ranch/cowlib never ship in production releases.
+      {:plug_cowboy, "~> 2.9", only: :test}
       # NOTE: test-only cross-app dep — apps/recurse_gateway/test/integration/
       # us1_with_real_broker_test.exs and sc012_restore_drill_test.exs alias
       # RecurseBroker.Test.{MockOidcIssuer, SupervisorHelper} from the broker
@@ -114,15 +117,6 @@ defmodule RecurseGateway.MixProject do
       # elixirc_paths). The in_umbrella dep above makes this resolution work.
       # See specs/002-standalone-gateway-vertical-slice/plan.md Post-Tasks
       # Recheck for the AD-001 c' / cross-app test-support rationale.
-      #
-      # Note: `plug_cowboy` is available for tests via transitive
-      # inclusion from `telemetry_metrics_prometheus`. The in-tree
-      # `MockHttpUpstream` at `test/support/mock_http_upstream.ex` uses
-      # it for its Bypass-style mock server. If telemetry_metrics_prometheus
-      # ever drops the dep, add `{:plug_cowboy, "~> 2.8", only: :test}`
-      # here (the sibling `:recurse_providers` app does this). Adding
-      # it with `only: :test` now conflicts with telemetry's prod-env
-      # need; leaving it transitive is the zero-conflict posture.
     ]
   end
 end

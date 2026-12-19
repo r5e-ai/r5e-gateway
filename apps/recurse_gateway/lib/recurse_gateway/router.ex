@@ -159,6 +159,7 @@ defmodule Recurse.Gateway.Router do
   # ---------------------------------------------------------------------------
 
   plug(Plug.RequestId)
+  plug(Recurse.Gateway.Tls.ConnectionInfo)
   plug(Recurse.Gateway.Plug.AppCors)
 
   # Parse JSON bodies up front so `POST /v1/chat/completions` sees

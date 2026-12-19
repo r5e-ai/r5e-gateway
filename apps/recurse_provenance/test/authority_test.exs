@@ -9,9 +9,9 @@ defmodule Recurse.Provenance.AuthorityTest do
   @stream "urn:r5e:stream:meridian:routing:1"
 
   # Keys are just names here; signatures were checked by an earlier layer.
-  defp key(name), do: "key:ed25519:sha256:" <> hex(name)
-  defp ref(name), do: "evidence:sha256:" <> hex(name)
-  defp hex(name), do: Base.encode16(:crypto.hash(:sha256, name), case: :lower)
+  defp key(name), do: "key:ml-dsa-87:sha384:" <> hex(name)
+  defp ref(name), do: "evidence:sha384:" <> hex(name)
+  defp hex(name), do: Base.encode16(:crypto.hash(:sha384, name), case: :lower)
 
   defp day(n), do: "2026-06-#{String.pad_leading(Integer.to_string(n), 2, "0")}T00:00:00Z"
 

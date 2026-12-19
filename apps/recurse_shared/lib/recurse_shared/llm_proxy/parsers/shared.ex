@@ -39,7 +39,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.Shared do
 
   Garbage input is reflected in the output — for example,
   `sse_buffer_push/2` returns events even for malformed `data:` lines
-  (the parser then `Jason.decode/1`s them and routes the decode failure
+  (the parser then `JSON.decode/1`s them and routes the decode failure
   per its own policy). This is by design: we preserve the upstream byte
   stream so the proxy can forward it unchanged on parser failure
   (per the contract's failure-mode table).
@@ -190,23 +190,19 @@ defmodule Recurse.Shared.LlmProxy.Parsers.Shared do
   end
 
   # Returns {block_with_terminator_stripped, terminator, remainder} or
-  # :not_found. All three separators are searched and the earliest wins,
-  # so a stream that mixes LF, CRLF and CR blocks splits at the right
-  # place.
+  # :not_found. All three separators are searched in a single pass and
+  # the earliest wins, so a stream that mixes LF, CRLF and CR blocks
+  # splits at the right place without rescanning the remainder.
+  @sse_terminators ["\n\n", "\r\n\r\n", "\r\r"]
+
   defp find_sse_terminator(binary) do
-    [
-      {"\n\n", :binary.match(binary, "\n\n")},
-      {"\r\n\r\n", :binary.match(binary, "\r\n\r\n")},
-      {"\r\r", :binary.match(binary, "\r\r")}
-    ]
-    |> Enum.reject(fn {_sep, m} -> m == :nomatch end)
-    |> Enum.min_by(fn {_sep, {start, _len}} -> start end, fn -> nil end)
-    |> case do
-      nil ->
+    case :binary.match(binary, @sse_terminators) do
+      :nomatch ->
         :not_found
 
-      {sep, {start, len}} ->
+      {start, len} ->
         prefix = :binary.part(binary, 0, start)
+        sep = :binary.part(binary, start, len)
         suffix = :binary.part(binary, start + len, byte_size(binary) - start - len)
         {prefix, sep, suffix}
     end
@@ -367,6 +363,43 @@ defmodule Recurse.Shared.LlmProxy.Parsers.Shared do
 
   def json_buffer_push(%JsonBuffer{} = buf, _not_binary), do: buf
 
+  # Candidate continuations padded to >= 6 bytes so Erlang `:json` cannot defer
+  # validation of trailing escapes, lone high surrogates, UTF-8 sequences, or
+  # literals across a short EOF boundary.
+  @partial_json_probes [
+    "0      ",
+    "\"a\"    ",
+    "}      ",
+    "]      ",
+    ",      ",
+    ":      ",
+    "n      ",
+    "0000      ",
+    "000       ",
+    "00        ",
+    "0         ",
+    "00\\uDC00  ",
+    "0\\uDC00   ",
+    "\\uDC00    ",
+    "uDC00     ",
+    "DC00      ",
+    "C00       ",
+    <<0x80>> <> "      ",
+    <<0x80, 0x80>> <> "      ",
+    <<0xA0, 0x80>> <> "      ",
+    <<0x90, 0x80, 0x80>> <> "      ",
+    <<0x80, 0x80, 0x80>> <> "      ",
+    "rue    ",
+    "ue     ",
+    "e      ",
+    "alse   ",
+    "lse    ",
+    "se     ",
+    "ull    ",
+    "ll     ",
+    "l      "
+  ]
+
   @doc """
   Try to decode the buffer as a complete JSON value. Returns
   `{:ok, decoded}` if the buffer is currently a complete JSON value,
@@ -374,28 +407,49 @@ defmodule Recurse.Shared.LlmProxy.Parsers.Shared do
   input. Does NOT mutate the buffer; caller decides whether to reset
   it after a successful decode.
 
-  Total over byte input — wraps `Jason.decode/1` and never raises.
+  Total over byte input — uses Elixir stdlib `JSON.decode/1` and verifies
+  `:unexpected_end` states with `:json.decode_start/3` + `:json.decode_continue/2`
+  so lone high surrogates (`"\\uD800"`), invalid short `\\u` escapes, and bad
+  literal prefixes near EOF are classified immediately as `{:error, _}` rather
+  than `{:partial, raw}`. Never raises.
   """
   @spec json_buffer_try_decode(json_buffer()) ::
           {:ok, term()} | {:partial, binary()} | {:error, term()}
   def json_buffer_try_decode(%JsonBuffer{raw: ""}), do: {:partial, ""}
 
   def json_buffer_try_decode(%JsonBuffer{raw: raw}) do
-    case Jason.decode(raw) do
-      {:ok, value} ->
-        {:ok, value}
+    case JSON.decode(raw) do
+      {:ok, value} -> {:ok, value}
+      {:error, {:unexpected_end, pos}} -> classify_unexpected_end(raw, pos)
+      {:error, reason} -> {:error, reason}
+    end
+  end
 
-      {:error, %Jason.DecodeError{} = err} ->
-        # Heuristic: classify "unexpected end of input" / unclosed-string /
-        # unclosed-object as :partial; all others as :error. We don't have
-        # a reliable typed signal from Jason for this, so we recompute by
-        # checking bracket-balance with string awareness.
-        if json_looks_partial?(raw) do
+  defp classify_unexpected_end(raw, pos) do
+    case :json.decode_start(raw, :ok, %{}) do
+      {:continue, cont} ->
+        if extendable_json_prefix?(cont) do
           {:partial, raw}
         else
-          {:error, err}
+          {:error, {:unexpected_sequence, pos}}
         end
+
+      _other ->
+        {:error, {:unexpected_end, pos}}
     end
+  catch
+    :error, reason -> {:error, reason}
+  end
+
+  defp extendable_json_prefix?(cont) do
+    Enum.any?(@partial_json_probes, fn probe ->
+      try do
+        _ = :json.decode_continue(probe, cont)
+        true
+      catch
+        :error, _ -> false
+      end
+    end)
   end
 
   @doc "Return the raw buffer contents (used by callers that need to hash/forward the bytes)."
@@ -405,51 +459,4 @@ defmodule Recurse.Shared.LlmProxy.Parsers.Shared do
   @doc "Reset the buffer to empty."
   @spec json_buffer_reset(json_buffer()) :: json_buffer()
   def json_buffer_reset(%JsonBuffer{}), do: %JsonBuffer{}
-
-  # Cheap structural-balance check that distinguishes partial JSON from
-  # malformed JSON. Walks the bytes once tracking:
-  #   * brace/bracket depth
-  #   * inside-string state (with escape awareness)
-  # If at end-of-input we're still inside a string OR depth > 0, the input
-  # is partial — more bytes could complete it. If depth < 0 (more closers
-  # than openers), the input is genuinely malformed. If depth == 0 and
-  # not in a string, but Jason still failed to decode, it's malformed
-  # (e.g. trailing garbage, bad number literal).
-  defp json_looks_partial?(<<>>), do: true
-  defp json_looks_partial?(raw) when is_binary(raw), do: scan_json(raw, 0, false, false)
-
-  # scan_json(rest, depth, in_string?, escape?)
-  defp scan_json(<<>>, depth, in_string?, _escape?) do
-    in_string? or depth > 0
-  end
-
-  defp scan_json(<<_c, rest::binary>>, depth, true, true),
-    do: scan_json(rest, depth, true, false)
-
-  defp scan_json(<<?\\, rest::binary>>, depth, true, false),
-    do: scan_json(rest, depth, true, true)
-
-  defp scan_json(<<?", rest::binary>>, depth, true, false),
-    do: scan_json(rest, depth, false, false)
-
-  defp scan_json(<<_c, rest::binary>>, depth, true, false),
-    do: scan_json(rest, depth, true, false)
-
-  defp scan_json(<<?", rest::binary>>, depth, false, _),
-    do: scan_json(rest, depth, true, false)
-
-  defp scan_json(<<c, rest::binary>>, depth, false, _) when c in [?{, ?[],
-    do: scan_json(rest, depth + 1, false, false)
-
-  defp scan_json(<<c, rest::binary>>, depth, false, _) when c in [?}, ?]] do
-    if depth <= 0 do
-      # More closers than openers — malformed, not partial.
-      false
-    else
-      scan_json(rest, depth - 1, false, false)
-    end
-  end
-
-  defp scan_json(<<_c, rest::binary>>, depth, false, _),
-    do: scan_json(rest, depth, false, false)
 end

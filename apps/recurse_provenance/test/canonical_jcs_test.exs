@@ -16,7 +16,7 @@ defmodule Recurse.Provenance.CanonicalJcsTest do
          |> Stream.zip(File.stream!(Path.join(@dir, "jcs-reference.sha256")))
          |> Enum.map(fn {line, hash} -> {String.trim_trailing(line, "\n"), String.trim(hash)} end)
 
-  defp class(line), do: Jason.decode!(line)["c"]
+  defp class(line), do: JSON.decode!(line)["c"]
   defp sha256(bytes), do: Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
 
   # The value as raw JSON text, cut out of the line so no decoder has
@@ -24,7 +24,7 @@ defmodule Recurse.Provenance.CanonicalJcsTest do
   defp raw_value(line) do
     case Regex.run(~r/\A\{"c":"[^"]*","v":(.*)\}\z/s, line) do
       [_, raw] -> raw
-      nil -> line |> Jason.decode!() |> Map.fetch!("v") |> Jason.encode!()
+      nil -> line |> JSON.decode!() |> Map.fetch!("v") |> JSON.encode!()
     end
   end
 
@@ -33,7 +33,7 @@ defmodule Recurse.Provenance.CanonicalJcsTest do
     assert length(admitted) == 1600
 
     for {line, expected} <- admitted do
-      value = Jason.decode!(line)["v"]
+      value = JSON.decode!(line)["v"]
       assert sha256(Canonical.encode(value)) == expected, "differs from JCS for #{line}"
 
       # And the strict parser reads those bytes back as canonical.
@@ -47,7 +47,7 @@ defmodule Recurse.Provenance.CanonicalJcsTest do
     assert length(mixed) == 400
 
     for {line, expected} <- mixed do
-      value = Jason.decode!(line)["v"]
+      value = JSON.decode!(line)["v"]
 
       if line =~ ~r/[\x{10000}-\x{10FFFF}]/u do
         assert_raise ArgumentError, fn -> Canonical.encode(value) end

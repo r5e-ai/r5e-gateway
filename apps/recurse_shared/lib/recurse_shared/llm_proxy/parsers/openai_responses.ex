@@ -106,6 +106,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponses do
   alias Recurse.Shared.LlmProxy.Parsers.Parser
   alias Recurse.Shared.LlmProxy.Parsers.Shared
   alias Recurse.Shared.LlmProxy.ToolUseIntent
+  alias Recurse.Shared.ToolArgsDecode
 
   # Output-item types that carry a tool invocation. OpenAI has shipped
   # three shapes for the same thing across Codex releases, and the
@@ -427,15 +428,22 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponses do
   # direct concat of all `:forward` directive bytes equals what the
   # client would see.
   defp handle_sse_events(state, events) do
-    Enum.reduce(events, {state, [], []}, fn ev, {st, intents_acc, directives_acc} ->
-      raw_size = byte_size(ev.raw) + 2
-      raw_bytes = ev.raw <> "\n\n"
+    {final_state, intents_rev, directives_rev} =
+      Enum.reduce(events, {state, [], []}, fn ev, {st, intents_acc, directives_acc} ->
+        raw_size = byte_size(ev.raw) + 2
+        raw_bytes = ev.raw <> "\n\n"
 
-      {st2, new_intents, new_directives} =
-        handle_event_payload(st, ev.data, raw_bytes, raw_size)
+        {st2, new_intents, new_directives} =
+          handle_event_payload(st, ev.data, raw_bytes, raw_size)
 
-      {st2, intents_acc ++ new_intents, directives_acc ++ new_directives}
-    end)
+        {
+          st2,
+          Enum.reverse(new_intents, intents_acc),
+          Enum.reverse(new_directives, directives_acc)
+        }
+      end)
+
+    {final_state, Enum.reverse(intents_rev), Enum.reverse(directives_rev)}
   end
 
   # Decode one event payload (a JSON object as a string), classify its
@@ -472,7 +480,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponses do
   end
 
   defp decode_event(payload) when is_binary(payload) do
-    case Jason.decode(payload) do
+    case JSON.decode(payload) do
       {:ok, value} when is_map(value) -> {:ok, value}
       _ -> :error
     end
@@ -934,18 +942,16 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponses do
           event_indices: event_indices
         }
 
-        {tool_args, raw_json_opt} =
-          decode_accumulator_args(acc.json_buffer, Map.get(acc, :args_key, "arguments"))
-
         intent_input =
           %{
             call_id: acc.call_id,
             tool_name: acc.tool_name,
-            tool_args: tool_args,
             parallel_index: resolve_parallel_index(acc, state),
             provider_event_span: span
           }
-          |> maybe_put_raw_json(raw_json_opt)
+          |> Map.merge(
+            build_accumulator_args_input(acc.json_buffer, Map.get(acc, :args_key, "arguments"))
+          )
 
         accumulators_after = drop_accumulator_keys(state.accumulators, acc, lookup_key)
 
@@ -960,9 +966,6 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponses do
             {new_state, [intent]}
 
           {:error, _} ->
-            # Could not construct a valid intent (e.g. raw_json was
-            # empty). Drop the accumulator without raising; forward the
-            # original bytes unchanged.
             {%{state | accumulators: accumulators_after}, []}
         end
 
@@ -1045,38 +1048,30 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponses do
     end
   end
 
-  defp maybe_put_raw_json(input, nil), do: input
-  defp maybe_put_raw_json(input, raw), do: Map.put(input, :raw_json, raw)
-
-  # Decode the JSON buffer; on success return the decoded map.
-  # On partial / decode failure, return the `:too_large`-style sentinel
-  # path so the caller can still emit an intent with the raw bytes
-  # hashed (per ToolUseIntent I-001). For an EMPTY buffer, signal an
-  # error to the caller via {:too_large, ""}; ToolUseIntent.new/1 will
-  # reject the missing :raw_json and we drop the intent gracefully.
-  defp decode_accumulator_args(json_buffer, args_key) do
+  # Always preserve the exact raw wire bytes for `ToolUseIntent` + `ToolArgsDecode`
+  # so unreadable arguments (empty/missing, malformed JSON, lone surrogates,
+  # duplicate keys, depth > 128, out-of-bounds numbers, non-object) NEVER drop the
+  # tool call before Cedar policy evaluation.
+  #
+  # A `custom_tool_call`'s `input` is freeform by design — when non-empty and
+  # not a JSON object, wrap it under `%{"input" => raw}` so content-based Cedar
+  # policies can inspect `context.tool_args.input`.
+  defp build_accumulator_args_input(json_buffer, "input") do
     raw = Shared.json_buffer_raw(json_buffer)
 
-    case Shared.json_buffer_try_decode(json_buffer) do
-      {:ok, value} when is_map(value) ->
-        {value, nil}
+    cond do
+      raw == "" ->
+        %{raw_json: ""}
 
-      _ ->
-        undecodable_args(raw, args_key)
+      match?({:ok, _}, ToolArgsDecode.decode(raw)) ->
+        %{raw_json: raw}
+
+      true ->
+        %{tool_args: %{"input" => raw}, raw_bytes_source: :synthetic_wrapper}
     end
   end
 
-  # A `function_call`'s arguments are always a JSON object, so anything
-  # that fails to decode is genuine drift/truncation and keeps the
-  # `:too_large` sentinel (the gate then policies on the args HASH only).
-  #
-  # A `custom_tool_call`'s `input` is freeform by design — it may be a
-  # bare string rather than an object. Falling through to `:too_large`
-  # there would mean Cedar never sees the command text and could only
-  # match on tool name, which would quietly defeat any content-based
-  # forbid rule. Wrap it so policies can match `context.tool_args.input`.
-  defp undecodable_args(raw, "input") when is_binary(raw) and raw != "",
-    do: {%{"input" => raw}, nil}
-
-  defp undecodable_args(raw, _args_key), do: {:too_large, raw}
+  defp build_accumulator_args_input(json_buffer, _args_key) do
+    %{raw_json: Shared.json_buffer_raw(json_buffer)}
+  end
 end

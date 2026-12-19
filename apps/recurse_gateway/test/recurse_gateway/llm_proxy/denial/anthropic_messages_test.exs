@@ -37,7 +37,7 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.AnthropicMessagesTest do
 
   test "emits start/delta/stop for a text block at the given index, without a signature" do
     events = Injector.inject_denial(intent(), @deny, @template, output_index: 2)
-    assert [start, delta, stop] = Enum.map(events, &Jason.decode!/1)
+    assert [start, delta, stop] = Enum.map(events, &JSON.decode!/1)
 
     assert start == %{
              "type" => "content_block_start",
@@ -66,7 +66,7 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.AnthropicMessagesTest do
 
   test "index defaults to 0 and a pre-rendered denial_text is used verbatim" do
     events = Injector.inject_denial(intent(), @deny, @template, denial_text: "NOPE")
-    [start, delta, _stop] = Enum.map(events, &Jason.decode!/1)
+    [start, delta, _stop] = Enum.map(events, &JSON.decode!/1)
     assert start["index"] == 0
     assert delta["delta"]["text"] == "NOPE"
   end
@@ -80,7 +80,7 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.AnthropicMessagesTest do
         }
       )
 
-    [_, delta, _] = Enum.map(events, &Jason.decode!/1)
+    [_, delta, _] = Enum.map(events, &JSON.decode!/1)
     assert delta["delta"]["text"] =~ "- To appeal: https://appeal.example"
     assert delta["delta"]["text"] =~ "bundle abababababab"
   end
@@ -96,7 +96,7 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.AnthropicMessagesTest do
   test "dispatcher routes :anthropic_messages and render_text/5 matches the delta text" do
     events = DenialInjector.inject_denial(:anthropic_messages, intent(), @deny, @template)
     assert length(events) == 3
-    [_, delta, _] = Enum.map(events, &Jason.decode!/1)
+    [_, delta, _] = Enum.map(events, &JSON.decode!/1)
 
     assert delta["delta"]["text"] ==
              DenialInjector.render_text(:anthropic_messages, intent(), @deny, @template)

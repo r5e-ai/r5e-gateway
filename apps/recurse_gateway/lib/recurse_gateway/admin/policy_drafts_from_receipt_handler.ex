@@ -54,8 +54,6 @@ defmodule Recurse.Gateway.Admin.PolicyDraftsFromReceiptHandler do
   alias Recurse.Providers.Repo
   alias Recurse.Shared.IdentityContext
 
-  require Logger
-
   @action "Recurse::Action::\"PolicyDraftCreate\""
 
   @doc """

@@ -1,0 +1,26 @@
+{
+  "findings": [
+    {
+      "about": "evidence:sha384:dac80da2898bb8cad417fce65b692329e74258a913f3847d4fa93b7933319dced2f709c82567c5b889cf52d04a5b3f1b",
+      "check": "identity",
+      "code": "payload_hashes_to_another_reference",
+      "layer": 1,
+      "result": "failed",
+      "subject": "evidence:sha256:da196704695adb60a08f3020c06aec5d0d23d9b62fa0d0b060dada4d525d44d6"
+    },
+    {
+      "about": null,
+      "check": "content_hash",
+      "code": "bytes_do_not_match_reference",
+      "layer": 2,
+      "result": "failed",
+      "subject": "bytes:sha256:50c5a6bdafcab2739d348b8a16129fc7769338391d99ca3d3a1eca0b20728501"
+    }
+  ],
+  "format": "r5e.provenance-verify-report/v2",
+  "summary": {
+    "failed": 2,
+    "incomplete": 0,
+    "ok": 0
+  }
+}

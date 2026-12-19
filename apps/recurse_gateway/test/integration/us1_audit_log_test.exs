@@ -269,7 +269,7 @@ defmodule Recurse.Gateway.Integration.Us1AuditLogTest do
         state: :active,
         session_start: now,
         principal_kind: :obo_human,
-        principal_canonical: Jason.encode!(%{"kind" => "obo_human", "subject" => "alice@corp"})
+        principal_canonical: JSON.encode!(%{"kind" => "obo_human", "subject" => "alice@corp"})
       }
     )
     |> Repo.insert!()

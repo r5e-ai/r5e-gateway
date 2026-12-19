@@ -191,8 +191,6 @@ defmodule Recurse.Gateway.Admin.AuditAgent.Tools.ExplainDenial do
     end
   end
 
-  defp bound_to_output_budget(_), do: ""
-
   @doc """
   Public for tests: per-call input-token bound (used by token-budget
   property assertions).

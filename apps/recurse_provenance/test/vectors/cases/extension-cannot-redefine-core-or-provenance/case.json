@@ -1,0 +1,17 @@
+{
+  "description": "Even when a publisher is trusted by the reader for provenance.r5e.io, attempting to redefine provenance.r5e.io/v2/ToolCall via DefinitionPublished fails closed on both body and authority with core_definition_mismatch.",
+  "minStartSeq": null,
+  "name": "extension-cannot-redefine-core-or-provenance",
+  "trustedChain": "evidence:sha384:1ec63cf64b2c621dab8fe80c0e43fb58e3e7d5dae8f5a97c0763aeb2a2aff56522b66d0f8c926e5fb22bbb660113b246",
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:c4b8150eeed9df15226d3bef81569fbee5abdf8dc924ff4009f54fafff932596509fd08a1e467b01ed1d5b642d1acff5",
+    "bytes:sha384:c4fe295942dd28012bf754f476a547f73b47d9ce49183981a0062fc1ab5132db5030955ca7c1d869efd7a67086bb7c54",
+    "bytes:sha384:dc9ebc18859bb9cfb180a8354c84663e98665f49dcd57b915570576c47634e176c7cf98db323d30fb35c49f0c20d8a48"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084=r5e.io",
+    "key:ml-dsa-87:sha384:62deba6e7399b0a0d9e6c260a63a1a53680a72479e5f7f31a7bd4bbfe6d1be77143bb4d921537fc55f59cbbfe0b46293=provenance.r5e.io,acme.example.com"
+  ],
+  "trustedRoots": null
+}

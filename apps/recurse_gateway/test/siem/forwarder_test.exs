@@ -310,6 +310,36 @@ defmodule Recurse.Gateway.Siem.ForwarderTest do
       assert state.emit_errors_count == 1
       assert drain_contents(string_io) == ""
     end
+
+    test "non-UTF8 binary and non-encodable pid rescue cleanly without crashing the forwarder", %{
+      pid: pid,
+      string_io: string_io
+    } do
+      bad_utf8 =
+        well_formed_payload()
+        |> put_in([:attestation, :correlation_id], <<0xFF, 0xFE>>)
+
+      bad_pid =
+        well_formed_payload()
+        |> put_in([:attestation, :correlation_id], self())
+
+      log =
+        capture_log(fn ->
+          capture_io(fn ->
+            broadcast(bad_utf8)
+            broadcast(bad_pid)
+          end)
+
+          _ = :sys.get_state(pid)
+        end)
+
+      assert log =~ "json_encode_failed"
+      state = :sys.get_state(pid)
+      assert Process.alive?(pid)
+      assert state.emit_errors_count == 2
+      assert state.emitted_count == 0
+      assert drain_contents(string_io) == ""
+    end
   end
 
   describe "handle_info/2 — unrelated messages" do

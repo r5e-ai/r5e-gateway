@@ -21,7 +21,7 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
     :ok = Sandbox.checkout(Repo)
     Sandbox.mode(Repo, {:shared, self()})
 
-    publisher = Key.generate("ed25519")
+    publisher = Key.generate("ml-dsa-87")
     # A publication that leaves one installed definition out, when asked.
     documents =
       if ctx[:short_publication],
@@ -34,7 +34,7 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
     start_supervised!(
       {Runtime,
        deployment: deployment,
-       signer: Key.generate("ed25519"),
+       signer: Key.generate("ml-dsa-87"),
        store: {PostgresEvidenceStore, Repo},
        dir: dir,
        partitions: 1,
@@ -94,7 +94,7 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
            } = Claim.describe()
 
     refute Claim.claimed?()
-    root = Key.generate("ed25519")
+    root = Key.generate("ml-dsa-87")
 
     assert {:error, :wrong_claim_code} = Claim.prepare(ask(root, "not the code"))
 
@@ -125,7 +125,7 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
 
     # Somebody else's signature, or a signature by the right key over the
     # wrong bytes, claims nothing.
-    thief = Key.generate("ed25519")
+    thief = Key.generate("ml-dsa-87")
 
     assert {:error, :signature_is_not_the_claimants} =
              Claim.finalize(%{request | "rootSignature" => signed_by(thief, payload)})
@@ -172,7 +172,7 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
           %{key_id: root.key_id, algorithm: root.algorithm, public_key: root.public_key},
           %{
             key_id: bootstrap,
-            algorithm: "ed25519",
+            algorithm: "ml-dsa-87",
             public_key: Base.decode64!(described["bootstrapKey"]["bytes"])
           }
         ]
@@ -199,8 +199,8 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
 
   test "the terms of a claim are checked before anything is offered for signing", %{dir: dir} do
     :unclaimed = Claim.ensure_started()
-    root = Key.generate("ed25519")
-    other = Key.generate("ed25519")
+    root = Key.generate("ml-dsa-87")
+    other = Key.generate("ml-dsa-87")
     code = code(dir)
 
     assert {:error, :claimed_by_is_not_a_root} =
@@ -220,7 +220,7 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
     assert {:error, :unreadable_public_key} =
              Claim.prepare(
                ask(root, code, %{
-                 "roots" => [%{"publicKey" => %{"algorithm" => "ed25519", "bytes" => "AAAA"}}]
+                 "roots" => [%{"publicKey" => %{"algorithm" => "ml-dsa-87", "bytes" => "AAAA"}}]
                })
              )
 
@@ -238,7 +238,7 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
 
   test "over HTTP: the start is public, and the claim steps answer only to the code", %{dir: dir} do
     :unclaimed = Claim.ensure_started()
-    root = Key.generate("ed25519")
+    root = Key.generate("ml-dsa-87")
 
     call = fn method, path, handler, body ->
       conn = handler.(%{Plug.Test.conn(method, path) | body_params: body})
@@ -305,7 +305,7 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
 
   # The record by which a key introduces itself, alone on its own stream.
   defp introduction(person, deployment) do
-    "key:ed25519:sha256:" <> hex = person.key_id
+    "key:ml-dsa-87:sha384:" <> hex = person.key_id
     stream = "urn:r5e:stream:#{deployment}:authority:principal:#{hex}"
 
     {:ok, profile} =
@@ -374,7 +374,7 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
 
   defp grant(root, deployment, subject, change \\ %{}, at \\ {1, nil}) do
     {seq, previous} = at
-    "key:ed25519:sha256:" <> hex = root.key_id
+    "key:ml-dsa-87:sha384:" <> hex = root.key_id
     stream = "urn:r5e:stream:#{deployment}:authority:root:#{hex}"
 
     {:ok, profile} =
@@ -451,7 +451,7 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
                     else: (_ -> nil)
              end)
 
-    root = Key.generate("ed25519")
+    root = Key.generate("ml-dsa-87")
     gateway = Runtime.info().key_id
 
     # Before the claim the gateway carries no agent traffic; it offers the
@@ -487,7 +487,7 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
 
     # What is refused: a grant from a key that is not one of the declared
     # roots, a grant that names some other key, and anything that is not a grant.
-    stranger = Key.generate("ed25519")
+    stranger = Key.generate("ml-dsa-87")
     assert {:error, :grant_does_not_hold} = Grants.accept(grant(stranger, deployment, gateway))
 
     assert {:error, :no_grant_names_this_gateway} =
@@ -519,7 +519,7 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
 
     # A person's key introduces itself. That record is taken with a grant
     # to the same key and not without one.
-    person = Key.generate("ed25519")
+    person = Key.generate("ml-dsa-87")
     introduced = introduction(person, deployment)
     [%{"ref" => introduction}] = introduced["records"]
 
@@ -582,7 +582,7 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
     past = DateTime.utc_now() |> DateTime.add(-3600) |> DateTime.truncate(:second)
 
     expired =
-      grant(Key.generate("ed25519"), deployment, gateway, %{
+      grant(Key.generate("ml-dsa-87"), deployment, gateway, %{
         "notBefore" => past |> DateTime.add(-3600) |> DateTime.to_iso8601(),
         "notAfter" => DateTime.to_iso8601(past)
       })
@@ -702,9 +702,9 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
       with %{"state" => "unclaimed"} = found <- Claim.describe(), do: found, else: (_ -> nil)
     end)
 
-    root = Key.generate("ed25519")
-    lena = Key.generate("ed25519")
-    new_root = Key.generate("ed25519")
+    root = Key.generate("ml-dsa-87")
+    lena = Key.generate("ml-dsa-87")
+    new_root = Key.generate("ml-dsa-87")
     gateway = Runtime.info().key_id
     who = "mailto:lena@example.com"
 
@@ -745,7 +745,7 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
     # key that is not a root and calls itself a recovery key.
     assert {:error, {:change_not_in_order, "quorum_not_carried"}} = Roots.accept(sent.([]))
 
-    stranger = Key.generate("ed25519")
+    stranger = Key.generate("ml-dsa-87")
     {forged, forged_profile} = change(stranger, "recovery", stranger, deployment, described)
 
     assert {:error, {:change_not_in_order, "unauthorized_recovery_signer"}} =
@@ -786,7 +786,7 @@ defmodule Recurse.Gateway.Evidence.ClaimTest do
 
     # Sending a good change again with junk beside it adds nothing to
     # what later exports carry.
-    junk = %{"ref" => "bytes:sha256:" <> String.duplicate("0", 64), "base64" => "anVuaw=="}
+    junk = %{"ref" => "bytes:sha384:" <> String.duplicate("0", 96), "base64" => "anVuaw=="}
     poisoned = sent.([approval]) |> Map.update!("blobs", &(&1 ++ [junk]))
     assert {:ok, %{"change" => ^changed}} = Roots.accept(poisoned)
     refute Enum.any?(Roots.carried(dir)["blobs"], &(&1["ref"] == junk["ref"]))

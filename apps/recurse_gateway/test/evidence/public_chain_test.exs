@@ -32,7 +32,7 @@ defmodule Recurse.Gateway.Evidence.PublicChainTest do
     start_supervised!(
       {Runtime,
        deployment: deployment,
-       signer: Key.generate("es256"),
+       signer: Key.generate("ml-dsa-87"),
        dir: tmp_dir,
        partitions: 1,
        flush_interval_ms: 20}

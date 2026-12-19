@@ -56,17 +56,17 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.AnthropicMessages do
     text = Keyword.get(opts, :denial_text) || Template.render(intent, deny, template, opts)
 
     [
-      Jason.encode!(%{
+      JSON.encode!(%{
         "type" => "content_block_start",
         "index" => index,
         "content_block" => %{"type" => "text", "text" => ""}
       }),
-      Jason.encode!(%{
+      JSON.encode!(%{
         "type" => "content_block_delta",
         "index" => index,
         "delta" => %{"type" => "text_delta", "text" => text}
       }),
-      Jason.encode!(%{"type" => "content_block_stop", "index" => index})
+      JSON.encode!(%{"type" => "content_block_stop", "index" => index})
     ]
   end
 
@@ -77,7 +77,7 @@ defmodule Recurse.Gateway.LlmProxy.DenialInjector.AnthropicMessages do
   @spec sse_frame(binary()) :: binary()
   def sse_frame(event_json) when is_binary(event_json) do
     type =
-      case Jason.decode(event_json) do
+      case JSON.decode(event_json) do
         {:ok, %{"type" => t}} when is_binary(t) -> t
         _ -> "message"
       end

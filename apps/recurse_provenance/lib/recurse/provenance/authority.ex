@@ -1,26 +1,18 @@
 defmodule Recurse.Provenance.Authority do
   @moduledoc """
   Establishes who was entitled to issue each record, starting from keys
-  the reader chose to trust and following signed records outward.
+  or authenticated root-set revisions the reader trusts and following
+  signed `Endorsement`, `Badge`, `Succession`, and `Revocation` records.
 
-  A capture profile lists the keys an operator says may issue. That is the
-  operator's word. This module is the other way to answer the question: a
-  reader names a few root keys, and a record's issuer has standing only if
-  a chain of `Endorsement` and `Badge` records leads from a root to it,
-  each link granting no more than the one above, with `Revocation` and
-  `Succession` records taken into account.
-
-  Time is the hard part. Every record states its own time, and a stolen
-  key can state any time. So a record that claims to predate the end of
-  its key's standing is believed only when a seal by someone else, with
-  standing of its own, shows it existed by then; otherwise the answer is
-  "could not be established", never "fine".
-
-  Everything here is a pure function over the records of one bundle. The
-  rules are amendment A5 of the Provenance contract.
+  Under `r5e.suite/cnsa2-v1` (Amendment A12), root-signed acts
+  (parentless `Endorsement` and direct root-signed `Revocation`) are
+  evaluated under Uniform Quorum (`R1`) against authenticated root-set
+  revisions `R_i`: every co-signer must verify and belong to `R_i` with
+  zero stray signers, `count(signers) >= R_i.threshold`, and supersession
+  ends `R_i` cleanly unless corroborated by an earlier qualifying seal.
   """
 
-  alias Recurse.Provenance.{Evidence, Start}
+  alias Recurse.Provenance.{Evidence, Key, Start, Suite}
   alias Recurse.Provenance.Grammar.Schema, as: GrammarSchema
 
   @base "provenance.r5e.io/v2/"
@@ -31,52 +23,84 @@ defmodule Recurse.Provenance.Authority do
   @principal @base <> "Principal"
   @publication @base <> "DefinitionPublished"
   @seal @base <> "EpochSeal"
+
+  @auth_def_exempt_kinds [
+    @base <> "ChainStarted",
+    @base <> "Deployment",
+    @base <> "RootsChanged",
+    @base <> "RootChangeApproval",
+    @publication
+  ]
+
   @max_links 16
 
-  @typedoc """
-  One opened record and what the earlier layers found: whether every
-  signature verified, whether the body matched its definition, and
-  whether either of those checks failed outright (as against merely
-  not being possible, for want of a key or a definition).
-  """
-  @type record :: %{
+  @type opened_record :: %{
           ref: String.t(),
           evidence: map(),
           signed?: boolean(),
           body_ok?: boolean(),
-          broken?: boolean()
+          broken?: boolean(),
+          signers: [String.t()],
+          count_differs?: boolean()
         }
 
-  @typedoc "The outcome for one record: result, code, and what it is about."
   @type outcome :: {:ok | :failed | :incomplete, String.t(), String.t() | nil}
 
   @doc """
   The authority outcome for every record that needs one.
 
-  `records` maps a reference to its record. `roots` is the reader's
-  trusted key ids. `seal_cover` maps the reference of each seal whose
-  epoch or membership check held to the references it was shown to cover.
-
-  Returns a map from record reference to outcome. `Principal` and
-  `Succession` records have no entry: they need nobody's permission.
-  Neither does a `DefinitionPublished`: a publisher stands outside the
-  reader's roots, and whether its word counts is the reader's separate
-  choice of trusted publishers, reported by the publication check.
+  Options:
+    * `:suite` — active `Suite.t()` (default `Suite.default()`)
+    * `:revisions` — authenticated `[Start.revision()]` (synthesized from
+      `roots` if `roots` is a plain list and `:revisions` is omitted)
+    * `:def_authenticated?` — `(ref -> boolean())` (default `fn _ -> true end`)
+    * `:pub_result` — `(ref -> :ok | :failed | :incomplete)` (default `fn _ -> :ok end`)
+    * `:core_mismatch_refs` — `MapSet.t(String.t())` (default empty)
   """
   @spec outcomes(
-          %{String.t() => record()},
+          %{String.t() => opened_record()},
           [String.t()] | %{String.t() => [Start.tenure()]},
-          %{String.t() => MapSet.t()}
+          %{String.t() => MapSet.t()},
+          keyword()
         ) :: %{String.t() => outcome()}
-  def outcomes(records, roots, seal_cover) do
-    world = world(records, roots, seal_cover)
+  def outcomes(records, roots, seal_cover, opts \\ []) do
+    world = world(records, roots, seal_cover, opts)
+    def_auth? = world.def_auth?
+    pub_result = Keyword.get(opts, :pub_result, fn _ -> :ok end)
+    core_mismatch = Keyword.get(opts, :core_mismatch_refs, MapSet.new())
 
-    for {ref, record} <- records,
-        kind = Evidence.kind_path(record.evidence),
-        kind not in [@principal, @succession, @publication | Start.kinds()],
-        into: %{} do
-      {ref, outcome(kind, record, world)}
-    end
+    Enum.reduce(records, %{}, fn {ref, record}, acc ->
+      kind = Evidence.kind_path(record.evidence)
+
+      cond do
+        kind in @auth_def_exempt_kinds ->
+          acc
+
+        MapSet.member?(core_mismatch, ref) ->
+          schema_ref =
+            if is_binary(record.evidence["schemaRef"]),
+              do: record.evidence["schemaRef"],
+              else: nil
+
+          Map.put(acc, ref, {:failed, "core_definition_mismatch", schema_ref})
+
+        record.body_ok? and record.signed? and not def_auth?.(ref) ->
+          res = if pub_result.(ref) == :failed, do: :failed, else: :incomplete
+
+          schema_ref =
+            if is_binary(record.evidence["schemaRef"]),
+              do: record.evidence["schemaRef"],
+              else: nil
+
+          Map.put(acc, ref, {res, "unauthenticated_definition", schema_ref})
+
+        kind in [@principal, @succession] ->
+          acc
+
+        true ->
+          Map.put(acc, ref, outcome(kind, record, world))
+      end
+    end)
   end
 
   @doc """
@@ -84,71 +108,137 @@ defmodule Recurse.Provenance.Authority do
   that something existed by a certain time.
   """
   @spec qualifying_seals(
-          %{String.t() => record()},
+          %{String.t() => opened_record()},
           [String.t()] | %{String.t() => [Start.tenure()]},
-          %{String.t() => MapSet.t()}
+          %{String.t() => MapSet.t()},
+          keyword()
         ) :: MapSet.t()
-  def qualifying_seals(records, roots, seal_cover) do
-    world = world(records, roots, seal_cover)
-
-    for {seal_ref, _covered} <- seal_cover,
-        %{signed?: true, evidence: evidence} <- [Map.get(records, seal_ref)],
-        Evidence.kind_path(evidence) == @seal,
-        untouched_standing?(evidence, world),
-        into: MapSet.new(),
-        do: seal_ref
+  def qualifying_seals(records, roots, seal_cover, opts \\ []) do
+    world(records, roots, seal_cover, opts).qualifying_seals
   end
 
-  # -- the world: everything the bundle states about authority -------------
+  # -- world construction ------------------------------------------------------
 
-  defp world(records, roots, seal_cover) do
-    stated = for {_ref, r} <- records, r.signed? and r.body_ok?, do: r
+  defp world(records, roots, seal_cover, opts) do
+    suite = Suite.resolve(Keyword.get(opts, :suite))
+    def_auth? = Keyword.get(opts, :def_authenticated?, fn _ -> true end)
+
+    stated =
+      for {_ref, r} <- records,
+          r.signed? and r.body_ok? and def_auth?.(r.ref),
+          do: r
 
     links =
-      for r <- stated, Evidence.kind_path(r.evidence) in [@endorsement, @badge], into: %{} do
+      for r <- stated,
+          Evidence.kind_path(r.evidence) in [@endorsement, @badge],
+          link_shape_ok?(r),
+          into: %{} do
         {r.ref, link(r)}
       end
 
-    revocations =
-      for r <- stated, Evidence.kind_path(r.evidence) == @revocation do
-        %{
-          ref: r.ref,
-          issuer: r.evidence["issuer"],
-          target: r.evidence["body"]["target"],
-          at: at(r.evidence)
-        }
+    revocations_by_target =
+      for r <- stated,
+          Evidence.kind_path(r.evidence) == @revocation,
+          is_map(r.evidence["body"]),
+          is_binary(r.evidence["body"]["target"]),
+          reduce: %{} do
+        acc ->
+          rv = %{
+            ref: r.ref,
+            issuer: r.evidence["issuer"],
+            signers: Map.get(r, :signers, List.wrap(r.evidence["issuer"])),
+            signed?: r.signed?,
+            target: r.evidence["body"]["target"],
+            at: at(r.evidence)
+          }
+
+          Map.update(acc, rv.target, [rv], &[rv | &1])
       end
 
     {stand_ins, key_ends} = successions(stated)
 
-    # Each root's time as a root. A plain list of keys means each was a
-    # root for all time, which is what a reader who pins keys says.
     tenures =
       if is_map(roots),
         do: roots,
-        else: Map.new(roots, &{&1, [%{from: 0, ended: nil}]})
+        else: Map.new(roots, &{&1, [%{from: nil, ended: nil}]})
 
-    world = %{
+    revisions =
+      case Keyword.fetch(opts, :revisions) do
+        {:ok, revs} when is_list(revs) -> revs
+        _ -> if is_list(roots), do: Start.synthetic_revisions(roots, suite), else: []
+      end
+
+    all_revision_roots =
+      Enum.reduce(revisions, MapSet.new(), fn rev, acc -> MapSet.union(acc, rev.roots) end)
+
+    base_world = %{
+      suite: suite,
+      def_auth?: def_auth?,
       records: records,
       tenures: tenures,
+      revisions: revisions,
+      all_revision_roots: all_revision_roots,
       links: links,
-      revocations: revocations,
+      revocations_by_target: revocations_by_target,
       stand_ins: stand_ins,
       key_ends: key_ends,
       seal_cover: seal_cover,
-      seal_times: %{}
+      seal_times: %{},
+      qualifying_seals: MapSet.new()
     }
 
-    %{world | seal_times: seal_times(world)}
+    {seal_times, qualifying} = compute_qualifying_seals(base_world)
+    %{base_world | seal_times: seal_times, qualifying_seals: qualifying}
   end
 
-  defp link(%{ref: ref, evidence: evidence}) do
+  defp link_shape_ok?(%{evidence: evidence}) do
+    kind = Evidence.kind_path(evidence)
+    issuer = evidence["issuer"]
+    body = evidence["body"]
+
+    with true <- kind in [@endorsement, @badge],
+         true <- is_binary(issuer),
+         t when is_integer(t) <- at(evidence),
+         true <- is_map(body),
+         subject when is_binary(subject) and subject != issuer <- body["subject"],
+         kinds when is_list(kinds) and kinds != [] <- body["kinds"],
+         true <- Enum.all?(kinds, &is_binary/1),
+         nb when is_integer(nb) <- ns(body["notBefore"]),
+         na when is_integer(na) and nb <= na <- ns(body["notAfter"]),
+         true <- kind_link_fields_ok?(kind, body),
+         true <- optional_string_list_ok?(body, "streamPrefixes"),
+         true <- optional_string_list_ok?(body, "actorPrefixes"),
+         true <- not Map.has_key?(body, "actsFor") or is_binary(body["actsFor"]) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp kind_link_fields_ok?(@endorsement, body) do
+    is_boolean(body["mayEndorse"]) and
+      (not Map.has_key?(body, "parent") or is_binary(body["parent"]))
+  end
+
+  defp kind_link_fields_ok?(@badge, body), do: is_binary(body["parent"])
+
+  defp optional_string_list_ok?(body, key) do
+    case Map.fetch(body, key) do
+      :error -> true
+      {:ok, list} when is_list(list) and list != [] -> Enum.all?(list, &is_binary/1)
+      _ -> false
+    end
+  end
+
+  defp link(%{ref: ref, evidence: evidence} = rec) do
     body = evidence["body"]
 
     %{
       ref: ref,
       badge?: Evidence.kind_path(evidence) == @badge,
       issuer: evidence["issuer"],
+      signers: Map.get(rec, :signers, List.wrap(evidence["issuer"])),
+      signed?: rec.signed?,
       subject: body["subject"],
       kinds: body["kinds"],
       streams: body["streamPrefixes"],
@@ -164,24 +254,28 @@ defmodule Recurse.Provenance.Authority do
 
   defp at(evidence), do: ns(evidence["capturedAt"])
 
-  defp ns(text) do
+  defp ns(text) when is_binary(text) do
     case GrammarSchema.timestamp_ns(text) do
       {:ok, ns} -> ns
       :error -> nil
     end
   end
 
-  # Who stands in for whom, and which keys handed over.
-  #
-  # `stand_ins` maps a key to the keys it stands in for, each with the
-  # instant from which it does. `key_ends` maps a key to the succession
-  # that ended it. A key with two different successors, or in a loop of
-  # successions, is ended and nobody stands in for it.
+  defp ns(_other), do: nil
+
+  # -- successions -------------------------------------------------------------
+
   defp successions(stated) do
     all =
-      for r <- stated, Evidence.kind_path(r.evidence) == @succession do
-        body = r.evidence["body"]
-        %{ref: r.ref, from: body["predecessor"], to: body["successor"], at: at(r.evidence)}
+      for r <- stated,
+          Evidence.kind_path(r.evidence) == @succession,
+          is_map(r.evidence["body"]),
+          pred = r.evidence["body"]["predecessor"],
+          succ = r.evidence["body"]["successor"],
+          is_binary(pred) and is_binary(succ),
+          t = at(r.evidence),
+          t != nil do
+        %{ref: r.ref, from: pred, to: succ, at: t}
       end
 
     by_from = Enum.group_by(all, & &1.from)
@@ -199,9 +293,6 @@ defmodule Recurse.Provenance.Authority do
         {from, %{to: to, at: list |> Enum.map(& &1.at) |> Enum.min()}}
       end
 
-    # A loop of hand-overs ends every key on the loop, from the earliest
-    # of them, and none stands in for another. A key that handed over
-    # into the loop from outside is not on it and keeps its own hand-over.
     loops =
       for {from, _} <- edges, loop = loop_through(from, edges), loop != nil, do: {from, loop}
 
@@ -227,8 +318,6 @@ defmodule Recurse.Provenance.Authority do
     {stand_ins, key_ends}
   end
 
-  # The keys of the loop that `start` is on, or nil when following
-  # hand-overs from it never comes back to it.
   defp loop_through(start, edges), do: loop_through(start, start, edges, [start])
 
   defp loop_through(start, key, edges, seen) do
@@ -244,8 +333,6 @@ defmodule Recurse.Provenance.Authority do
     end
   end
 
-  # Every key that comes to stand in for `key`, with the instant it starts:
-  # the latest hand-over on the way, since each must have happened.
   defp forward(_key, _edges, _since, 0), do: []
 
   defp forward(key, edges, since, left) do
@@ -259,165 +346,376 @@ defmodule Recurse.Provenance.Authority do
     end
   end
 
-  # Whether `key`, signing at instant `t`, acts as `as`.
-  # A key is itself, even after it has handed over: what it signs after
-  # that is caught as an ending, so that the report can say which one.
   defp acts_as?(key, key, _t, _world), do: true
 
-  defp acts_as?(key, as, t, world) do
+  defp acts_as?(key, as, t, world) when is_integer(t) do
     world.stand_ins
     |> Map.get(key, [])
     |> Enum.any?(fn {original, since} -> original == as and since <= t end)
   end
 
-  # Whether `key` had become a root by instant `t`. Only a key listed as
-  # a root is one: a root's place never passes to another key by a
-  # hand-over, only by a change of roots on the start stream.
-  defp root_by?(key, t, world) do
-    t != nil and Enum.any?(Map.get(world.tenures, key, []), &(&1.from <= t))
+  defp acts_as?(_key, _as, _t, _world), do: false
+
+  # -- root tenures (legacy) & root-set revisions (A12 R1) ---------------------
+
+  defp tenures_for_root_act(key, t_act, tenures) when is_binary(key) and is_integer(t_act) do
+    tenures
+    |> Map.get(key, [])
+    |> Enum.filter(fn ten -> ten.from == nil or t_act >= ten.from end)
   end
 
-  # What ended the time as a root under which `key` signed something at
-  # `t`, as an ending to weigh; nothing when that time has not ended. A
-  # root that was removed is believed about nothing: what it signed
-  # stands only if something shows it existed before the removal.
-  defp root_ending(key, item_ref, item_at, world) do
-    held = world.tenures |> Map.get(key, []) |> Enum.filter(&(&1.from <= item_at))
+  defp tenures_for_root_act(_key, _t_act, _tenures), do: []
 
-    case {Enum.any?(held, &is_nil(&1.ended)), Enum.max_by(held, & &1.from, fn -> nil end)} do
-      {false, %{ended: %{ref: ref, at: at}}} ->
-        [
-          %{
-            ref: ref,
-            at: at,
-            own?: false,
-            item: item_ref,
-            item_at: item_at,
-            trusted_clock?: false
-          }
-        ]
+  defp latest_tenure(matching) do
+    Enum.max_by(matching, fn ten ->
+      if ten.from != nil, do: {1, ten.from}, else: {0, 0}
+    end)
+  end
 
-      _ ->
-        []
+  defp evaluate_root_act(issuer, ref, t_act, world) do
+    cond do
+      not is_binary(issuer) or Map.get(world.tenures, issuer, []) == [] ->
+        {:no_tenure, nil}
+
+      t_act == nil ->
+        {:before_tenure, nil}
+
+      true ->
+        matching = tenures_for_root_act(issuer, t_act, world.tenures)
+
+        cond do
+          matching == [] ->
+            {:before_tenure, nil}
+
+          Enum.any?(matching, &is_nil(&1.ended)) ->
+            {:ok, nil}
+
+          true ->
+            %{ended: %{at: e_time, ref: e_ref}} = latest_tenure(matching)
+
+            cond do
+              Enum.any?(Map.get(world.seal_times, ref, []), &(&1 < e_time)) -> {:ok, nil}
+              t_act >= e_time -> {:ended, e_ref}
+              true -> {:clock_only, e_ref}
+            end
+        end
     end
   end
 
-  defp root_open?(key, t, world) do
-    world.tenures |> Map.get(key, []) |> Enum.any?(&(&1.from <= t and is_nil(&1.ended)))
+  defp latest_revision(matching) do
+    Enum.max_by(matching, fn rev ->
+      if rev.admitted_at != nil, do: {1, rev.admitted_at}, else: {0, 0}
+    end)
   end
 
-  # -- seals that show something existed by a time ---------------------------
+  defp matching_quorum_revisions(
+         %{signed?: true, signers: [_ | _] = signers, at: t_act},
+         revisions
+       )
+       when is_integer(t_act) do
+    Enum.filter(revisions, fn rev ->
+      (rev.admitted_at == nil or t_act >= rev.admitted_at) and
+        length(signers) >= rev.threshold and
+        Enum.all?(signers, &MapSet.member?(rev.roots, &1))
+    end)
+  end
 
-  # A seal counts only when it is signed and its own issuer has a chain
-  # that covers it, with no link of that chain ever taken back or handed
-  # over, and with a root that is still a root. A sealer whose chain
-  # hangs from a root since removed still counts if a root now in place
-  # also vouches for that sealer over the same stream: the gateway that
-  # sealed the old root's grants and was then endorsed by the new root.
-  # A sealer that only a removed root ever vouched for does not, so
-  # whoever holds a removed root cannot make a sealer of their own and
-  # date their own history. Nothing here needs a seal to judge a seal.
-  defp seal_times(world) do
-    for {seal_ref, covered} <- world.seal_cover,
-        %{signed?: true, evidence: evidence} <- [Map.get(world.records, seal_ref)],
-        Evidence.kind_path(evidence) == @seal,
-        untouched_standing?(evidence, world),
-        item <- covered,
-        reduce: %{} do
-      acc -> Map.update(acc, item, [at(evidence)], &[at(evidence) | &1])
+  defp matching_quorum_revisions(_act, _revisions), do: []
+
+  defp evaluate_root_act_revisions(act, world) do
+    signers = act.signers
+    all_roots = world.all_revision_roots
+
+    cond do
+      signers == [] or not MapSet.member?(all_roots, hd(signers)) ->
+        {:no_standing, List.first(signers)}
+
+      true ->
+        member_revs =
+          Enum.filter(world.revisions, fn rev ->
+            Enum.all?(signers, &MapSet.member?(rev.roots, &1))
+          end)
+
+        if member_revs == [] do
+          strays = Enum.reject(signers, &MapSet.member?(all_roots, &1))
+          offender = if strays != [], do: Enum.min(strays), else: Enum.min(tl(signers))
+          {:no_standing, offender}
+        else
+          evaluate_member_revisions(act, signers, member_revs, world)
+        end
     end
   end
 
-  defp untouched_standing?(evidence, world) do
-    issuer = evidence["issuer"]
-    clean = clean_chains(issuer, at(evidence), evidence, world)
-    covering = Enum.filter(clean, fn chain -> Enum.all?(chain, &covers?(&1, evidence)) end)
+  defp evaluate_member_revisions(%{at: nil}, _signers, _member_revs, _world),
+    do: {:not_covered, nil}
 
-    Enum.any?(covering, fn [top | _] -> root_open?(top.issuer, top.at, world) end) or
-      (covering != [] and
-         Enum.any?(clean, fn [top | _] = chain ->
-           root_open?(top.issuer, top.at, world) and
-             Enum.all?(chain, fn link ->
-               @seal in link.kinds and prefixed?(link.streams, evidence["body"]["stream"])
-             end)
-         end))
-  end
+  defp evaluate_member_revisions(act, signers, member_revs, world) do
+    t_act = act.at
 
-  # The complete chains for `key` that nothing below the root has ended.
-  defp clean_chains(key, t, evidence, world) do
-    for last <- last_links(key, t, world),
-        {:complete, chain} <- [ancestry(last, world)],
-        item = %{ref: nil, at: at(evidence), issuer: evidence["issuer"]},
-        revoked(chain, item, world) == [],
-        key_ended(
-          Enum.map(tl(chain), &%{ref: &1.ref, at: &1.at, issuer: &1.issuer}) ++ [item],
-          world
-        ) ==
-          [],
-        do: chain
-  end
+    admitted_revs =
+      Enum.filter(member_revs, fn rev -> rev.admitted_at == nil or t_act >= rev.admitted_at end)
 
-  # -- chains ----------------------------------------------------------------
+    if admitted_revs == [] do
+      {:not_covered, nil}
+    else
+      quorum_revs =
+        Enum.filter(admitted_revs, fn rev ->
+          act.signed? and length(signers) >= rev.threshold
+        end)
 
-  # The links that could be the last link of a chain for `key` signing at
-  # `t`: those naming it as subject, and endorsements naming a key it
-  # stands in for. A badge dies with its key.
-  defp last_links(key, t, world) do
-    for {_ref, l} <- world.links,
-        l.subject == key or (not l.badge? and acts_as?(key, l.subject, t, world)),
-        l.issuer != l.subject,
-        do: l
-  end
+      cond do
+        quorum_revs == [] ->
+          {:quorum_not_met, nil}
 
-  # The chain above a link, root first.
-  #
-  #   {:complete, links}        reaches a trusted root, every step valid
-  #   {:missing, ref, links}    valid as far as carried; `ref` is the parent
-  #                             the top carried link names and nobody carried
-  #   :invalid                  a step breaks a rule
-  defp ancestry(link, world), do: ancestry(link, [link], world)
+        Enum.any?(quorum_revs, &is_nil(&1.superseded_by)) ->
+          {:ok, nil}
 
-  defp ancestry(_link, chain, _world) when length(chain) > @max_links, do: :invalid
+        true ->
+          %{superseded_by: %{at: e_time, ref: e_ref}} = latest_revision(quorum_revs)
 
-  defp ancestry(%{parent: nil} = top, chain, world) do
-    if not top.badge? and top.issuer != top.subject and root_by?(top.issuer, top.at, world),
-      do: {:complete, chain},
-      else: :invalid
-  end
-
-  defp ancestry(%{parent: parent_ref} = child, chain, world) do
-    case world.links do
-      %{^parent_ref => parent} ->
-        if parent not in chain and step_ok?(parent, child, world),
-          do: ancestry(parent, [parent | chain], world),
-          else: :invalid
-
-      _ ->
-        if could_be_a_grant?(parent_ref, [@endorsement], world),
-          do: {:missing, parent_ref, chain},
-          else: :invalid
+          cond do
+            Enum.any?(Map.get(world.seal_times, act.ref, []), &(&1 < e_time)) -> {:ok, nil}
+            t_act >= e_time -> {:ended, e_ref}
+            true -> {:clock_only, e_ref}
+          end
+      end
     end
   end
 
-  # A reference nobody carried, or a grant that is carried but could not
-  # be checked (its key or definition is missing), might yet be a valid
-  # grant. A badge is never a parent, so only an endorsement will do there. One that is carried and failed a check, or is some other kind
-  # of record, is not.
-  defp could_be_a_grant?(ref, kinds, world) do
-    case world.records do
-      %{^ref => %{evidence: evidence, broken?: broken?}} ->
-        not broken? and Evidence.kind_path(evidence) in kinds and
-          not is_map_key(world.links, ref)
+  defp map_root_act_finding(:ok, _about, ok_about), do: {:ok, "ok", ok_about}
+  defp map_root_act_finding(:ended, about, _ok_about), do: {:failed, "ended", about}
 
-      _ ->
+  defp map_root_act_finding(:clock_only, about, _ok_about),
+    do: {:incomplete, "time_rests_on_the_signer", about}
+
+  defp map_root_act_finding(:quorum_not_met, _about, _ok_about),
+    do: {:failed, "quorum_not_met", nil}
+
+  defp map_root_act_finding(:not_covered, _about, _ok_about), do: {:failed, "not_covered", nil}
+  defp map_root_act_finding(_status, about, _ok_about), do: {:failed, "no_standing", about}
+
+  # -- qualifying corroborating seals -----------------------------------------
+
+  defp compute_qualifying_seals(world) do
+    Enum.reduce(world.seal_cover, {%{}, MapSet.new()}, fn {seal_ref, covered}, {times, qual} ->
+      if MapSet.size(covered) > 0 and seal_qualifies?(seal_ref, world) do
+        t_seal = at(world.records[seal_ref].evidence)
+
+        times =
+          Enum.reduce(covered, times, fn c_ref, acc ->
+            Map.update(acc, c_ref, [t_seal], &[t_seal | &1])
+          end)
+
+        {times, MapSet.put(qual, seal_ref)}
+      else
+        {times, qual}
+      end
+    end)
+  end
+
+  defp seal_qualifies?(seal_ref, world) do
+    with %{signed?: true, body_ok?: true, evidence: evidence} <- Map.get(world.records, seal_ref),
+         true <- Evidence.kind_path(evidence) == @seal,
+         true <- world.def_auth?.(seal_ref),
+         t_seal when is_integer(t_seal) <- at(evidence),
+         s_issuer when is_binary(s_issuer) <- evidence["issuer"],
+         false <- Map.has_key?(world.key_ends, s_issuer) do
+      evidence
+      |> links_for_ordinary(s_issuer, t_seal, world)
+      |> Enum.any?(fn bottom_link ->
+        case ancestry(bottom_link, world, nil) do
+          {:complete, full_chain} ->
+            Enum.all?(full_chain, &covers?(&1, evidence)) and
+              chain_clean?(full_chain, world) and
+              top_qualifies_seal?(hd(full_chain), evidence, s_issuer, world)
+
+          _ ->
+            false
+        end
+      end)
+    else
+      _ -> false
+    end
+  end
+
+  defp top_qualifies_seal?(l0, seal_ev, s_issuer, %{suite: %{enforce_r1_quorum?: true}} = world) do
+    if l0.at == nil do
+      false
+    else
+      l0_revs = matching_quorum_revisions(l0, world.revisions)
+
+      cond do
+        l0_revs == [] ->
+          false
+
+        Enum.any?(l0_revs, &is_nil(&1.superseded_by)) ->
+          true
+
+        true ->
+          %{superseded_by: %{at: end_at}} = latest_revision(l0_revs)
+          l0.at < end_at and sealer_vouched_by_open_root?(seal_ev, s_issuer, world)
+      end
+    end
+  end
+
+  defp top_qualifies_seal?(l0, seal_ev, s_issuer, world) do
+    if l0.at == nil do
+      false
+    else
+      l0_tens = tenures_for_root_act(l0.issuer, l0.at, world.tenures)
+
+      cond do
+        l0_tens == [] ->
+          false
+
+        Enum.any?(l0_tens, &is_nil(&1.ended)) ->
+          true
+
+        true ->
+          %{ended: %{at: end_at}} = latest_tenure(l0_tens)
+          l0.at < end_at and sealer_vouched_by_open_root?(seal_ev, s_issuer, world)
+      end
+    end
+  end
+
+  defp sealer_vouched_by_open_root?(seal_ev, s_issuer, world) do
+    world.links
+    |> Map.values()
+    |> Enum.any?(fn cand ->
+      matches_subject? =
+        if cand.badge?,
+          do: s_issuer == cand.subject,
+          else: cand.not_after != nil and acts_as?(s_issuer, cand.subject, cand.not_after, world)
+
+      with true <- matches_subject?,
+           true <- covers_any_window?(cand, seal_ev),
+           {:complete, vouch_chain} <- ancestry(cand, world, nil),
+           true <- Enum.all?(vouch_chain, &covers_any_window?(&1, seal_ev)),
+           true <- top_is_open?(hd(vouch_chain), world) do
+        chain_clean?(vouch_chain, world)
+      else
+        _ -> false
+      end
+    end)
+  end
+
+  defp top_is_open?(m0, %{suite: %{enforce_r1_quorum?: true}} = world) do
+    m0
+    |> matching_quorum_revisions(world.revisions)
+    |> Enum.any?(&is_nil(&1.superseded_by))
+  end
+
+  defp top_is_open?(m0, world) do
+    m0.at != nil and
+      m0.issuer
+      |> tenures_for_root_act(m0.at, world.tenures)
+      |> Enum.any?(&is_nil(&1.ended))
+  end
+
+  defp chain_clean?(chain, world) do
+    empty_world = %{world | seal_times: %{}}
+
+    no_rev? =
+      not Enum.any?(chain, fn link_k ->
+        world.revocations_by_target
+        |> Map.get(link_k.ref, [])
+        |> Enum.any?(fn rv ->
+          {entitled, _above, _own} = evaluate_revocation_entitlement(rv, link_k, empty_world)
+          entitled
+        end)
+      end)
+
+    no_succ? =
+      not Enum.any?(tl(chain), fn child_link ->
+        is_binary(child_link.issuer) and Map.has_key?(world.key_ends, child_link.issuer)
+      end)
+
+    no_rev? and no_succ?
+  end
+
+  # -- chains & coverage -------------------------------------------------------
+
+  defp links_for_ordinary(evidence, signer, t_rec, world)
+       when is_binary(signer) and is_integer(t_rec) do
+    for {_ref, link} <- world.links,
+        (link.badge? and signer == link.subject) or
+          (not link.badge? and acts_as?(signer, link.subject, t_rec, world)),
+        covers?(link, evidence),
+        do: link
+  end
+
+  defp links_for_ordinary(_evidence, _signer, _t_rec, _world), do: []
+
+  defp ancestry(bottom_link, world, extra_tail_ref) do
+    max_links = if extra_tail_ref != nil, do: 15, else: 16
+    max_missing = if extra_tail_ref != nil, do: 14, else: 15
+    seen = MapSet.new([bottom_link.ref | List.wrap(extra_tail_ref)])
+    walk_up(bottom_link, [bottom_link], seen, max_links, max_missing, world)
+  end
+
+  defp walk_up(%{parent: nil} = curr, run_rev, _seen, _max_links, _max_missing, world) do
+    if curr.badge? do
+      :invalid
+    else
+      rooted? =
+        if world.suite.enforce_r1_quorum? do
+          matching_quorum_revisions(curr, world.revisions) != []
+        else
+          curr.at != nil and tenures_for_root_act(curr.issuer, curr.at, world.tenures) != []
+        end
+
+      if rooted?, do: {:complete, run_rev}, else: :invalid
+    end
+  end
+
+  defp walk_up(%{parent: p_ref} = curr, run_rev, seen, max_links, max_missing, world) do
+    case Map.fetch(world.links, p_ref) do
+      {:ok, p_link} ->
+        if MapSet.member?(seen, p_ref) or length(run_rev) >= max_links or
+             not step_ok?(p_link, curr, world) do
+          :invalid
+        else
+          walk_up(
+            p_link,
+            [p_link | run_rev],
+            MapSet.put(seen, p_ref),
+            max_links,
+            max_missing,
+            world
+          )
+        end
+
+      :error ->
+        if not MapSet.member?(seen, p_ref) and length(run_rev) <= max_missing and
+             might_yet_be_valid_grant?(p_ref, world) do
+          {:missing, p_ref, run_rev}
+        else
+          :invalid
+        end
+    end
+  end
+
+  defp might_yet_be_valid_grant?(ref, world) do
+    case Map.fetch(world.records, ref) do
+      :error ->
         true
+
+      {:ok, cand} ->
+        kind = Evidence.kind_path(cand.evidence)
+
+        cond do
+          kind not in [@endorsement, @badge] -> false
+          cand.broken? -> false
+          cand.signed? and cand.body_ok? -> false
+          cand.body_ok? and not link_shape_ok?(cand) -> false
+          true -> true
+        end
     end
   end
 
-  # A link never grants more than its parent, and was issued by the
-  # parent's subject while the parent was in force.
   defp step_ok?(parent, child, world) do
-    not parent.badge? and parent.may_endorse? and child.issuer != child.subject and
+    not parent.badge? and parent.may_endorse? and parent.ref != child.ref and
+      child.issuer != child.subject and child.parent == parent.ref and
       acts_as?(child.issuer, parent.subject, child.at, world) and
       within?(child.at, parent) and
       child.kinds -- parent.kinds == [] and
@@ -427,7 +725,7 @@ defmodule Recurse.Provenance.Authority do
       (parent.acts_for == nil or child.acts_for == parent.acts_for)
   end
 
-  defp within?(t, link), do: t != nil and link.not_before <= t and t <= link.not_after
+  defp within?(t, link), do: is_integer(t) and link.not_before <= t and t <= link.not_after
 
   defp narrower?(_child, nil), do: true
   defp narrower?(nil, _parent), do: false
@@ -435,20 +733,24 @@ defmodule Recurse.Provenance.Authority do
   defp narrower?(child, parent),
     do: Enum.all?(child, fn c -> Enum.any?(parent, &String.starts_with?(c, &1)) end)
 
-  # Whether a link covers a record. A seal is tested on the stream it
-  # seals, not the stream it sits in.
-  defp covers?(link, evidence) do
-    stream =
-      if Evidence.kind_path(evidence) == @seal,
-        do: evidence["body"]["stream"],
-        else: evidence["stream"]
+  defp covers_any_window?(link, evidence) do
+    kind = Evidence.kind_path(evidence)
 
-    Evidence.kind_path(evidence) in link.kinds and
+    stream =
+      if kind == @seal do
+        if is_map(evidence["body"]), do: evidence["body"]["stream"], else: nil
+      else
+        evidence["stream"]
+      end
+
+    kind != nil and kind in link.kinds and
       prefixed?(link.streams, stream) and
       prefixed?(link.actors, evidence["actor"]) and
-      (link.acts_for == nil or evidence["onBehalfOf"] == link.acts_for) and
-      within?(at(evidence), link)
+      (link.acts_for == nil or evidence["onBehalfOf"] == link.acts_for)
   end
+
+  defp covers?(link, evidence),
+    do: covers_any_window?(link, evidence) and within?(at(evidence), link)
 
   defp prefixed?(nil, _value), do: true
 
@@ -457,314 +759,470 @@ defmodule Recurse.Provenance.Authority do
 
   defp prefixed?(_prefixes, _value), do: false
 
-  # -- endings ----------------------------------------------------------------
+  # -- revocations & endings ---------------------------------------------------
 
-  # Every ending that touches a chain, for the item signed under it.
-  #
-  # Each is `%{ref, at, own?, item, item_at}`: the ending record, when it
-  # says it happened, whether the key it ends signed it, and the thing
-  # whose time it is compared with. A revocation is compared with the item
-  # itself. A hand-over is compared with whatever the old key signed after
-  # it: the next link down, or the item.
-  defp endings(chain, evidence, item_ref, world) do
-    item = %{ref: item_ref, at: at(evidence), issuer: evidence["issuer"]}
-    revoked(chain, item, world) ++ handed_over(chain, item, world)
-  end
+  defp compare_step_with_ending(step_ref, step_at, ending_ref, ending_at, ending_kind, world) do
+    if step_at == nil do
+      :applies
+    else
+      step_seals = Map.get(world.seal_times, step_ref, [])
 
-  # A revocation of a link reaches everything issued beneath it: each
-  # link below, and the item. So a link minted under a grant after that
-  # grant was taken back fails, whatever date the record under it claims.
-  defp revoked(chain, item, world) do
-    for {link, index} <- Enum.with_index(chain),
-        rv <- world.revocations,
-        rv.target == link.ref,
-        standing = revoker(rv, link, Enum.take(chain, index + 1), world),
-        standing != :none,
-        thing <- Enum.drop(chain, index + 1) ++ [item] do
-      %{
-        ref: rv.ref,
-        at: rv.at,
-        own?: standing == :own,
-        item: thing.ref,
-        item_at: thing.at,
-        trusted_clock?: false
-      }
+      case ending_kind do
+        :above ->
+          cond do
+            Enum.any?(step_seals, &(&1 < ending_at)) -> :precedes
+            step_at >= ending_at -> :applies
+            true -> :clock_only
+          end
+
+        :self ->
+          ending_seals = Map.get(world.seal_times, ending_ref, [])
+          first_seals = Enum.reject(step_seals, fn s -> Enum.any?(ending_seals, &(&1 <= s)) end)
+
+          cond do
+            Enum.any?(first_seals, &(&1 < ending_at)) -> :precedes
+            step_at >= ending_at and first_seals == [] -> :applies
+            true -> :clock_only
+          end
+      end
     end
   end
 
-  # Whether a revocation comes from above the link, from the link's own
-  # subject, or from nobody entitled.
-  #
-  # A key that has handed over no longer revokes. A revocation it dates
-  # before its hand-over is its own word about its own past, so it counts
-  # only when a seal shows the revocation existed by then, or when the
-  # key is a trusted root.
-  defp revoker(rv, link, link_and_above, world) do
+  defp revoker_active_at?(rv, world) do
     cond do
-      Enum.any?(link_and_above, &revokes_as?(rv, &1.issuer, world)) -> :above
-      root_revokes?(rv, link_and_above, world) -> :above
-      revokes_as?(rv, link.subject, world) -> :own
-      true -> :none
+      not is_binary(rv.issuer) or rv.at == nil ->
+        false
+
+      Map.has_key?(world.key_ends, rv.issuer) ->
+        %{at: e_time, ref: e_ref} = world.key_ends[rv.issuer]
+        compare_step_with_ending(rv.ref, rv.at, e_ref, e_time, :self, world) == :precedes
+
+      true ->
+        true
     end
   end
 
-  # A key that is a root when it revokes may take back any grant on its
-  # own deployment's chain, including one a root before it gave.
-  # Otherwise replacing a stolen root would leave the new root unable to
-  # undo what the thief granted. "Its own chain" has to be shown: the
-  # links carried above the grant must reach one that a root of this
-  # deployment gave. A grant whose top is missing, or was given by some
-  # other party's key, is not this root's to take back. A root since
-  # removed counts only if a seal shows its revocation existed before it
-  # was removed.
-  defp root_revokes?(rv, [%{parent: nil, issuer: top} | _], world)
-       when is_map_key(world.tenures, top) do
-    world.tenures
-    |> Map.get(rv.issuer, [])
-    |> Enum.any?(fn tenure ->
-      tenure.from <= rv.at and
-        case tenure.ended do
-          nil -> true
-          %{at: ended} -> Enum.any?(Map.get(world.seal_times, rv.ref, []), &(&1 < ended))
-        end
-    end)
+  defp walk_above_for_revocation(target_link, world) do
+    init_above =
+      if target_link.parent != nil, do: MapSet.new([target_link.issuer]), else: MapSet.new()
+
+    walk_rev_ancestors(target_link, init_above, MapSet.new([target_link.ref]), world)
   end
 
-  defp root_revokes?(_rv, _chain, _world), do: false
+  defp walk_rev_ancestors(%{parent: nil} = curr, above, _seen, _world),
+    do: {curr, above, nil}
 
-  defp revokes_as?(rv, as, world) do
-    acts_as?(rv.issuer, as, rv.at, world) and
-      case world.key_ends do
-        %{^as => %{at: ended}} when as == rv.issuer ->
-          Enum.any?(Map.get(world.seal_times, rv.ref, []), &(&1 < ended))
+  defp walk_rev_ancestors(%{parent: p_ref} = curr, above, seen, world) do
+    case Map.fetch(world.links, p_ref) do
+      :error ->
+        missing =
+          if not MapSet.member?(seen, p_ref) and MapSet.size(seen) <= 15 and
+               might_yet_be_valid_grant?(p_ref, world),
+             do: p_ref,
+             else: nil
+
+        {curr, above, missing}
+
+      {:ok, p_link} ->
+        if MapSet.member?(seen, p_ref) or MapSet.size(seen) >= 16 or
+             not step_ok?(p_link, curr, world) do
+          {curr, above, nil}
+        else
+          above = if p_link.parent != nil, do: MapSet.put(above, p_link.issuer), else: above
+          walk_rev_ancestors(p_link, above, MapSet.put(seen, p_ref), world)
+        end
+    end
+  end
+
+  defp evaluate_revocation_entitlement(rv, target_link, world) do
+    if not is_binary(rv.issuer) or rv.at == nil do
+      {false, false, {:failed, "no_standing", if(is_binary(rv.issuer), do: rv.issuer, else: nil)}}
+    else
+      {top, non_root_above, missing_ancestor} = walk_above_for_revocation(target_link, world)
+
+      if world.suite.enforce_r1_quorum? do
+        evaluate_revocation_r1(rv, target_link, top, non_root_above, missing_ancestor, world)
+      else
+        evaluate_revocation_legacy(rv, target_link, top, non_root_above, missing_ancestor, world)
+      end
+    end
+  end
+
+  defp evaluate_revocation_legacy(rv, target_link, top, non_root_above, missing_ancestor, world) do
+    reaches_root? =
+      top.parent == nil and not top.badge? and Map.get(world.tenures, top.issuer, []) != []
+
+    active_root? =
+      Map.get(world.tenures, rv.issuer, []) != [] and
+        elem(evaluate_root_act(rv.issuer, rv.ref, rv.at, world), 0) == :ok
+
+    non_root_active? = revoker_active_at?(rv, world)
+
+    cond do
+      active_root? and reaches_root? ->
+        {true, true, {:ok, "ok", target_link.ref}}
+
+      non_root_active? and Enum.any?(non_root_above, &acts_as?(rv.issuer, &1, rv.at, world)) ->
+        {true, true, {:ok, "ok", target_link.ref}}
+
+      non_root_active? and acts_as?(rv.issuer, target_link.subject, rv.at, world) ->
+        {true, false, {:ok, "ok", target_link.ref}}
+
+      not active_root? and not non_root_active? ->
+        {false, false, {:failed, "no_standing", rv.issuer}}
+
+      missing_ancestor != nil ->
+        {false, false, {:incomplete, "chain_not_carried", missing_ancestor}}
+
+      true ->
+        {false, false, {:failed, "no_standing", rv.issuer}}
+    end
+  end
+
+  defp evaluate_revocation_r1(rv, target_link, top, non_root_above, missing_ancestor, world) do
+    reaches_root? =
+      top.parent == nil and not top.badge? and
+        Enum.any?(world.revisions, fn rev ->
+          length(top.signers) >= rev.threshold and
+            Enum.all?(top.signers, &MapSet.member?(rev.roots, &1))
+        end)
+
+    if length(rv.signers) == 1 do
+      non_root_active? =
+        Key.algorithm_tag(rv.issuer) in world.suite.non_root_algs and
+          revoker_active_at?(rv, world)
+
+      cond do
+        non_root_active? and Enum.any?(non_root_above, &acts_as?(rv.issuer, &1, rv.at, world)) ->
+          {true, true, {:ok, "ok", target_link.ref}}
+
+        non_root_active? and acts_as?(rv.issuer, target_link.subject, rv.at, world) ->
+          {true, false, {:ok, "ok", target_link.ref}}
+
+        true ->
+          {r_status, r_about} = evaluate_root_act_revisions(rv, world)
+
+          cond do
+            reaches_root? ->
+              finding = map_root_act_finding(r_status, r_about, target_link.ref)
+              {r_status == :ok, r_status == :ok, finding}
+
+            missing_ancestor != nil ->
+              if r_status == :ok or non_root_active?,
+                do: {false, false, {:incomplete, "chain_not_carried", missing_ancestor}},
+                else: {false, false, map_root_act_finding(r_status, r_about, target_link.ref)}
+
+            true ->
+              {false, false, {:failed, "no_standing", rv.issuer}}
+          end
+      end
+    else
+      {r_status, r_about} = evaluate_root_act_revisions(rv, world)
+
+      cond do
+        reaches_root? ->
+          finding = map_root_act_finding(r_status, r_about, target_link.ref)
+          {r_status == :ok, r_status == :ok, finding}
+
+        missing_ancestor != nil ->
+          if r_status == :ok,
+            do: {false, false, {:incomplete, "chain_not_carried", missing_ancestor}},
+            else: {false, false, map_root_act_finding(r_status, r_about, target_link.ref)}
+
+        r_status == :ok ->
+          {false, false, {:failed, "no_standing", rv.issuer}}
+
+        true ->
+          {false, false, map_root_act_finding(r_status, r_about, target_link.ref)}
+      end
+    end
+  end
+
+  defp evaluate_steps_endings(links, final_step, world) do
+    steps = links ++ [final_step]
+
+    # 0. Root tenure / revision ending on parentless L0
+    {applies, clocks} =
+      case links do
+        [%{parent: nil} = l0 | _] ->
+          {status, end_ref} =
+            if world.suite.enforce_r1_quorum?,
+              do: evaluate_root_act_revisions(l0, world),
+              else: evaluate_root_act(l0.issuer, l0.ref, l0.at, world)
+
+          case status do
+            :ok -> {[], []}
+            :ended when end_ref != nil -> {[end_ref], []}
+            :clock_only when end_ref != nil -> {[], [end_ref]}
+            _ -> {[l0.ref], []}
+          end
 
         _ ->
-          true
+          {[], []}
       end
-  end
 
-  # What each key in the chain signed: the root signed the first link,
-  # each subject signed the next link, the last subject signed the item.
-  # A root's time is ended by a change of roots; any other key's by its
-  # own hand-over.
-  defp handed_over([%{parent: nil} = top | rest], item, world) do
-    signed = Enum.map(rest, &%{ref: &1.ref, at: &1.at, issuer: &1.issuer}) ++ [item]
-    root_ending(top.issuer, top.ref, top.at, world) ++ key_ended(signed, world)
-  end
+    # 1. Revocations of link_k compared with every step after link_k
+    {applies, clocks} =
+      links
+      |> Enum.with_index()
+      |> Enum.reduce({applies, clocks}, fn {link_k, k}, acc ->
+        after_steps = Enum.drop(steps, k + 1)
 
-  defp handed_over(chain, item, world) do
-    signed = Enum.map(chain, &%{ref: &1.ref, at: &1.at, issuer: &1.issuer}) ++ [item]
-    key_ended(signed, world)
-  end
+        world.revocations_by_target
+        |> Map.get(link_k.ref, [])
+        |> Enum.reduce(acc, fn rv, {app, clk} ->
+          case evaluate_revocation_entitlement(rv, link_k, world) do
+            {true, from_above, _own} when is_integer(rv.at) ->
+              e_kind = if from_above, do: :above, else: :self
 
-  defp key_ended(signed, world) do
-    for %{issuer: key} = thing <- signed,
-        %{ref: ref, at: at} <- [Map.get(world.key_ends, key)] do
-      %{
-        ref: ref,
-        at: at,
-        own?: true,
-        item: thing.ref,
-        item_at: thing.at,
-        trusted_clock?: false
-      }
-    end
-  end
+              Enum.reduce(after_steps, {app, clk}, fn step, {a, c} ->
+                case compare_step_with_ending(step.ref, step.at, rv.ref, rv.at, e_kind, world) do
+                  :applies -> {[rv.ref | a], c}
+                  :clock_only -> {a, [rv.ref | c]}
+                  :precedes -> {a, c}
+                end
+              end)
 
-  # :precedes — shown to have existed before the ending took hold
-  # :applies  — the ending reaches it
-  # :clock    — neither can be shown; it rests on the signer's word
-  #
-  # An ending signed from above is believed about its own date. One signed
-  # by the key it ends is not: it reaches a record only when the record is
-  # dated at or after it and was not shown to exist before the ending was.
-  # And such a record is in the clear only when it was shown to exist
-  # before the date the ending itself claims.
-  defp weigh(%{trusted_clock?: true} = ending, _world),
-    do: if(ending.item_at < ending.at, do: :precedes, else: :applies)
+            _ ->
+              {app, clk}
+          end
+        end)
+      end)
 
-  defp weigh(%{own?: false} = ending, world) do
-    shown = Map.get(world.seal_times, ending.item, [])
+    # 2. Non-root successions for non-root links and final_step
+    non_root_steps =
+      Enum.reject(links, &is_nil(&1.parent)) ++ [final_step]
 
-    cond do
-      Enum.any?(shown, &(&1 < ending.at)) -> :precedes
-      ending.item_at >= ending.at -> :applies
-      true -> :clock
-    end
-  end
+    {applies, clocks} =
+      Enum.reduce(non_root_steps, {applies, clocks}, fn step, {app, clk} ->
+        case is_binary(step.issuer) and is_integer(step.at) and
+               Map.get(world.key_ends, step.issuer) do
+          %{at: e_time, ref: e_ref} ->
+            case compare_step_with_ending(step.ref, step.at, e_ref, e_time, :self, world) do
+              :applies -> {[e_ref | app], clk}
+              :clock_only -> {app, [e_ref | clk]}
+              :precedes -> {app, clk}
+            end
 
-  defp weigh(%{own?: true} = ending, world) do
-    shown = Map.get(world.seal_times, ending.item, [])
-    ending_shown = Map.get(world.seal_times, ending.ref, [])
-    first? = fn s -> not Enum.any?(ending_shown, &(&1 <= s)) end
+          _ ->
+            {app, clk}
+        end
+      end)
 
     cond do
-      Enum.any?(shown, &(&1 < ending.at and first?.(&1))) -> :precedes
-      ending.item_at >= ending.at and not Enum.any?(shown, first?) -> :applies
-      true -> :clock
-    end
-  end
-
-  # What the endings make of a chain: `:ok`, or the lowest-referenced
-  # ending that applies, or the lowest that rests on the signer's clock.
-  defp verdict(ends, world) do
-    weighed = Enum.group_by(ends, &weigh(&1, world), & &1.ref)
-
-    cond do
-      weighed[:applies] -> {:ended, Enum.min(weighed[:applies])}
-      weighed[:clock] -> {:clock, Enum.min(weighed[:clock])}
-      true -> :ok
+      applies != [] -> {4, Enum.min(applies)}
+      clocks != [] -> {2, Enum.min(clocks)}
+      true -> {1, nil}
     end
   end
 
   # -- outcomes ---------------------------------------------------------------
 
-  defp outcome(@revocation, %{ref: ref, evidence: evidence}, world) do
-    target = evidence["body"]["target"]
-    issuer = evidence["issuer"]
+  defp outcome(@revocation, %{ref: ref, evidence: evidence} = rec, world) do
+    target = if is_map(evidence["body"]), do: evidence["body"]["target"], else: nil
 
-    case world.links do
-      %{^target => link} ->
-        {chain, missing} =
-          case ancestry(link, world) do
-            {:complete, chain} -> {chain, nil}
-            {:missing, missing, chain} -> {chain, missing}
-            :invalid -> {[link], nil}
-          end
+    if not is_binary(target) do
+      {:failed, "not_covered", nil}
+    else
+      case Map.fetch(world.links, target) do
+        {:ok, target_link} ->
+          rv = %{
+            ref: ref,
+            issuer: evidence["issuer"],
+            signers: Map.get(rec, :signers, List.wrap(evidence["issuer"])),
+            signed?: rec.signed?,
+            target: target,
+            at: at(evidence)
+          }
 
-        rv = %{ref: ref, issuer: issuer, at: at(evidence)}
+          {_entitled, _above, own_finding} =
+            evaluate_revocation_entitlement(rv, target_link, world)
 
-        cond do
-          revoker(rv, link, chain, world) != :none -> {:ok, "ok", target}
-          # Someone above the carried links may be the issuer; it cannot be told.
-          missing -> {:incomplete, "chain_not_carried", missing}
-          true -> {:failed, "no_standing", issuer}
-        end
+          own_finding
 
-      _ ->
-        if could_be_a_grant?(target, [@endorsement, @badge], world),
-          do: {:incomplete, "chain_not_carried", target},
-          else: {:failed, "not_covered", nil}
+        :error ->
+          if might_yet_be_valid_grant?(target, world),
+            do: {:incomplete, "chain_not_carried", target},
+            else: {:failed, "not_covered", nil}
+      end
     end
   end
 
-  # A grant's own authority is judged from what it says, whether or not
-  # its signature could be checked: that is the signature finding's
-  # business. Whether others may rest on it is a separate matter (§1).
   defp outcome(kind, %{body_ok?: false}, _world) when kind in [@endorsement, @badge],
     do: {:failed, "not_covered", nil}
 
   defp outcome(kind, %{ref: ref, evidence: evidence} = record, world)
        when kind in [@endorsement, @badge] do
-    case link(record) do
-      %{parent: nil, issuer: same, subject: same} ->
-        {:failed, "not_covered", nil}
+    body = if is_map(evidence["body"]), do: evidence["body"], else: %{}
+    issuer = if is_binary(evidence["issuer"]), do: evidence["issuer"], else: nil
+    parent_ref = body["parent"]
 
-      %{parent: nil} = link ->
-        case ancestry(link, world) do
-          {:complete, _chain} ->
-            # A root's own grant: only a change of roots can end it.
-            own = root_ending(link.issuer, ref, at(evidence), world)
-            decide([{:candidate, link.issuer, own}], world)
+    if parent_ref == nil do
+      cond do
+        issuer != nil and body["subject"] == issuer ->
+          {:failed, "not_covered", nil}
 
-          _ ->
-            # A key that became a root only later had no standing yet.
-            if Map.has_key?(world.tenures, link.issuer),
-              do: {:failed, "not_covered", nil},
-              else: {:failed, "no_standing", link.issuer}
-        end
+        kind != @endorsement or issuer == nil ->
+          {:failed, "no_standing", issuer}
 
-      link ->
-        case ancestry(link, world) do
-          {:complete, chain} ->
-            decide([{:candidate, link.parent, grant_endings(chain, evidence, world)}], world)
+        world.suite.enforce_r1_quorum? ->
+          act = %{
+            ref: ref,
+            signers: Map.get(record, :signers, [issuer]),
+            signed?: record.signed?,
+            at: at(evidence)
+          }
 
-          {:missing, missing, chain} ->
-            decide([{:missing, missing, grant_endings(chain, evidence, world)}], world)
+          {status, about} = evaluate_root_act_revisions(act, world)
+          map_root_act_finding(status, about, issuer)
 
-          :invalid ->
-            nil
-        end || {:failed, "not_covered", nil}
+        Map.get(world.tenures, issuer, []) == [] ->
+          {:failed, "no_standing", issuer}
+
+        true ->
+          case evaluate_root_act(issuer, ref, at(evidence), world) do
+            {:ok, _} -> {:ok, "ok", issuer}
+            {:ended, end_ref} -> {:failed, "ended", end_ref}
+            {:clock_only, end_ref} -> {:incomplete, "time_rests_on_the_signer", end_ref}
+            {:before_tenure, _} -> {:failed, "not_covered", nil}
+            {:no_tenure, _} -> {:failed, "no_standing", issuer}
+          end
+      end
+    else
+      outcome_child_grant(record, parent_ref, world)
     end
   end
 
-  # An ordinary record needs every one of its signers to have authority
-  # for it, not only the first. A record a kind requires two parties to
-  # sign means nothing if the second can be anybody. The worst outcome
-  # among the signers is the record's, and among equals the earliest
-  # signer's.
   defp outcome(_kind, %{count_differs?: true}, _world), do: {:failed, "not_covered", nil}
 
   defp outcome(_kind, %{evidence: evidence} = record, world) do
-    signers = Map.get(record, :signers, [evidence["issuer"]])
-    each = Enum.map(signers, &as_signer(&1, record, world))
-    rank = fn {result, _, _} -> Enum.find_index([:failed, :incomplete, :ok], &(&1 == result)) end
+    signers = Map.get(record, :signers, List.wrap(evidence["issuer"]))
+    t_rec = at(evidence)
+    each = Enum.map(signers, &evaluate_ordinary_signer(record, &1, t_rec, world))
 
-    case Enum.min_by(each, rank) do
-      {:ok, _, _} -> hd(each)
-      worst -> worst
+    cond do
+      failed = Enum.find(each, &match?({:failed, _, _}, &1)) -> failed
+      incomplete = Enum.find(each, &match?({:incomplete, _, _}, &1)) -> incomplete
+      each != [] -> hd(each)
+      true -> {:failed, "not_covered", nil}
     end
   end
 
-  defp as_signer(issuer, %{ref: ref, evidence: evidence}, world) do
-    evidence = Map.put(evidence, "issuer", issuer)
-    lasts = last_links(issuer, at(evidence), world)
+  defp outcome_child_grant(%{ref: ref, evidence: evidence} = record, parent_ref, world) do
+    if not is_binary(parent_ref) or not link_shape_ok?(record) do
+      {:failed, "not_covered", nil}
+    else
+      child_link = link(record)
+      final_step = %{ref: ref, issuer: evidence["issuer"], at: at(evidence)}
 
-    paths =
-      for last <- lasts do
-        case ancestry(last, world) do
-          {:complete, chain} ->
-            if Enum.all?(chain, &covers?(&1, evidence)),
-              do: {:candidate, last.ref, endings(chain, evidence, ref, world)},
-              else: :none
+      case Map.fetch(world.links, parent_ref) do
+        :error ->
+          if parent_ref != ref and might_yet_be_valid_grant?(parent_ref, world) do
+            {row_num, _} = evaluate_steps_endings([], final_step, world)
 
-          {:missing, missing, chain} ->
-            if Enum.all?(chain, &covers?(&1, evidence)),
-              do: {:missing, missing, endings(chain, evidence, ref, world)},
-              else: :none
+            if row_num != 4,
+              do: {:incomplete, "chain_not_carried", parent_ref},
+              else: {:failed, "not_covered", nil}
+          else
+            {:failed, "not_covered", nil}
+          end
+
+        {:ok, p_link} ->
+          if step_ok?(p_link, child_link, world) do
+            case ancestry(p_link, world, ref) do
+              {:complete, full_chain} ->
+                case evaluate_steps_endings(full_chain, final_step, world) do
+                  {1, _} -> {:ok, "ok", parent_ref}
+                  {2, end_ref} -> {:incomplete, "time_rests_on_the_signer", end_ref}
+                  {4, end_ref} -> {:failed, "ended", end_ref}
+                end
+
+              {:missing, missing_ref, part_links} ->
+                {row_num, _} = evaluate_steps_endings(part_links, final_step, world)
+
+                if row_num != 4,
+                  do: {:incomplete, "chain_not_carried", missing_ref},
+                  else: {:failed, "not_covered", nil}
+
+              :invalid ->
+                {:failed, "not_covered", nil}
+            end
+          else
+            {:failed, "not_covered", nil}
+          end
+      end
+    end
+  end
+
+  defp evaluate_ordinary_signer(%{ref: ref, evidence: evidence}, signer, t_rec, world) do
+    final_step = %{ref: ref, issuer: signer, at: t_rec}
+
+    {r1, r2, r3, r4} =
+      evidence
+      |> links_for_ordinary(signer, t_rec, world)
+      |> Enum.reduce({[], [], [], []}, fn bottom_link, {r1, r2, r3, r4} ->
+        case ancestry(bottom_link, world, nil) do
+          {:complete, full_chain} ->
+            if Enum.all?(full_chain, &covers?(&1, evidence)) do
+              case evaluate_steps_endings(full_chain, final_step, world) do
+                {1, _} -> {[bottom_link.ref | r1], r2, r3, r4}
+                {2, end_ref} when end_ref != nil -> {r1, [end_ref | r2], r3, r4}
+                {4, end_ref} when end_ref != nil -> {r1, r2, r3, [end_ref | r4]}
+                _ -> {r1, r2, r3, r4}
+              end
+            else
+              {r1, r2, r3, r4}
+            end
+
+          {:missing, missing_ref, part_links} ->
+            if Enum.all?(part_links, &covers?(&1, evidence)) do
+              {row_num, _} = evaluate_steps_endings(part_links, final_step, world)
+              if row_num != 4, do: {r1, r2, [missing_ref | r3], r4}, else: {r1, r2, r3, r4}
+            else
+              {r1, r2, r3, r4}
+            end
 
           :invalid ->
-            :none
+            {r1, r2, r3, r4}
+        end
+      end)
+
+    cond do
+      r1 != [] -> {:ok, "ok", Enum.min(r1)}
+      r2 != [] -> {:incomplete, "time_rests_on_the_signer", Enum.min(r2)}
+      r3 != [] -> {:incomplete, "chain_not_carried", Enum.min(r3)}
+      r4 != [] -> {:failed, "ended", Enum.min(r4)}
+      not has_any_standing?(signer, t_rec, ref, world) -> {:failed, "no_standing", signer}
+      true -> {:failed, "not_covered", nil}
+    end
+  end
+
+  defp has_any_standing?(signer, t_act, ref, world) when is_binary(signer) do
+    root_standing? =
+      if world.suite.enforce_r1_quorum? do
+        MapSet.member?(world.all_revision_roots, signer) and
+          (t_act == nil or
+             Enum.any?(world.revisions, fn rev ->
+               MapSet.member?(rev.roots, signer) and
+                 (rev.admitted_at == nil or t_act >= rev.admitted_at) and
+                 (rev.superseded_by == nil or t_act < rev.superseded_by.at or
+                    Enum.any?(Map.get(world.seal_times, ref, []), &(&1 < rev.superseded_by.at)))
+             end))
+      else
+        if t_act == nil do
+          Map.get(world.tenures, signer, []) != []
+        else
+          Map.get(world.tenures, signer, []) != [] and
+            elem(evaluate_root_act(signer, ref, t_act, world), 0) in [:ok, :clock_only]
         end
       end
 
-    cond do
-      found = decide(paths, world) ->
-        found
-
-      lasts == [] and not root_by?(issuer, at(evidence), world) ->
-        {:failed, "no_standing", issuer}
-
-      true ->
-        {:failed, "not_covered", nil}
-    end
+    root_standing? or
+      Enum.any?(Map.values(world.links), fn lk ->
+        lk.subject == signer or
+          (t_act != nil and not lk.badge? and acts_as?(signer, lk.subject, t_act, world))
+      end)
   end
 
-  # A grant's own item is the grant; the chain above it is everything but
-  # the grant itself.
-  defp grant_endings(chain, evidence, world) do
-    endings(Enum.drop(chain, -1), evidence, List.last(chain).ref, world)
-  end
-
-  # The first row of the table that some path satisfies, or nil.
-  defp decide(paths, world) do
-    judged =
-      for path <- paths, path != :none do
-        {kind, about, ends} = path
-        {kind, about, verdict(ends, world)}
-      end
-
-    ok = for {:candidate, about, :ok} <- judged, do: about
-    clock = for {:candidate, _about, {:clock, ending}} <- judged, do: ending
-    missing = for {:missing, about, v} <- judged, not match?({:ended, _}, v), do: about
-    ended = for {:candidate, _about, {:ended, ending}} <- judged, do: ending
-
-    cond do
-      ok != [] -> {:ok, "ok", Enum.min(ok)}
-      clock != [] -> {:incomplete, "time_rests_on_the_signer", Enum.min(clock)}
-      missing != [] -> {:incomplete, "chain_not_carried", Enum.min(missing)}
-      ended != [] -> {:failed, "ended", Enum.min(ended)}
-      true -> nil
-    end
-  end
+  defp has_any_standing?(_signer, _t_act, _ref, _world), do: false
 end

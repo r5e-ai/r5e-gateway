@@ -74,11 +74,8 @@
             "$ref": "common.schema.json#/$defs/KeyID"
           },
           "algorithm": {
-            "enum": [
-              "ed25519",
-              "es256",
-              "es384"
-            ]
+            "type": "string",
+            "pattern": "^[a-z0-9-]+$"
           },
           "bytes": {
             "$ref": "common.schema.json#/$defs/Base64"

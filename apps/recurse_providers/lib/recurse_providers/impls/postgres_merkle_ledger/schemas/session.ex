@@ -36,7 +36,7 @@ defmodule Recurse.Providers.Impls.PostgresMerkleLedger.Schemas.Session do
 
   @primary_key {:session_id, :binary_id, autogenerate: true}
   @foreign_key_type :binary_id
-  @derive {Jason.Encoder,
+  @derive {JSON.Encoder,
            only: [
              :session_id,
              :tenant_id,

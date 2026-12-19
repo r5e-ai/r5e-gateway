@@ -14,15 +14,16 @@ defmodule Recurse.Provenance.ContractExamplesTest do
   use ExUnit.Case, async: true
 
   alias Recurse.Provenance.{Definitions, Schema}
+  alias Recurse.Provenance.Grammar.Validate
 
   @dir Path.expand("fixtures/contract_examples", __DIR__)
   @index @dir
          |> Path.join("index.json")
          |> File.read!()
-         |> Jason.decode!()
+         |> JSON.decode!()
          |> Map.fetch!("examples")
 
-  defp load(file), do: @dir |> Path.join(file) |> File.read!() |> Jason.decode!()
+  defp load(file), do: @dir |> Path.join(file) |> File.read!() |> JSON.decode!()
 
   @artifacts %{
     "ModelCall" => "inputRefs",
@@ -33,8 +34,8 @@ defmodule Recurse.Provenance.ContractExamplesTest do
 
   defp check(evidence, body) do
     path = Definitions.kind_path(evidence["apiVersion"], evidence["kind"])
-    {:ok, %{ref: ref}} = Definitions.fetch(path)
-    Definitions.check(path, ref, body)
+    {:ok, %{document: doc}} = Definitions.fetch(path)
+    Validate.validate(doc["schema"], body, suite: :legacy_v2_sha256)
   end
 
   for %{"file" => file, "schema" => "evidence.schema.json"} <- @index do

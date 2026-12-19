@@ -10,22 +10,14 @@ defmodule Recurse.Provenance.Start do
   the terms before it. The `Deployment` record's reference is the
   chain's name and never changes.
 
-  A change of roots is authorised in one of two ways the terms before it
-  declared: by a recovery key, alone; or by a quorum, where each of the
-  required number of roots has filed a `RootChangeApproval` signed by
-  that root and by the personal key of the person who holds it.
-
-  This module reads those records out of a bundle and reports, for each,
-  whether it is what it should be and whether the reader's own trust
-  input backs it. A start that is perfectly well formed and was made by
-  somebody the reader never chose is reported as not trusted, never as
-  fine.
-
-  It also answers what the authority walk needs: which keys were roots,
-  from when, and what ended each one's time as a root.
+  Under `r5e.suite/cnsa2-v1` (Amendment A12), `Deployment` and every
+  `RootsChanged` must also satisfy `1 <= threshold <= 16` and the
+  post-quantum root quorum invariant `count(non-PQ roots) < threshold`.
+  When `--trusted-chain` and `--trusted-root` are combined, every pinned
+  root must be present in the established head's authenticated root set.
   """
 
-  alias Recurse.Provenance.Evidence
+  alias Recurse.Provenance.{Envelope, Evidence, Key, Suite}
   alias Recurse.Provenance.Grammar.Schema, as: GrammarSchema
 
   @base "provenance.r5e.io/v2/"
@@ -36,8 +28,8 @@ defmodule Recurse.Provenance.Start do
   @principal @base <> "Principal"
   @kinds [@chain_started, @deployment, @roots_changed]
 
-  @candidate ~r/^urn:r5e:stream:[^:]+:start$/
-  @well_named ~r/^urn:r5e:stream:[a-z0-9][a-z0-9-]*:start$/
+  @candidate ~r/\Aurn:r5e:stream:[^:]+:start\z/
+  @well_named ~r/\Aurn:r5e:stream:[a-z0-9][a-z0-9-]*:start\z/
 
   # A start record that is sound in itself and merely not backed by the
   # reader's trust input. The record after it is still checked against it.
@@ -49,10 +41,21 @@ defmodule Recurse.Provenance.Start do
 
   @typedoc """
   A stretch of time during which a key was a root: from when (in
-  nanoseconds, 0 for a key the reader pinned directly), and the record
+  nanoseconds, 0 or nil for a key pinned directly), and the record
   that ended it, if one did.
   """
-  @type tenure :: %{from: non_neg_integer(), ended: %{ref: String.t(), at: integer()} | nil}
+  @type tenure :: %{from: integer() | nil, ended: %{ref: String.t(), at: integer()} | nil}
+
+  @typedoc """
+  One authenticated root-set revision `R_i` (A12 §4.1.3).
+  """
+  @type revision :: %{
+          ref: String.t() | nil,
+          roots: MapSet.t(String.t()),
+          threshold: pos_integer(),
+          admitted_at: integer() | nil,
+          superseded_by: %{ref: String.t(), at: integer()} | nil
+        }
 
   @type state :: :none | :established | :incomplete | :failed
 
@@ -61,127 +64,285 @@ defmodule Recurse.Provenance.Start do
   def kinds, do: @kinds ++ [@approval]
 
   @doc """
-  Check every record on a start stream, and every approval of a change.
+  Build synthetic `R_0` revision for a plain list of trusted root keys
+  when no carried start stream establishes revisions (A12 §4.1).
+  """
+  @spec synthetic_revisions([String.t()], Suite.t()) :: [revision()]
+  def synthetic_revisions(roots, suite \\ Suite.default()) when is_list(roots) do
+    suite = Suite.resolve(suite)
 
-  `opened` maps a reference to its opened record. `held` answers, for a
-  reference, the result of its body check and of each signature check
-  (`%{body: result, signatures: [result]}`).
+    allowed =
+      roots
+      |> Enum.filter(
+        &(Suite.valid_key_id?(&1, suite) and Key.algorithm_tag(&1) in suite.root_algs)
+      )
+      |> MapSet.new()
 
-  Options: `:trusted_roots` (a list or nil), `:trusted_chain` (a
-  `Deployment` reference or nil), `:min_start_seq` (an integer or nil),
-  and `:binding`, a function that says whether a custodian's personal
-  key, not named in the terms, was bound to them by a root before a
-  change (`:bound`, `{:unsealed, ref}` or `:none`).
+    cond do
+      MapSet.size(allowed) == 0 ->
+        []
 
-  Returns the findings, the summary of the start stream to show in a
-  report (or nil), what a pinned chain came to, and each root's tenures.
+      not suite.enforce_pq_quorum? ->
+        [%{ref: nil, roots: allowed, threshold: 1, admitted_at: nil, superseded_by: nil}]
+
+      true ->
+        n_non_pq = Enum.count(allowed, &(Key.algorithm_tag(&1) not in suite.pq_root_algs))
+        total = MapSet.size(allowed)
+
+        cond do
+          n_non_pq == total ->
+            []
+
+          true ->
+            threshold = if n_non_pq == 0, do: 1, else: n_non_pq + 1
+
+            if threshold > 16 do
+              []
+            else
+              [
+                %{
+                  ref: nil,
+                  roots: allowed,
+                  threshold: threshold,
+                  admitted_at: nil,
+                  superseded_by: nil
+                }
+              ]
+            end
+        end
+    end
+  end
+
+  @doc """
+  Check every record on a start stream, and every off-stream approval.
   """
   @spec check(%{String.t() => map()}, (String.t() -> map()), keyword()) ::
           %{
             findings: [raw()],
             head: map() | nil,
             state: state(),
-            tenures: %{String.t() => [tenure()]}
+            tenures: %{String.t() => [tenure()]},
+            revisions: [revision()]
           }
   def check(opened, held, opts) do
+    suite = Suite.resolve(Keyword.get(opts, :suite))
     chain = Keyword.get(opts, :trusted_chain)
     roots = Keyword.get(opts, :trusted_roots)
     minimum = Keyword.get(opts, :min_start_seq)
+    def_auth? = Keyword.get(opts, :def_authenticated?, fn _ -> true end)
+    pub_result = Keyword.get(opts, :pub_result, fn _ -> :ok end)
+    suite_failed? = Keyword.get(opts, :suite_failed?, fn _ -> false end)
+    binding = Keyword.get(opts, :binding, fn _key, _who, _terms, _pref, _app, _chg -> :none end)
+
     all = Map.values(opened)
-    approvals = Enum.filter(all, &(Evidence.kind_path(&1.evidence) == @approval))
 
-    streams =
-      all
-      |> Enum.group_by(& &1.evidence["stream"])
-      |> Enum.filter(fn {stream, records} ->
-        Regex.match?(@candidate, stream) or
-          Enum.any?(records, &(Evidence.kind_path(&1.evidence) in @kinds))
+    stream_opened_count =
+      Enum.reduce(all, %{}, fn r, acc ->
+        case r.evidence["stream"] do
+          s when is_binary(s) -> Map.update(acc, s, 1, &(&1 + 1))
+          _ -> acc
+        end
       end)
-      |> Enum.sort_by(&elem(&1, 0))
 
-    names = Enum.map(streams, &elem(&1, 0))
+    candidate_set =
+      Enum.reduce(all, MapSet.new(), fn r, acc ->
+        case r.evidence["stream"] do
+          s when is_binary(s) ->
+            if Regex.match?(@candidate, s) or Evidence.kind_path(r.evidence) in @kinds,
+              do: MapSet.put(acc, s),
+              else: acc
+
+          _ ->
+            acc
+        end
+      end)
+
+    names = candidate_set |> MapSet.to_list() |> Enum.sort()
+
+    {by_stream, unstreamed, approvals} =
+      Enum.reduce(all, {%{}, [], []}, fn r, {st_acc, un_acc, app_acc} ->
+        s = r.evidence["stream"]
+        kpath = Evidence.kind_path(r.evidence)
+
+        cond do
+          is_binary(s) and MapSet.member?(candidate_set, s) ->
+            {Map.update(st_acc, s, [r], &[r | &1]), un_acc, app_acc}
+
+          not is_binary(s) and kpath in @kinds ->
+            {st_acc, [r | un_acc], app_acc}
+
+          kpath == @approval ->
+            {st_acc, un_acc, [r | app_acc]}
+
+          true ->
+            {st_acc, un_acc, app_acc}
+        end
+      end)
+
+    streams = Enum.map(names, fn name -> {name, Map.get(by_stream, name, [])} end)
+
+    agent_keys =
+      for r <- all,
+          Evidence.kind_path(r.evidence) == @principal,
+          %{body: :ok, signatures: sigs} when sigs != [] <- [held.(r.ref)],
+          Enum.all?(sigs, &(&1 == :ok)),
+          def_auth?.(r.ref),
+          is_map(r.evidence["body"]),
+          r.evidence["body"]["holder"] == "agent",
+          is_binary(r.evidence["body"]["key"]),
+          into: MapSet.new(),
+          do: r.evidence["body"]["key"]
 
     env = %{
       opened: opened,
       all: all,
       approvals: approvals,
       names: names,
+      stream_opened_count: stream_opened_count,
+      agent_keys: agent_keys,
       held: held,
+      def_auth?: def_auth?,
+      pub_result: pub_result,
+      suite_failed?: suite_failed?,
       chain: chain,
       roots: roots,
-      binding: Keyword.get(opts, :binding, fn _key, _who, _terms, _approval, _change -> :none end)
+      suite: suite,
+      binding: binding
     }
+
+    # Unstreamed start-kind records (e.g., malformed envelope missing stream).
+    unstreamed_results =
+      for r <- unstreamed, into: %{} do
+        raw_seq = r.evidence["seq"]
+        seq_about = if is_integer(raw_seq), do: "seq:#{raw_seq}", else: nil
+
+        outcome =
+          if length(names) > 1 do
+            {:failed, "multiple_start_streams", hd(names)}
+          else
+            {:failed, "wrong_start_position", seq_about}
+          end
+
+        {r.ref, outcome}
+      end
 
     # Start-stream records in order; each change of roots judges the
     # approvals that cite it just before counting them.
     {results, voted} =
-      for {stream, records} <- streams, reduce: {%{}, %{}} do
+      for {stream, records} <- streams, reduce: {unstreamed_results, %{}} do
         acc ->
-          records
-          |> Enum.sort_by(&{&1.evidence["seq"], &1.ref})
-          |> Enum.reduce(acc, fn record, {done, voted} ->
-            env =
-              Map.merge(env, %{
-                stream: stream,
-                records: records,
-                done: done,
-                spent: spent(records, record)
-              })
+          ordered =
+            Enum.sort_by(records, fn r ->
+              seq = r.evidence["seq"]
+              {if(is_integer(seq), do: {0, seq}, else: {1, 0}), r.ref}
+            end)
 
-            {result, votes} = judge(record, env)
-            {Map.put(done, record.ref, result), Map.merge(voted, votes)}
-          end)
+          {done, voted, _spent} =
+            Enum.reduce(ordered, {elem(acc, 0), elem(acc, 1), MapSet.new()}, fn record,
+                                                                                {done, voted,
+                                                                                 spent} ->
+              step_env =
+                Map.merge(env, %{
+                  stream: stream,
+                  records: records,
+                  done: done,
+                  voted: voted,
+                  spent: spent
+                })
+
+              {result, votes, next_spent} = judge(record, step_env)
+              {Map.put(done, record.ref, result), Map.merge(voted, votes), next_spent}
+            end)
+
+          {done, voted}
       end
 
-    # Approvals that cite nothing on a start stream are judged last.
+    # Approvals that cite nothing on a start stream (or were not yet judged) are judged last.
     stray =
       for a <- approvals, not Map.has_key?(voted, a.ref), into: %{} do
         {a.ref, approval(a, nil, Map.merge(env, %{done: results}))}
       end
 
-    start_failed? = Enum.any?(results, fn {_ref, {result, _, _}} -> result == :failed end)
     reach = reach(streams, results)
 
+    has_pinned_dep? =
+      chain != nil and
+        case Map.get(opened, chain) do
+          %{evidence: ev} -> Evidence.kind_path(ev) == @deployment
+          _ -> false
+        end
+
+    emitted_mismatch_or_multi? =
+      Enum.any?(results, fn {_ref, {_, code, _}} ->
+        code in ["chain_mismatch", "multiple_start_streams"]
+      end)
+
     missing_chain =
-      if chain && not Map.has_key?(results, chain) &&
-           not Enum.any?(results, fn {_ref, {_, code, _}} ->
-             code in ["chain_mismatch", "multiple_start_streams"]
-           end) do
+      if chain != nil and not has_pinned_dep? and not emitted_mismatch_or_multi? do
         [{chain, :incomplete, "chain_start_not_carried", nil}]
       else
         []
       end
 
+    stream_failed_pre_below? =
+      Enum.any?(results, fn {_ref, {result, _, _}} -> result == :failed end)
+
+    contig_head = if reach, do: reach.seq, else: 0
+
     below =
-      if minimum && not start_failed? && (reach == nil or reach.seq < minimum) do
-        subject = if names == [], do: "bundle", else: hd(names)
+      if minimum != nil and contig_head < minimum and not stream_failed_pre_below? do
+        subject = if length(names) == 1, do: hd(names), else: "bundle"
         [{subject, :incomplete, "start_below_minimum_position", "seq:#{minimum}"}]
       else
         []
       end
 
-    findings =
-      for {ref, {result, code, about}} <- Enum.concat([results, voted, stray]),
+    stream_incomplete? =
+      Enum.any?(results, fn {_ref, {result, _, _}} -> result == :incomplete end) or
+        missing_chain != [] or below != []
+
+    # A12 §4.2 Ruling 2: combined trusted_chain + trusted_roots head-root pin check.
+    {results, reach, stream_failed?} =
+      if suite.enforce_pq_quorum? and chain != nil and is_list(roots) and
+           not stream_failed_pre_below? and not stream_incomplete? and length(streams) == 1 and
+           contig_head >= 2 do
+        head_rec = reach.record
+        head_roots = MapSet.new(root_keys(head_rec.evidence["body"]))
+        missing_pinned = Enum.reject(roots, &MapSet.member?(head_roots, &1))
+
+        if missing_pinned != [] do
+          lowest = Enum.min(missing_pinned)
+          updated = Map.put(results, head_rec.ref, {:failed, "pinned_root_not_in_chain", lowest})
+          {updated, nil, true}
+        else
+          {results, reach, stream_failed_pre_below?}
+        end
+      else
+        {results, reach, stream_failed_pre_below?}
+      end
+
+    stream_findings =
+      for {ref, {result, code, about}} <- results do
+        {ref, result, code, about}
+      end ++ missing_chain ++ below
+
+    approval_findings =
+      for {ref, {result, code, about}} <- Enum.concat([voted, stray]),
           do: {ref, result, code, about}
 
-    state = state(chain, streams, results, start_failed?, missing_chain ++ below)
+    state =
+      compute_state(chain, opened, streams, results, stream_failed?, stream_incomplete?, reach)
+
+    {tenures, revisions} =
+      build_authority_state(chain, roots, state, streams, results, reach, suite)
 
     %{
-      findings: findings ++ missing_chain ++ below,
+      findings: stream_findings ++ approval_findings,
       head: head(reach),
       state: state,
-      tenures: tenures(chain, roots, state, streams, results)
+      tenures: tenures,
+      revisions: revisions
     }
-  end
-
-  # The recovery keys already used by changes before this record on its stream.
-  defp spent(records, record) do
-    for r <- records,
-        r.evidence["seq"] < record.evidence["seq"],
-        Evidence.kind_path(r.evidence) == @roots_changed,
-        r.evidence["body"]["authorization"] == "recovery",
-        into: MapSet.new(),
-        do: r.evidence["body"]["signer"]
   end
 
   # -- one start-stream record -------------------------------------------------
@@ -190,9 +351,12 @@ defmodule Recurse.Provenance.Start do
     evidence = record.evidence
     kind = Evidence.kind_path(evidence)
     seq = evidence["seq"]
+    seq_int = if is_integer(seq), do: seq, else: nil
     %{body: body, signatures: signatures} = env.held.(record.ref)
+    all_sigs_ok? = signatures != [] and Enum.all?(signatures, &(&1 == :ok))
+    any_sig_failed? = :failed in signatures
 
-    simple = fn result -> {result, %{}} end
+    simple = fn result -> {result, %{}, env.spent} end
 
     cond do
       length(env.names) > 1 ->
@@ -201,18 +365,28 @@ defmodule Recurse.Provenance.Start do
       kind not in @kinds ->
         simple.({:failed, "not_a_start_record", kind})
 
-      not Regex.match?(@well_named, env.stream) or (kind == @chain_started and seq != 1) or
-        (kind == @deployment and seq != 2) or (kind == @roots_changed and seq < 3) ->
-        simple.({:failed, "wrong_start_position", "seq:#{seq}"})
+      not Regex.match?(@well_named, env.stream) or (kind == @chain_started and seq_int != 1) or
+        (kind == @deployment and seq_int != 2) or
+          (kind == @roots_changed and (seq_int == nil or seq_int < 3)) ->
+        seq_about = if seq_int != nil, do: "seq:#{seq_int}", else: nil
+        simple.({:failed, "wrong_start_position", seq_about})
 
-      Enum.count(env.records, &(&1.evidence["seq"] == seq)) > 1 ->
-        simple.({:failed, "forked_start_stream", "seq:#{seq}"})
+      seq_int != nil and Enum.count(env.records, &(&1.evidence["seq"] == seq_int)) >= 2 ->
+        simple.({:failed, "forked_start_stream", "seq:#{seq_int}"})
 
-      body == :failed or :failed in signatures ->
+      body == :failed or any_sig_failed? or env.suite_failed?.(record.ref) ->
         simple.({:failed, "invalid_start_record", nil})
 
-      body == :incomplete or :incomplete in signatures ->
+      body == :incomplete or not all_sigs_ok? ->
         simple.({:incomplete, "unverified_start_record", nil})
+
+      not expected_start_shape?(record) ->
+        simple.({:failed, "invalid_start_record", nil})
+
+      not env.def_auth?.(record.ref) ->
+        if env.pub_result.(record.ref) == :failed,
+          do: simple.({:failed, "invalid_start_record", nil}),
+          else: simple.({:incomplete, "unverified_start_record", nil})
 
       kind == @chain_started ->
         simple.(chain_started(evidence, env))
@@ -246,10 +420,14 @@ defmodule Recurse.Provenance.Start do
   defp deployment(%{ref: ref, evidence: %{"body" => body} = evidence}, env) do
     first = before(env, 2, body["accepts"])
     first_result = first && Map.get(env.done, first.ref)
+    max_thr = if env.suite.enforce_pq_quorum?, do: 16, else: nil
 
     cond do
-      not terms_hold?(body) or body["claimedBy"] not in root_keys(body) ->
+      not terms_hold?(body, true, max_thr) ->
         {:failed, "invalid_deployment_terms", nil}
+
+      env.suite.enforce_pq_quorum? and not sufficient_pq_root_quorum?(body, env.suite) ->
+        {:failed, "insufficient_pq_root_quorum", nil}
 
       evidence["previous"] != body["accepts"] ->
         {:failed, "accepts_is_not_chain_started", body["accepts"]}
@@ -260,7 +438,8 @@ defmodule Recurse.Provenance.Start do
       first.ref != body["accepts"] or match?({:failed, _, _}, first_result) ->
         {:failed, "accepts_is_not_chain_started", first.ref}
 
-      env.held.(first.ref).body == :ok and
+      env.held.(first.ref).body == :ok and is_map(first.evidence["body"]) and
+        is_binary(first.evidence["body"]["bootstrap"]) and
           body["bootstrap"] != first.evidence["body"]["bootstrap"] ->
         {:failed, "bootstrap_signer_mismatch", first.evidence["body"]["bootstrap"]}
 
@@ -278,40 +457,64 @@ defmodule Recurse.Provenance.Start do
     end
   end
 
-  # A change of roots. Returns its own result and the results of the
-  # approvals that cite it.
-  defp roots_changed(%{ref: ref, evidence: %{"body" => body} = evidence}, env) do
+  # A change of roots. Returns its own result, the results of the
+  # approvals that cite it, and the updated spent recovery keys set.
+  defp roots_changed(%{ref: ref, evidence: %{"body" => body} = evidence} = record, env) do
     seq = evidence["seq"]
     prior = before(env, seq, body["replaces"])
     prior_result = prior && Map.get(env.done, prior.ref)
-    prior_ok? = prior != nil and env.held.(prior.ref).body == :ok
-    terms = prior && prior.evidence["body"]
+    prior_ok? = prior != nil and env.held.(prior.ref).body == :ok and expected_start_shape?(prior)
+    terms = if prior_ok?, do: prior.evidence["body"], else: nil
 
+    spent_at_n =
+      if body["authorization"] == "recovery",
+        do: MapSet.put(env.spent, body["signer"]),
+        else: env.spent
+
+    # Evaluate approvals citing this change (only once if not already evaluated).
     votes =
-      for a <- env.approvals, a.evidence["body"]["change"] == ref, into: %{} do
-        {a.ref, approval(a, %{ref: ref, evidence: evidence}, env)}
+      for a <- env.approvals,
+          not Map.has_key?(env.voted, a.ref),
+          is_map(a.evidence["body"]),
+          a.evidence["body"]["change"] == ref,
+          into: %{} do
+        {a.ref, approval(a, record, env)}
       end
+
+    all_votes_for_change =
+      Map.merge(
+        for(
+          a <- env.approvals,
+          is_map(a.evidence["body"]),
+          a.evidence["body"]["change"] == ref,
+          Map.has_key?(env.voted, a.ref),
+          into: %{},
+          do: {a.ref, env.voted[a.ref]}
+        ),
+        votes
+      )
 
     named =
       if prior_ok? do
         if seq == 3, do: prior.ref, else: terms["chain"]
       end
 
-    spent =
-      if body["authorization"] == "recovery",
-        do: MapSet.put(env.spent, body["signer"]),
-        else: env.spent
-
     retained =
       body
       |> Map.get("recoveryKeys", [])
-      |> Enum.filter(&MapSet.member?(spent, &1))
+      |> Enum.filter(&MapSet.member?(spent_at_n, &1))
       |> Enum.sort()
+
+    max_thr = if env.suite.enforce_pq_quorum?, do: 16, else: nil
+    signers = Envelope.signers(record)
 
     result =
       cond do
-        not terms_hold?(body) ->
+        not terms_hold?(body, false, max_thr) ->
           {:failed, "invalid_deployment_terms", nil}
+
+        env.suite.enforce_pq_quorum? and not sufficient_pq_root_quorum?(body, env.suite) ->
+          {:failed, "insufficient_pq_root_quorum", nil}
 
         evidence["previous"] != body["replaces"] ->
           {:failed, "replaces_is_not_prior_start", body["replaces"]}
@@ -322,7 +525,7 @@ defmodule Recurse.Provenance.Start do
         prior.ref != body["replaces"] or match?({:failed, _, _}, prior_result) ->
           {:failed, "replaces_is_not_prior_start", prior.ref}
 
-        prior_ok? and body["chain"] != named ->
+        prior_ok? and is_binary(named) and body["chain"] != named ->
           {:failed, "start_chain_mismatch", named}
 
         prior_ok? and instant(evidence) < instant(prior.evidence) ->
@@ -332,7 +535,8 @@ defmodule Recurse.Provenance.Start do
           {:incomplete, "unverified_start_record", prior.ref}
 
         body["authorization"] == "recovery" and
-            body["signer"] not in Map.get(terms, "recoveryKeys", []) ->
+            (length(signers) != 1 or hd(signers) != body["signer"] or
+               not is_list(terms["recoveryKeys"]) or body["signer"] not in terms["recoveryKeys"]) ->
           {:failed, "unauthorized_recovery_signer", body["signer"]}
 
         retained != [] ->
@@ -342,10 +546,11 @@ defmodule Recurse.Provenance.Start do
           {:failed, "proposer_not_a_root", body["signer"]}
 
         body["authorization"] == "quorum" and
-            length(Map.get(terms, "custodians", [])) < terms["threshold"] ->
+            (not is_list(terms["custodians"]) or length(terms["custodians"]) < terms["threshold"]) ->
           {:failed, "quorum_not_configured", nil}
 
-        body["authorization"] == "quorum" and quorum(votes, env) < terms["threshold"] ->
+        body["authorization"] == "quorum" and
+            quorum(all_votes_for_change, env) < terms["threshold"] ->
           {:incomplete, "quorum_not_carried", "need:#{terms["threshold"]}"}
 
         env.chain != nil and body["chain"] != env.chain ->
@@ -361,13 +566,9 @@ defmodule Recurse.Provenance.Start do
           {:ok, "ok", prior.ref}
       end
 
-    {result, votes}
+    {result, votes, spent_at_n}
   end
 
-  # How many roots have approved. A root counts once when all its
-  # approvals name the same person and personal key, and neither that
-  # person nor that key appears under another root. Repeating an approval
-  # is harmless; a root that says two different things does not count.
   defp quorum(votes, env) do
     held =
       for {ref, {:ok, _, _}} <- votes do
@@ -390,44 +591,77 @@ defmodule Recurse.Provenance.Start do
 
   # -- one approval --------------------------------------------------------------
 
-  # `change` is the change the approval cites when that change is being
-  # judged on a start stream, or nil when the approval is judged alone.
-  defp approval(%{ref: ref, evidence: %{"body" => body} = evidence}, change, env) do
+  defp approval(%{ref: ref} = app_rec, change, env) do
     %{body: own_body, signatures: signatures} = env.held.(ref)
-    cited = change || Map.get(env.opened, body["change"])
-
-    on_start? =
-      cited != nil and length(env.names) == 1 and
-        Evidence.kind_path(cited.evidence) == @roots_changed and
-        cited.evidence["stream"] == hd(env.names) and cited.evidence["seq"] >= 3 and
-        Enum.count(env.all, &same_position?(&1, cited)) == 1
-
-    cited_body = cited && env.held.(cited.ref).body
-    prior = on_start? && before_position(env, cited)
-    prior_result = prior && Map.get(env.done, prior.ref)
-    terms = prior && prior.evidence["body"]
+    all_sigs_ok? = signatures != [] and Enum.all?(signatures, &(&1 == :ok))
+    any_sig_failed? = :failed in signatures
 
     cond do
-      own_body == :failed or :failed in signatures ->
+      own_body == :failed or any_sig_failed? ->
         {:failed, "invalid_root_change_approval", nil}
 
-      own_body == :incomplete or :incomplete in signatures ->
+      own_body == :incomplete or not all_sigs_ok? ->
         {:incomplete, "unverified_root_change_approval", nil}
 
-      evidence["seq"] != 1 or
-          Enum.count(env.all, &(&1.evidence["stream"] == evidence["stream"])) > 1 ->
-        {:failed, "approval_not_alone_on_stream", evidence["stream"]}
+      not expected_approval_shape?(app_rec) ->
+        {:failed, "invalid_root_change_approval", nil}
+
+      not env.def_auth?.(ref) ->
+        if env.pub_result.(ref) == :failed,
+          do: {:failed, "invalid_root_change_approval", nil},
+          else: {:incomplete, "unverified_root_change_approval", nil}
+
+      true ->
+        approval_body(app_rec, change, env)
+    end
+  end
+
+  defp approval_body(%{evidence: %{"body" => body} = evidence}, change, env) do
+    a_stream = evidence["stream"]
+    a_seq = evidence["seq"]
+    cited = change || Map.get(env.opened, body["change"])
+
+    sole_stream = if length(env.names) == 1, do: hd(env.names), else: nil
+
+    on_start? =
+      cited != nil and sole_stream != nil and Regex.match?(@well_named, sole_stream) and
+        Evidence.kind_path(cited.evidence) == @roots_changed and
+        cited.evidence["stream"] == sole_stream and is_integer(cited.evidence["seq"]) and
+        cited.evidence["seq"] >= 3 and Enum.count(env.all, &same_position?(&1, cited)) == 1
+
+    cited_body = cited && env.held.(cited.ref).body
+
+    cond do
+      a_seq != 1 or Map.get(env.stream_opened_count, a_stream, 0) != 1 ->
+        {:failed, "approval_not_alone_on_stream", a_stream}
 
       cited == nil ->
         {:incomplete, "approved_change_not_carried", body["change"]}
 
-      not on_start? or cited_body == :failed or
-          (cited_body == :ok and cited.evidence["body"]["authorization"] != "quorum") ->
+      not on_start? or cited_body == :failed ->
         {:failed, "approval_not_for_quorum_change", body["change"]}
 
       cited_body == :incomplete ->
         {:incomplete, "unverified_start_record", body["change"]}
 
+      not expected_start_shape?(cited) or cited.evidence["body"]["authorization"] != "quorum" ->
+        {:failed, "approval_not_for_quorum_change", body["change"]}
+
+      not env.def_auth?.(cited.ref) ->
+        if env.pub_result.(cited.ref) == :failed,
+          do: {:failed, "approval_not_for_quorum_change", body["change"]},
+          else: {:incomplete, "unverified_start_record", body["change"]}
+
+      true ->
+        approval_against_prior(evidence, cited, env)
+    end
+  end
+
+  defp approval_against_prior(evidence, cited, env) do
+    prior = before_position(env, cited)
+    prior_result = prior && Map.get(env.done, prior.ref)
+
+    cond do
       prior == nil ->
         {:incomplete, "prior_start_not_carried", cited.evidence["body"]["replaces"]}
 
@@ -438,21 +672,22 @@ defmodule Recurse.Provenance.Start do
         {:incomplete, "unverified_start_record", prior.ref}
 
       true ->
-        approver(evidence, cited, terms, env)
+        approver(evidence, cited, prior, env)
     end
   end
 
-  defp approver(%{"body" => body} = evidence, cited, terms, env) do
+  defp approver(%{"body" => body} = evidence, cited, prior, env) do
+    terms = prior.evidence["body"]
     roots = root_keys(terms)
     recovery = Map.get(terms, "recoveryKeys", [])
     entry = Enum.find(Map.get(terms, "custodians", []), &(&1["identity"] == body["custodian"]))
 
     cond do
-      body["root"] not in roots or agent?(body["root"], env) ->
+      body["root"] not in roots or MapSet.member?(env.agent_keys, body["root"]) ->
         {:failed, "approver_not_in_quorum", body["root"]}
 
       body["custodianKey"] in roots or body["custodianKey"] in recovery or
-          agent?(body["custodianKey"], env) ->
+          MapSet.member?(env.agent_keys, body["custodianKey"]) ->
         {:failed, "approver_not_in_quorum", body["custodianKey"]}
 
       entry == nil ->
@@ -465,12 +700,11 @@ defmodule Recurse.Provenance.Start do
         {:ok, "ok", body["change"]}
 
       true ->
-        # The person was named without a key. The key must have been
-        # bound to them by a root, and shown to have been before the change.
         case env.binding.(
                body["custodianKey"],
                body["custodian"],
                terms,
+               prior.ref,
                evidence,
                cited.evidence
              ) do
@@ -481,38 +715,114 @@ defmodule Recurse.Provenance.Start do
     end
   end
 
-  # Whether a key has declared, in a record it signed, that an agent
-  # holds it. A declaration, not a proof: it catches a mistake.
-  defp agent?(key, env) do
-    Enum.any?(env.all, fn r ->
-      Evidence.kind_path(r.evidence) == @principal and r.evidence["body"]["key"] == key and
-        r.evidence["body"]["holder"] == "agent" and
-        match?(%{body: :ok, signatures: s} when s != [], env.held.(r.ref)) and
-        Enum.all?(env.held.(r.ref).signatures, &(&1 == :ok))
-    end)
+  # -- shape & terms guards ----------------------------------------------------
+
+  defp expected_start_shape?(%{evidence: evidence}) do
+    kind = Evidence.kind_path(evidence)
+    body = evidence["body"]
+
+    with true <- is_binary(evidence["capturedAt"]),
+         {:ok, _} <- GrammarSchema.timestamp_ns(evidence["capturedAt"]),
+         true <- is_map(body) do
+      expected_kind_shape?(kind, body)
+    else
+      _ -> false
+    end
   end
 
-  # -- terms ------------------------------------------------------------------------
+  defp expected_kind_shape?(@chain_started, body) do
+    defs = body["definitions"]
+
+    is_binary(body["deployment"]) and is_binary(body["bootstrap"]) and is_list(defs) and
+      Enum.all?(defs, &(is_map(&1) and is_binary(&1["kind"])))
+  end
+
+  defp expected_kind_shape?(kind, body) when kind in [@deployment, @roots_changed] do
+    roots = body["roots"]
+
+    base_ok? =
+      is_integer(body["threshold"]) and is_list(roots) and roots != [] and
+        Enum.all?(roots, fn r ->
+          is_map(r) and is_binary(r["key"]) and
+            (not Map.has_key?(r, "holder") or is_binary(r["holder"]))
+        end)
+
+    kind_ok? =
+      if kind == @deployment do
+        is_binary(body["accepts"]) and is_binary(body["bootstrap"]) and
+          is_binary(body["claimedBy"])
+      else
+        is_binary(body["chain"]) and is_binary(body["replaces"]) and
+          body["authorization"] in ["quorum", "recovery"] and is_binary(body["signer"])
+      end
+
+    recovery_ok? =
+      not Map.has_key?(body, "recoveryKeys") or
+        (is_list(body["recoveryKeys"]) and Enum.all?(body["recoveryKeys"], &is_binary/1))
+
+    custodians_ok? =
+      not Map.has_key?(body, "custodians") or
+        (is_list(body["custodians"]) and
+           Enum.all?(body["custodians"], fn c ->
+             is_map(c) and is_binary(c["identity"]) and
+               (not Map.has_key?(c, "key") or is_binary(c["key"]))
+           end))
+
+    base_ok? and kind_ok? and recovery_ok? and custodians_ok?
+  end
+
+  defp expected_kind_shape?(_kind, _body), do: false
+
+  defp expected_approval_shape?(%{evidence: evidence}) do
+    body = evidence["body"]
+
+    with true <- is_binary(evidence["stream"]) and is_integer(evidence["seq"]),
+         true <- is_binary(evidence["capturedAt"]),
+         {:ok, _} <- GrammarSchema.timestamp_ns(evidence["capturedAt"]),
+         true <- is_map(body) do
+      is_binary(body["change"]) and is_binary(body["root"]) and
+        is_binary(body["custodian"]) and is_binary(body["custodianKey"])
+    else
+      _ -> false
+    end
+  end
 
   defp root_keys(body), do: Enum.map(body["roots"], & &1["key"])
 
-  defp terms_hold?(body) do
+  defp terms_hold?(body, require_claimed_by?, max_threshold) do
     roots = root_keys(body)
+    threshold = body["threshold"]
     recovery = Map.get(body, "recoveryKeys", [])
     custodians = Map.get(body, "custodians", [])
     identities = Enum.map(custodians, & &1["identity"])
     personal = for %{"key" => key} <- custodians, do: key
 
-    unique?(roots) and body["threshold"] <= length(roots) and unique?(recovery) and
-      Enum.all?(recovery, &(&1 not in roots)) and unique?(identities) and unique?(personal) and
+    unique?(roots) and
+      threshold >= 1 and threshold <= length(roots) and
+      (max_threshold == nil or threshold <= max_threshold) and
+      (not require_claimed_by? or body["claimedBy"] in roots) and
+      unique?(recovery) and
+      Enum.all?(recovery, &(&1 not in roots)) and
+      unique?(identities) and unique?(personal) and
       Enum.all?(personal, &(&1 not in roots and &1 not in recovery)) and
       Enum.all?(body["roots"], &(&1["holder"] != "agent"))
   end
 
+  defp sufficient_pq_root_quorum?(body, suite) do
+    threshold = body["threshold"]
+
+    non_pq =
+      Enum.count(body["roots"], fn r ->
+        pk_alg = if is_map(r["publicKey"]), do: r["publicKey"]["algorithm"], else: nil
+        kid_alg = Key.algorithm_tag(r["key"])
+        pk_alg not in suite.pq_root_algs or kid_alg not in suite.pq_root_algs
+      end)
+
+    non_pq < threshold
+  end
+
   defp unique?(list), do: list == Enum.uniq(list)
 
-  # The record at the position before `seq` on the stream being judged:
-  # the one named if it is there, otherwise the lowest by reference.
   defp before(env, seq, named) do
     env.records
     |> Enum.filter(&(&1.evidence["seq"] == seq - 1))
@@ -542,8 +852,6 @@ defmodule Recurse.Provenance.Start do
 
   # -- the stream as a whole ----------------------------------------------------------
 
-  # How far a single, unforked start stream goes with every record held:
-  # the last position reached counting up from 1.
   defp reach([{stream, records}], results) do
     by_seq = Enum.group_by(records, & &1.evidence["seq"])
 
@@ -573,83 +881,152 @@ defmodule Recurse.Provenance.Start do
     }
   end
 
-  # What a pinned chain came to. Established only when the chain's
-  # deployment record holds and nothing on the start stream failed or was
-  # left unestablished; failed when anything on it failed.
-  defp state(nil, _streams, _results, _failed?, _wanting), do: :none
+  defp compute_state(nil, _opened, _streams, _results, _failed?, _incomplete?, _reach), do: :none
 
-  defp state(chain, _streams, results, failed?, wanting) do
-    all_ok? = Enum.all?(results, fn {_ref, {result, _, _}} -> result == :ok end)
-
+  defp compute_state(chain, opened, streams, results, failed?, incomplete?, reach) do
     cond do
-      failed? -> :failed
-      match?({:ok, _, _}, results[chain]) and all_ok? and wanting == [] -> :established
-      true -> :incomplete
+      failed? ->
+        :failed
+
+      incomplete? ->
+        :incomplete
+
+      length(streams) == 1 and reach != nil and reach.seq >= 2 and
+        match?(%{evidence: ev} when is_map(ev), Map.get(opened, chain)) and
+        Evidence.kind_path(opened[chain].evidence) == @deployment and
+          match?({:ok, _, _}, results[chain]) ->
+        :established
+
+      true ->
+        :incomplete
     end
   end
 
-  # Each root's tenures.
-  #
-  # Under a pinned chain that is established: every key the deployment
-  # record or a later change lists, from the record that lists it, until
-  # a later change leaves it out. Under pinned root keys: only the pinned
-  # keys, for all time, except that a pinned key the carried start stream
-  # shows was removed stops at the change that removed it. Pins never
-  # follow a change of roots.
-  defp tenures(chain, _roots, :established, [{_stream, records}], _results) when chain != nil do
-    records
-    |> steps()
-    |> Enum.reduce(%{}, fn step, acc ->
-      listed = root_keys(step.evidence["body"])
-      at = instant(step.evidence)
+  defp build_authority_state(
+         chain,
+         _roots,
+         :established,
+         [{_stream, _records}],
+         _results,
+         reach,
+         _suite
+       )
+       when chain != nil do
+    prefix = for i <- 2..reach.seq, do: hd(reach.by_seq[i])
+    {build_tenures(prefix, false), build_revisions(prefix, false, nil)}
+  end
 
-      acc =
-        Map.new(acc, fn {key, [latest | earlier] = all} ->
-          if latest.ended == nil and key not in listed,
-            do: {key, [%{latest | ended: %{ref: step.ref, at: at}} | earlier]},
-            else: {key, all}
+  defp build_authority_state(chain, _roots, _state, _streams, _results, _reach, _suite)
+       when chain != nil do
+    {%{}, []}
+  end
+
+  defp build_authority_state(nil, roots, _state, streams, results, _reach, suite)
+       when is_list(roots) do
+    root_set = MapSet.new(roots)
+    stream_failed? = Enum.any?(results, fn {_ref, {result, _, _}} -> result == :failed end)
+
+    with false <- stream_failed?,
+         [{_stream, records}] <- streams,
+         by_seq = Enum.group_by(records, & &1.evidence["seq"]),
+         [dep] <- Map.get(by_seq, 2, []),
+         {:ok, _, _} <- Map.get(results, dep.ref) do
+      last_m =
+        2
+        |> Stream.iterate(&(&1 + 1))
+        |> Enum.take_while(fn seq ->
+          case Map.get(by_seq, seq, []) do
+            [r] when seq == 2 ->
+              match?({:ok, _, _}, results[r.ref])
+
+            [r] ->
+              match?({:ok, _, _}, results[r.ref]) or
+                match?({:incomplete, "new_roots_not_trusted", _}, results[r.ref])
+
+            _ ->
+              false
+          end
+        end)
+        |> List.last()
+
+      prefix = for i <- 2..last_m, do: hd(by_seq[i])
+      prefix_tenures = build_tenures(prefix, true)
+
+      tenures =
+        Map.new(roots, fn rk ->
+          {rk, Map.get(prefix_tenures, rk, [%{from: nil, ended: nil}])}
         end)
 
-      Enum.reduce(listed, acc, fn key, acc ->
-        case acc do
-          %{^key => [%{ended: nil} | _]} -> acc
-          _ -> Map.update(acc, key, [%{from: at, ended: nil}], &[%{from: at, ended: nil} | &1])
-        end
+      revisions = build_revisions(prefix, true, root_set)
+      {tenures, revisions}
+    else
+      _ ->
+        tenures = Map.new(roots, &{&1, [%{from: nil, ended: nil}]})
+        {tenures, synthetic_revisions(roots, suite)}
+    end
+  end
+
+  defp build_authority_state(_chain, _roots, _state, _streams, _results, _reach, _suite),
+    do: {%{}, []}
+
+  defp build_tenures([], _initial_none?), do: %{}
+
+  defp build_tenures([first | rest], initial_none?) do
+    first_at = if initial_none?, do: nil, else: instant(first.evidence)
+    initial_open = Map.new(root_keys(first.evidence["body"]), &{&1, first_at})
+
+    {open, closed} =
+      Enum.reduce(rest, {initial_open, %{}}, fn step, {open, closed} ->
+        at = instant(step.evidence)
+        listed = MapSet.new(root_keys(step.evidence["body"]))
+
+        {open, closed} =
+          Enum.reduce(open, {open, closed}, fn {k, adm}, {o_acc, c_acc} ->
+            if MapSet.member?(listed, k) do
+              {o_acc, c_acc}
+            else
+              ended = %{from: adm, ended: %{ref: step.ref, at: at}}
+              {Map.delete(o_acc, k), Map.update(c_acc, k, [ended], &[ended | &1])}
+            end
+          end)
+
+        open =
+          Enum.reduce(listed, open, fn k, o_acc ->
+            Map.put_new(o_acc, k, at)
+          end)
+
+        {open, closed}
       end)
+
+    Enum.reduce(open, closed, fn {k, adm}, acc ->
+      entry = %{from: adm, ended: nil}
+      Map.update(acc, k, [entry], &[entry | &1])
     end)
   end
 
-  defp tenures(nil, roots, _state, streams, results) when is_list(roots) do
-    removed =
-      case streams do
-        [{_stream, records}] ->
-          sound =
-            records
-            |> steps()
-            |> Enum.take_while(fn r ->
-              match?({:ok, _, _}, results[r.ref]) or
-                match?({:incomplete, code, _} when code in @untrusted, results[r.ref])
-            end)
+  defp build_revisions(prefix, initial_none?, pinned_roots) do
+    prefix
+    |> Enum.with_index()
+    |> Enum.map(fn {step, idx} ->
+      admitted = if idx == 0 and initial_none?, do: nil, else: instant(step.evidence)
+      si_roots = MapSet.new(root_keys(step.evidence["body"]))
 
-          for {step, earlier} <- Enum.zip(Enum.drop(sound, 1), sound),
-              key <- root_keys(earlier.evidence["body"]) -- root_keys(step.evidence["body"]),
-              reduce: %{} do
-            acc -> Map.put_new(acc, key, %{ref: step.ref, at: instant(step.evidence)})
-          end
+      si_roots =
+        if pinned_roots != nil, do: MapSet.intersection(si_roots, pinned_roots), else: si_roots
 
-        _ ->
-          %{}
-      end
+      superseded =
+        case Enum.at(prefix, idx + 1) do
+          nil -> nil
+          nxt -> %{ref: nxt.ref, at: instant(nxt.evidence)}
+        end
 
-    Map.new(roots, &{&1, [%{from: 0, ended: Map.get(removed, &1)}]})
-  end
-
-  defp tenures(_chain, _roots, _state, _streams, _results), do: %{}
-
-  # The deployment record and the changes after it, in order.
-  defp steps(records) do
-    records
-    |> Enum.filter(&(Evidence.kind_path(&1.evidence) in [@deployment, @roots_changed]))
-    |> Enum.sort_by(& &1.evidence["seq"])
+      %{
+        ref: step.ref,
+        roots: si_roots,
+        threshold: step.evidence["body"]["threshold"],
+        admitted_at: admitted,
+        superseded_by: superseded
+      }
+    end)
   end
 end

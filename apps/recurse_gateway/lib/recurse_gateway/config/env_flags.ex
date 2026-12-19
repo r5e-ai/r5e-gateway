@@ -45,4 +45,100 @@ defmodule Recurse.Gateway.Config.EnvFlags do
           ~s(#{name} must be exactly "true" or "false" \(got #{inspect(other)}\); ) <>
             "refusing to guess for a security switch"
   end
+
+  @doc """
+  Build Postgrex `:ssl_opts` for the database connection.
+
+  When `ssl?` is `false`, returns `[]`.
+
+  When `ssl?` is `true`, defaults to strict peer verification using the system
+  CA trust store (`verify: :verify_peer`, `cacerts: :public_key.cacerts_get()`,
+  and HTTPS wildcard hostname matching). Operators running against self-signed
+  dev databases may opt out explicitly with `DATABASE_SSL_VERIFY=none` (or
+  `R5E_DATABASE_SSL_VERIFY=none`), or supply a custom CA bundle via
+  `DATABASE_SSL_CACERTFILE` (or `R5E_DATABASE_SSL_CACERTFILE`). Any other
+  value raises `ArgumentError` rather than failing open.
+  """
+  @spec database_ssl_opts!(boolean(), keyword()) :: keyword()
+  def database_ssl_opts!(ssl?, opts \\ [])
+  def database_ssl_opts!(false, _opts), do: []
+
+  def database_ssl_opts!(true, opts) when is_list(opts) do
+    verify_mode =
+      opts
+      |> Keyword.get_lazy(:verify, fn ->
+        read_aliased_env!("DATABASE_SSL_VERIFY", "R5E_DATABASE_SSL_VERIFY")
+      end)
+      |> parse_ssl_verify!()
+
+    case verify_mode do
+      :verify_none ->
+        [verify: :verify_none]
+
+      :verify_peer ->
+        cacertfile =
+          Keyword.get_lazy(opts, :cacertfile, fn ->
+            read_aliased_env!("DATABASE_SSL_CACERTFILE", "R5E_DATABASE_SSL_CACERTFILE")
+          end)
+
+        trust_opt =
+          case cacertfile do
+            path when is_binary(path) and path != "" ->
+              {:cacertfile, path}
+
+            _ ->
+              cacerts_fun = Keyword.get(opts, :cacerts_fun, &Recurse.Shared.TlsCacerts.get/0)
+              {:cacerts, cacerts_fun.()}
+          end
+
+        [
+          verify: :verify_peer,
+          customize_hostname_check: [
+            match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+          ]
+        ]
+        |> Keyword.put(elem(trust_opt, 0), elem(trust_opt, 1))
+    end
+  end
+
+  defp parse_ssl_verify!(nil), do: :verify_peer
+  defp parse_ssl_verify!(""), do: :verify_peer
+  defp parse_ssl_verify!("peer"), do: :verify_peer
+  defp parse_ssl_verify!("verify_peer"), do: :verify_peer
+  defp parse_ssl_verify!("none"), do: :verify_none
+  defp parse_ssl_verify!("verify_none"), do: :verify_none
+
+  defp parse_ssl_verify!(other) do
+    raise ArgumentError,
+          ~s(DATABASE_SSL_VERIFY must be "peer", "verify_peer", "none", or "verify_none" ) <>
+            "(got #{inspect(other)}); refusing to guess for a security switch"
+  end
+
+  defp read_aliased_env!(primary, alias_name) do
+    a = non_empty_env(primary)
+    b = non_empty_env(alias_name)
+
+    cond do
+      is_nil(a) ->
+        b
+
+      is_nil(b) ->
+        a
+
+      a == b ->
+        a
+
+      true ->
+        raise ArgumentError,
+              "#{primary} (#{inspect(a)}) and #{alias_name} (#{inspect(b)}) disagree"
+    end
+  end
+
+  defp non_empty_env(name) do
+    case System.get_env(name) do
+      nil -> nil
+      "" -> nil
+      value -> value
+    end
+  end
 end

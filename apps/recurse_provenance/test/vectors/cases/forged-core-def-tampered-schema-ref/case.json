@@ -1,0 +1,15 @@
+{
+  "description": "EpochSeal referencing a tampered bundle-supplied EpochSeal schemaRef fails closed via Core/Provenance digest pin (core_definition_mismatch on body & authority, definition_differs_from_published on publication).",
+  "minStartSeq": null,
+  "name": "forged-core-def-tampered-schema-ref",
+  "trustedChain": "evidence:sha384:2582ef7977b82499674a4a4187309d9cfe124c7fffb2ce714ada6d449f64e6c440d0ed0d73c2646a7d4ba29a68650763",
+  "trustedProfiles": [
+    "bytes:sha384:38e66031bb564703ae85489013d82f7a395d8b28b4b15a61a9fe3c78eea546154338de740de6dcbc1f120698dd546678",
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:c4b8150eeed9df15226d3bef81569fbee5abdf8dc924ff4009f54fafff932596509fd08a1e467b01ed1d5b642d1acff5"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

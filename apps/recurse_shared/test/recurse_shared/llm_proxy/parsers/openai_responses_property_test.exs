@@ -52,15 +52,17 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesPropertyTest do
   end
 
   defp function_call_gen do
-    gen all call_id <- call_id_gen(),
-            name <- tool_name_gen(),
-            args <- tool_args_gen() do
+    gen all(
+          call_id <- call_id_gen(),
+          name <- tool_name_gen(),
+          args <- tool_args_gen()
+        ) do
       %{call_id: call_id, name: name, args: args}
     end
   end
 
   defp response_gen do
-    gen all calls <- StreamData.list_of(function_call_gen(), min_length: 0, max_length: 4) do
+    gen all(calls <- StreamData.list_of(function_call_gen(), min_length: 0, max_length: 4)) do
       # Dedup by call_id — the provider never reuses a call_id within one
       # response.
       Enum.uniq_by(calls, & &1.call_id)
@@ -96,7 +98,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesPropertyTest do
 
         # Split the JSON-encoded args into two halves to exercise the
         # delta accumulator.
-        full = Jason.encode!(call.args)
+        full = JSON.encode!(call.args)
         half = div(byte_size(full), 2)
         first = :binary.part(full, 0, half)
         second = :binary.part(full, half, byte_size(full) - half)
@@ -128,7 +130,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesPropertyTest do
     events = events_with_calls ++ [closer]
 
     events
-    |> Enum.map(&("data: " <> Jason.encode!(&1) <> "\n\n"))
+    |> Enum.map(&("data: " <> JSON.encode!(&1) <> "\n\n"))
     |> IO.iodata_to_binary()
   end
 
@@ -141,7 +143,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesPropertyTest do
     if size == 0 do
       StreamData.constant([])
     else
-      gen all offsets <- StreamData.list_of(StreamData.integer(0..size), max_length: 12) do
+      gen all(offsets <- StreamData.list_of(StreamData.integer(0..size), max_length: 12)) do
         offsets
         |> Enum.uniq()
         |> Enum.sort()
@@ -184,9 +186,11 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesPropertyTest do
   # ---------------------------------------------------------------------------
 
   property "PT-001: any chunked split produces the same intents as a single-chunk parse" do
-    check all calls <- response_gen(),
-              chunks <- chunked_split_gen(render_response(calls)),
-              max_runs: 100 do
+    check all(
+            calls <- response_gen(),
+            chunks <- chunked_split_gen(render_response(calls)),
+            max_runs: 100
+          ) do
       bytes = render_response(calls)
       single = parse_chunks([bytes])
       multi = parse_chunks(chunks)
@@ -196,7 +200,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesPropertyTest do
   end
 
   property "PT-001b: byte-by-byte feeding produces the same intents as one chunk" do
-    check all calls <- response_gen(), max_runs: 25 do
+    check all(calls <- response_gen(), max_runs: 25) do
       bytes = render_response(calls)
       whole = parse_chunks([bytes])
 
@@ -212,10 +216,10 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesPropertyTest do
   # ---------------------------------------------------------------------------
 
   defp inject_unknown_fields(json_string) do
-    case Jason.decode(json_string) do
+    case JSON.decode(json_string) do
       {:ok, map} when is_map(map) ->
         polluted = Map.put(map, "_unknown_field_x_42", %{"nested" => "garbage"})
-        Jason.encode!(polluted)
+        JSON.encode!(polluted)
 
       _ ->
         json_string
@@ -240,7 +244,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesPropertyTest do
   end
 
   property "PT-002: unknown fields injected into every event do not break intent extraction" do
-    check all calls <- response_gen(), max_runs: 50 do
+    check all(calls <- response_gen(), max_runs: 50) do
       clean = parse_chunks([render_response(calls)])
       polluted = parse_chunks([render_response_with_drift(calls)])
 
@@ -253,7 +257,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesPropertyTest do
   # ---------------------------------------------------------------------------
 
   property "PT-003: arbitrary byte input never raises (Phase 6 totality)" do
-    check all chunk <- StreamData.binary(max_length: 1024), max_runs: 200 do
+    check all(chunk <- StreamData.binary(max_length: 1024), max_runs: 200) do
       state = OpenaiResponses.init(transport: :sse)
 
       # Phase 6 contract: parse_chunk MUST NOT raise on arbitrary input.
@@ -282,8 +286,10 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesPropertyTest do
   end
 
   property "PT-003b: arbitrary chunked feeding never raises" do
-    check all chunks <- StreamData.list_of(StreamData.binary(max_length: 64), max_length: 8),
-              max_runs: 100 do
+    check all(
+            chunks <- StreamData.list_of(StreamData.binary(max_length: 64), max_length: 8),
+            max_runs: 100
+          ) do
       state = OpenaiResponses.init(transport: :sse)
 
       Enum.reduce(chunks, state, fn chunk, st ->
@@ -294,8 +300,10 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesPropertyTest do
   end
 
   property "PT-003c: WS-mode arbitrary frames never raise" do
-    check all frames <- StreamData.list_of(StreamData.binary(max_length: 256), max_length: 8),
-              max_runs: 100 do
+    check all(
+            frames <- StreamData.list_of(StreamData.binary(max_length: 256), max_length: 8),
+            max_runs: 100
+          ) do
       state = OpenaiResponses.init(transport: :ws)
 
       Enum.reduce(frames, state, fn frame, st ->
@@ -310,9 +318,11 @@ defmodule Recurse.Shared.LlmProxy.Parsers.OpenaiResponsesPropertyTest do
   # ---------------------------------------------------------------------------
 
   property "I-003: intent count equals function-call count regardless of split" do
-    check all calls <- response_gen(),
-              chunks <- chunked_split_gen(render_response(calls)),
-              max_runs: 50 do
+    check all(
+            calls <- response_gen(),
+            chunks <- chunked_split_gen(render_response(calls)),
+            max_runs: 50
+          ) do
       intents = parse_chunks(chunks)
       assert length(intents) == length(calls)
 

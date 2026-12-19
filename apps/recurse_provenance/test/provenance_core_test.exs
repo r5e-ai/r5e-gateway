@@ -108,7 +108,7 @@ defmodule Recurse.Provenance.CoreTest do
 
     test "a definition does not name its package, so its neighbours cannot change it" do
       for %{bytes: bytes} <- Definitions.documents(),
-          %{ref: "bytes:sha256:" <> hex} <- Definitions.manifests() do
+          %{ref: "bytes:sha384:" <> hex} <- Definitions.manifests() do
         refute bytes =~ hex
       end
     end
@@ -124,58 +124,80 @@ defmodule Recurse.Provenance.CoreTest do
   end
 
   describe "keys" do
-    for algorithm <- ["ed25519", "es256"] do
-      test "#{algorithm}: key id is derived from the key, and signatures verify" do
-        signer = Key.generate(unquote(algorithm))
-        assert {:ok, id} = Key.id(unquote(algorithm), signer.public_key)
-        assert id == signer.key_id
-        assert String.starts_with?(id, "key:#{unquote(algorithm)}:sha256:")
-        assert {:ok, unquote(algorithm)} = Key.algorithm_of(id)
+    test "ml-dsa-87: key id is derived from the key, and signatures verify" do
+      signer = Key.generate("ml-dsa-87")
+      assert {:ok, id} = Key.id("ml-dsa-87", signer.public_key)
+      assert id == signer.key_id
+      assert String.starts_with?(id, "key:ml-dsa-87:sha384:")
+      assert {:ok, "ml-dsa-87"} = Key.algorithm_of(id)
+      assert byte_size(signer.public_key) == 2592
 
-        {:ok, signature} = signer.sign.("message")
-        assert byte_size(signature) == 64
-        assert Key.verify(unquote(algorithm), "message", signature, signer.public_key)
-        refute Key.verify(unquote(algorithm), "other", signature, signer.public_key)
-      end
+      {:ok, signature} = signer.sign.("message")
+      assert byte_size(signature) == 4627
+      assert Key.verify("ml-dsa-87", "message", signature, signer.public_key)
+      refute Key.verify("ml-dsa-87", "other", signature, signer.public_key)
+      # Malformed key/signature lengths return false cleanly without raising.
+      refute Key.verify("ml-dsa-87", "message", <<0::64>>, signer.public_key)
+      refute Key.verify("ml-dsa-87", "message", signature, <<0::64>>)
     end
 
     test "the same bytes under another algorithm are a different key id" do
-      ed = Key.generate("ed25519")
-      assert {:error, _} = Key.id("es256", ed.public_key)
+      ml = Key.generate("ml-dsa-87")
+      assert {:error, _} = Key.id("es384", ml.public_key)
     end
 
-    test "es256 refuses a high-S signature and a point off the curve" do
-      signer = Key.generate("es256")
+    test "legacy ed25519 and es256 require explicit legacy_v2_sha256 opt-in" do
+      legacy = Recurse.Provenance.Suite.legacy_v2_sha256()
+
+      for algorithm <- ["ed25519", "es256"] do
+        signer = Key.generate(algorithm, legacy)
+        assert {:error, _} = Key.id(algorithm, signer.public_key)
+        assert {:ok, id} = Key.id(algorithm, signer.public_key, legacy)
+        assert id == signer.key_id
+        assert String.starts_with?(id, "key:#{algorithm}:sha256:")
+        {:ok, signature} = signer.sign.("message")
+        refute Key.verify(algorithm, "message", signature, signer.public_key)
+        assert Key.verify(algorithm, "message", signature, signer.public_key, legacy)
+      end
+
+      signer = Key.generate("es256", legacy)
       {:ok, <<r::256, s::256>>} = signer.sign.("m")
       n = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
-      refute Key.verify("es256", "m", <<r::256, n - s::256>>, signer.public_key)
+      refute Key.verify("es256", "m", <<r::256, n - s::256>>, signer.public_key, legacy)
 
       <<4, x::256, y::256>> = signer.public_key
-      assert {:error, _} = Key.id("es256", <<4, x::256, y + 1::256>>)
+      assert {:error, _} = Key.id("es256", <<4, x::256, y + 1::256>>, legacy)
     end
 
     test "a DER signature converts to the low-S raw form" do
+      legacy = Recurse.Provenance.Suite.legacy_v2_sha256()
       {public, private} = :crypto.generate_key(:ecdh, :secp256r1)
       der = :crypto.sign(:ecdsa, :sha256, "m", [private, :secp256r1])
       assert {:ok, raw} = Key.es256_raw_from_der(der)
-      assert Key.verify("es256", "m", raw, public)
+      assert Key.verify("es256", "m", raw, public, legacy)
       assert {:error, :invalid_der} = Key.es256_raw_from_der("not der")
+
+      {pub384, priv384} = :crypto.generate_key(:ecdh, :secp384r1)
+      der384 = :crypto.sign(:ecdsa, :sha384, "m", [priv384, :secp384r1])
+      assert {:ok, raw384} = Key.es384_raw_from_der(der384)
+      assert Key.verify("es384", "m", raw384, pub384)
+      assert {:error, :invalid_der} = Key.es384_raw_from_der("not der")
     end
   end
 
   describe "evidence" do
     test "a tool call validates against its definition and has a stable identity" do
-      signer = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
       evidence = tool_call(signer, profile(signer), 1, nil)
 
       assert {:ok, :validated} = Evidence.validate(evidence)
       assert {:ok, bytes} = Evidence.encode(evidence)
       assert {:ok, ^bytes} = Evidence.encode(Map.new(Enum.reverse(Map.to_list(evidence))))
-      assert "evidence:sha256:" <> _ = Evidence.ref(bytes)
+      assert "evidence:sha384:" <> _ = Evidence.ref(bytes)
     end
 
     test "position one has no predecessor; later positions must name one" do
-      signer = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
       p = profile(signer)
 
       assert {:error, _} = Evidence.validate(tool_call(signer, p, 1, Ref.evidence("x")))
@@ -184,23 +206,23 @@ defmodule Recurse.Provenance.CoreTest do
     end
 
     test "a body that does not match its definition is refused, naming the place" do
-      signer = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
       evidence = put_in(tool_call(signer, profile(signer), 1, nil), ["body", "surprise"], true)
 
       assert {:error, [{"/body.surprise", "unexpected_property"}]} = Evidence.validate(evidence)
     end
 
-    test "a kind citing another kind's definition is refused" do
-      signer = Key.generate("ed25519")
+    test "a core kind citing another kind's definition fails core_definition_mismatch" do
+      signer = Key.generate("ml-dsa-87")
       {:ok, %{ref: other}} = Definitions.fetch(@base <> "/ModelCall")
       evidence = Map.put(tool_call(signer, profile(signer), 1, nil), "schemaRef", other)
 
-      assert {:error, [{"/schemaRef", "definition_is_for_another_kind"}]} =
+      assert {:error, [{"/coreDefinition", "core_definition_mismatch"}]} =
                Evidence.validate(evidence)
     end
 
     test "an extension kind keeps its own group; its body is unsupported until installed" do
-      signer = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
       %{bytes: definition, ref: schema_ref} = Recurse.Provenance.Vectors.extension_package()
 
       evidence =
@@ -223,14 +245,72 @@ defmodule Recurse.Provenance.CoreTest do
       assert {:error, [{"/body.verdict", "enum_mismatch"}]} =
                Evidence.validate(bad, definitions: installed)
 
-      # A definition with a rule this build cannot enforce is not used.
-      for extra <- [%{"keyBytes" => true}, %{"somethingNew" => 1}] do
-        document = definition |> Jason.decode!() |> update_in(["schema"], &Map.merge(&1, extra))
-        bytes = RecurseVerify.Canonical.encode(document)
-        cited = Map.put(evidence, "schemaRef", Ref.bytes(bytes))
+      # A definition with an unknown future schema keyword this build does not
+      # recognize remains :body_unsupported (incomplete / definition_not_available).
+      unknown_doc =
+        definition |> JSON.decode!() |> update_in(["schema"], &Map.put(&1, "somethingNew", 1))
 
-        assert {:ok, :body_unsupported} =
-                 Evidence.validate(cited, definitions: fn _ -> {:ok, bytes} end)
+      unknown_bytes = RecurseVerify.Canonical.encode(unknown_doc)
+      unknown_cited = Map.put(evidence, "schemaRef", Ref.bytes(unknown_bytes))
+
+      assert {:ok, :body_unsupported} =
+               Evidence.validate(unknown_cited, definitions: fn _ -> {:ok, unknown_bytes} end)
+
+      # A structurally malformed / incoherent extension definition whose bytes
+      # hash-match schemaRef fails closed (never masked as :body_unsupported /
+      # incomplete definition_not_available).
+      for malformed_bytes <- [
+            definition
+            |> JSON.decode!()
+            |> update_in(["schema"], &Map.put(&1, "keyBytes", true))
+            |> RecurseVerify.Canonical.encode(),
+            "not valid json at all",
+            RecurseVerify.Canonical.encode(%{
+              "format" => "r5e.kind-definition/v1",
+              "kind" => "acme.example/v1/SafetyReview",
+              "schema" => %{"type" => "object"},
+              "signatures" => 99
+            })
+          ] do
+        malformed_ref = Ref.bytes(malformed_bytes)
+        malformed_cited = Map.put(evidence, "schemaRef", malformed_ref)
+
+        assert {:error, [{"/definition", "invalid_definition"}]} =
+                 Evidence.validate(malformed_cited,
+                   definitions: fn ^malformed_ref -> {:ok, malformed_bytes} end
+                 )
+
+        # End-to-end through Export.verify: reports :failed ("invalid_definition"),
+        # NOT :incomplete ("definition_not_available").
+        ext_profile = profile(signer)
+        {:ok, signed} = Envelope.sign(malformed_cited, signer)
+
+        {:ok, bundle} =
+          Recurse.Provenance.Export.build(
+            records: [signed.envelope],
+            blobs: [
+              {Recurse.Provenance.Profile.encode(ext_profile), nil},
+              {malformed_bytes, nil}
+            ],
+            keys: [
+              %{key_id: signer.key_id, algorithm: signer.algorithm, public_key: signer.public_key}
+            ]
+          )
+
+        report =
+          Recurse.Provenance.Export.verify(bundle |> JSON.encode!() |> JSON.decode!(),
+            trusted_profiles: [Recurse.Provenance.Profile.ref(ext_profile)]
+          )
+
+        assert report.summary.failed > 0
+
+        assert Enum.any?(
+                 report.findings,
+                 &(&1.check == :body and &1.result == :failed and &1.code == "invalid_definition" and
+                     &1.about == malformed_ref)
+               )
+
+        refute Enum.any?(report.findings, &(&1.code == "definition_not_available"))
       end
 
       # Bytes that do not hash to the cited reference are not the definition.
@@ -239,7 +319,7 @@ defmodule Recurse.Provenance.CoreTest do
     end
 
     test "floats have no canonical form" do
-      signer = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
 
       evidence =
         put_in(tool_call(signer, profile(signer), 1, nil), ["body", "details"], %{
@@ -250,7 +330,7 @@ defmodule Recurse.Provenance.CoreTest do
     end
 
     test "causes must be sorted and unique" do
-      signer = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
       a = Ref.evidence("a")
       b = Ref.evidence("b")
       [low, high] = Enum.sort([a, b])
@@ -264,36 +344,34 @@ defmodule Recurse.Provenance.CoreTest do
   end
 
   describe "envelope" do
-    for algorithm <- ["ed25519", "es256"] do
-      test "#{algorithm}: sign, open and verify round-trip; identity excludes the signature" do
-        signer = Key.generate(unquote(algorithm))
-        evidence = tool_call(signer, profile(signer), 1, nil)
+    test "ml-dsa-87: sign, open and verify round-trip; identity excludes the signature" do
+      signer = Key.generate("ml-dsa-87")
+      evidence = tool_call(signer, profile(signer), 1, nil)
 
-        assert {:ok, %{envelope: envelope, ref: ref, payload: payload}} =
-                 Envelope.sign(evidence, signer)
+      assert {:ok, %{envelope: envelope, ref: ref, payload: payload}} =
+               Envelope.sign(evidence, signer)
 
-        assert Map.keys(envelope) == ["payload", "payloadType", "signatures"]
-        assert ref == Ref.evidence(payload)
+      assert Map.keys(envelope) == ["payload", "payloadType", "signatures"]
+      assert ref == Ref.evidence(payload)
 
-        assert {:ok, opened} = Envelope.open(envelope)
-        assert opened.evidence == evidence
-        assert opened.ref == ref
+      assert {:ok, opened} = Envelope.open(envelope)
+      assert opened.evidence == evidence
+      assert opened.ref == ref
 
-        keys = %{signer.key_id => %{algorithm: unquote(algorithm), bytes: signer.public_key}}
-        assert :ok = Envelope.verify(opened, keys)
-        assert {:error, :missing_key} = Envelope.verify(opened, %{})
-      end
+      keys = %{signer.key_id => %{algorithm: "ml-dsa-87", bytes: signer.public_key}}
+      assert :ok = Envelope.verify(opened, keys)
+      assert {:error, :missing_key} = Envelope.verify(opened, %{})
     end
 
     test "a signer cannot issue a record naming another issuer" do
-      signer = Key.generate("ed25519")
-      other = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
+      other = Key.generate("ml-dsa-87")
       evidence = tool_call(signer, profile(signer), 1, nil)
       assert {:error, :issuer_is_not_signer} = Envelope.sign(evidence, other)
     end
 
     test "a tampered payload fails verification and changes identity" do
-      signer = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
 
       {:ok, %{envelope: envelope, ref: ref}} =
         Envelope.sign(tool_call(signer, profile(signer), 1, nil), signer)
@@ -305,12 +383,12 @@ defmodule Recurse.Provenance.CoreTest do
 
       assert {:ok, opened} = Envelope.open(tampered)
       refute opened.ref == ref
-      keys = %{signer.key_id => %{algorithm: "ed25519", bytes: signer.public_key}}
+      keys = %{signer.key_id => %{algorithm: "ml-dsa-87", bytes: signer.public_key}}
       assert {:error, :bad_signature} = Envelope.verify(opened, keys)
     end
 
     test "a payload that is valid JSON but not canonical is refused, not normalised" do
-      signer = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
 
       {:ok, %{envelope: envelope}} =
         Envelope.sign(tool_call(signer, profile(signer), 1, nil), signer)
@@ -323,7 +401,7 @@ defmodule Recurse.Provenance.CoreTest do
     end
 
     test "extra wrapper fields, no signature and a repeated signer are refused" do
-      signer = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
 
       {:ok, %{envelope: envelope}} =
         Envelope.sign(tool_call(signer, profile(signer), 1, nil), signer)
@@ -338,8 +416,8 @@ defmodule Recurse.Provenance.CoreTest do
     end
 
     test "several signers sign the same message, the issuer first" do
-      issuer = Key.generate("ed25519")
-      second = Key.generate("es384")
+      issuer = Key.generate("ml-dsa-87")
+      second = Key.generate("ml-dsa-87")
       evidence = tool_call(issuer, profile(issuer), 1, nil)
 
       keys =
@@ -386,22 +464,22 @@ defmodule Recurse.Provenance.CoreTest do
     end
 
     test "a key filed under the wrong id is a mismatch" do
-      signer = Key.generate("ed25519")
-      other = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
+      other = Key.generate("ml-dsa-87")
 
       {:ok, %{envelope: envelope}} =
         Envelope.sign(tool_call(signer, profile(signer), 1, nil), signer)
 
       {:ok, opened} = Envelope.open(envelope)
 
-      keys = %{signer.key_id => %{algorithm: "ed25519", bytes: other.public_key}}
+      keys = %{signer.key_id => %{algorithm: "ml-dsa-87", bytes: other.public_key}}
       assert {:error, :key_mismatch} = Envelope.verify(opened, keys)
     end
   end
 
   describe "profile" do
     test "a record within its profile's bounds passes; outside them it does not" do
-      signer = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
       p = profile(signer)
       evidence = tool_call(signer, p, 1, nil)
 
@@ -421,8 +499,8 @@ defmodule Recurse.Provenance.CoreTest do
     end
 
     test "sealing authority is separate from issuing authority" do
-      signer = Key.generate("ed25519")
-      other = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
+      other = Key.generate("ml-dsa-87")
       p = profile(signer)
 
       assert Profile.sealer?(p, @stream, signer.key_id)
@@ -431,7 +509,7 @@ defmodule Recurse.Provenance.CoreTest do
     end
 
     test "a policy-required kind must be in the schema map" do
-      signer = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
 
       assert {:error, [{"/policyRequiredKinds", _}]} =
                Profile.new(
@@ -462,12 +540,12 @@ defmodule Recurse.Provenance.CoreTest do
     end
 
     test "a seal commits to a contiguous run and every member proves inclusion" do
-      signer = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
       records = chain(signer, profile(signer), 5)
       refs = Enum.map(records, & &1.ref)
 
       {body, manifest_bytes} = Epoch.seal_body(@stream, 1, refs, nil)
-      manifest = Jason.decode!(manifest_bytes)
+      manifest = JSON.decode!(manifest_bytes)
 
       assert body["lastSeq"] == 5
       assert Ref.matches?(body["manifestRef"], manifest_bytes)
@@ -486,10 +564,10 @@ defmodule Recurse.Provenance.CoreTest do
     end
 
     test "the root matches the contract's construction for one, two and three leaves" do
-      h = &:crypto.hash(:sha256, &1)
+      h = &:crypto.hash(:sha384, &1)
       leaf = fn ref -> h.(<<0>> <> Ref.digest!(ref, :evidence)) end
       node = fn l, r -> h.(<<1>> <> l <> r) end
-      hex = &("sha256:" <> Base.encode16(&1, case: :lower))
+      hex = &("sha384:" <> Base.encode16(&1, case: :lower))
       [a, b, c] = Enum.map(["a", "b", "c"], &Ref.evidence/1)
 
       assert Epoch.root([a]) == hex.(leaf.(a))
@@ -498,11 +576,11 @@ defmodule Recurse.Provenance.CoreTest do
     end
 
     test "a reordered, missing or foreign record breaks the seal" do
-      signer = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
       records = chain(signer, profile(signer), 3)
       refs = Enum.map(records, & &1.ref)
       {body, manifest_bytes} = Epoch.seal_body(@stream, 1, refs, nil)
-      manifest = Jason.decode!(manifest_bytes)
+      manifest = JSON.decode!(manifest_bytes)
 
       assert {:error, :records_do_not_match_manifest} =
                Epoch.check_complete(body, manifest, Enum.reverse(records), nil)
@@ -523,7 +601,7 @@ defmodule Recurse.Provenance.CoreTest do
     end
 
     test "a second seal starts after the first and cites it" do
-      signer = Key.generate("ed25519")
+      signer = Key.generate("ml-dsa-87")
       records = chain(signer, profile(signer), 4)
       {first, second} = Enum.split(records, 2)
       {body1, _} = Epoch.seal_body(@stream, 1, Enum.map(first, & &1.ref), nil)
@@ -536,7 +614,7 @@ defmodule Recurse.Provenance.CoreTest do
       assert :ok =
                Epoch.check_complete(
                  body2,
-                 Jason.decode!(manifest_bytes),
+                 JSON.decode!(manifest_bytes),
                  second,
                  List.last(first).ref
                )

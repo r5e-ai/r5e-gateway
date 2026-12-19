@@ -1,0 +1,14 @@
+{
+  "description": "EpochSeal signed by ES384 fails Layer 1 signature with algorithm_not_allowed_for_role.",
+  "minStartSeq": null,
+  "name": "wrong-role-es384-epoch-seal",
+  "trustedChain": null,
+  "trustedProfiles": [
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:e5f4107500c6553ad3a4696e5c6fa4862e1a4743f8d3f9e174feccf2bd0866828450c2ebae56ceb029507e1f1bdb7562"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084"
+  ],
+  "trustedRoots": null
+}

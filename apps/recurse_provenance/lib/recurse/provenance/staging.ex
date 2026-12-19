@@ -32,7 +32,7 @@ defmodule Recurse.Provenance.Staging do
               :ok | {:error, term()}
 
   @doc """
-  The SHA-256 of the content a file at `path` holds, read as a stream.
+  The SHA-384 of the content a file at `path` holds, read as a stream.
   The file may be one this implementation wrote or a plain file.
 
   `expected` is the hash the caller took of the same bytes as they were
@@ -40,8 +40,8 @@ defmodule Recurse.Provenance.Staging do
   byte against the reference anyway may answer with `expected` without
   reading the file again.
   """
-  @callback hash_file(state :: term(), path :: Path.t(), expected :: <<_::256>> | nil) ::
-              {:ok, <<_::256>>} | {:error, term()}
+  @callback hash_file(state :: term(), path :: Path.t(), expected :: <<_::384>> | nil) ::
+              {:ok, <<_::384>>} | {:error, term()}
 
   @doc """
   Move the file at `source` to `target` in this implementation's format,
@@ -101,7 +101,7 @@ defmodule Recurse.Provenance.Staging do
       {:ok,
        path
        |> File.stream!(64 * 1024)
-       |> Enum.reduce(:crypto.hash_init(:sha256), &:crypto.hash_update(&2, &1))
+       |> Enum.reduce(:crypto.hash_init(:sha384), &:crypto.hash_update(&2, &1))
        |> :crypto.hash_final()}
     rescue
       error in [File.Error] -> {:error, error.reason}

@@ -57,7 +57,7 @@ defmodule Recurse.Gateway.Admin.ChatHistory.ChatMessage do
 
   @primary_key {:id, :binary_id, autogenerate: true}
   @foreign_key_type :binary_id
-  @derive {Jason.Encoder,
+  @derive {JSON.Encoder,
            only: [
              :id,
              :conversation_id,
@@ -151,7 +151,7 @@ defmodule Recurse.Gateway.Admin.ChatHistory.ChatMessage do
   #     status: :ok | :error,
   #     error: nil | binary}
   #
-  # Atom or string keys are accepted (Ecto/Jason both round-trip atom keys to
+  # Atom or string keys are accepted (Ecto/JSON both round-trip atom keys to
   # strings on JSONB read). Empty list (the default for `:user` rows) passes
   # trivially.
   defp validate_tool_calls_shape(changeset) do

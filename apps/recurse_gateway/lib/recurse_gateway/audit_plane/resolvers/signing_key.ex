@@ -100,7 +100,7 @@ defmodule Recurse.Gateway.AuditPlane.Resolvers.SigningKey do
   end
 
   @typedoc "The archive row fields a verifier needs: the PEM and what it signs with."
-  @type record :: %{public_key_pem: binary(), algorithm: atom() | nil}
+  @type archive_record :: %{public_key_pem: binary(), algorithm: atom() | nil}
 
   @doc """
   Like `fetch_from_archive/2`, but also returns the archived `algorithm`
@@ -110,7 +110,7 @@ defmodule Recurse.Gateway.AuditPlane.Resolvers.SigningKey do
   projection of this.
   """
   @spec fetch_record_from_archive(kms_key_id :: String.t(), key_version :: String.t()) ::
-          {:ok, record(), source()} | {:error, :not_found}
+          {:ok, archive_record(), source()} | {:error, :not_found}
   def fetch_record_from_archive(kms_key_id, key_version)
       when is_binary(kms_key_id) and is_binary(key_version) do
     query =

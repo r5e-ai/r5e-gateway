@@ -43,7 +43,7 @@ defmodule Recurse.Providers.SecretsProvider do
   @type signing_key_handle :: %{
           key_id: String.t(),
           key_version: non_neg_integer(),
-          algorithm: :ed25519 | :ecdsa_p256 | :rsa_pss_2048
+          algorithm: :ml_dsa_87 | :ecdsa_p384 | :ed25519 | :ecdsa_p256 | :rsa_pss_2048
         }
 
   @typedoc "Raw OIDC token string (opaque bearer) used for RFC 8693 exchange."

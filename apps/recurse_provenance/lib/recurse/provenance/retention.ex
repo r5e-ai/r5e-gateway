@@ -30,7 +30,7 @@ defmodule Recurse.Provenance.Retention do
   not there.
   """
 
-  alias Recurse.Provenance.{Evidence, Profile, Ref}
+  alias Recurse.Provenance.{Definitions, Evidence, Ref, Schema, Suite}
   alias Recurse.Provenance.Grammar.Schema, as: GrammarSchema
   alias RecurseVerify.Canonical
 
@@ -70,14 +70,17 @@ defmodule Recurse.Provenance.Retention do
   content. A hold or a disposal names other records' content in
   `targets`; that is not content it produced.
   """
-  @spec content_refs(Evidence.t()) :: [String.t()]
-  def content_refs(evidence) do
-    body =
-      if Evidence.kind_path(evidence) in [@hold, @disposal],
-        do: Map.delete(evidence["body"], "targets"),
-        else: evidence["body"]
+  @spec content_refs(Evidence.t(), Suite.t()) :: [String.t()]
+  def content_refs(evidence, suite \\ Suite.default()) do
+    suite = Suite.resolve(suite)
+    raw_body = Map.get(evidence, "body")
 
-    body |> collect() |> Enum.uniq() |> Enum.filter(&Ref.valid?(&1, :bytes))
+    body =
+      if is_map(raw_body) and Evidence.kind_path(evidence) in [@hold, @disposal],
+        do: Map.delete(raw_body, "targets"),
+        else: raw_body
+
+    body |> collect() |> Enum.uniq() |> Enum.filter(&Ref.valid?(&1, :bytes, suite))
   end
 
   defp collect(value) when is_binary(value), do: [value]
@@ -92,7 +95,9 @@ defmodule Recurse.Provenance.Retention do
   """
   @spec outcomes(map(), %{String.t() => map()}, facts()) :: [raw()]
   def outcomes(%{evidence: evidence} = record, opened, facts) do
-    for content <- content_refs(evidence) do
+    suite = Map.get(facts, :suite, Suite.default())
+
+    for content <- content_refs(evidence, suite) do
       cond do
         Map.has_key?(facts.blobs, content) or facts.base?.(content) ->
           {:ok, "ok", content}
@@ -240,9 +245,12 @@ defmodule Recurse.Provenance.Retention do
   # of at `at`: `{:ok, boolean}`, or `:not_shown` when the profile is not
   # carried or cannot be read.
   defp allowed?(evidence, at, facts) do
+    suite = Map.get(facts, :suite, Suite.default())
+
     with {:ok, bytes} <- Map.fetch(facts.blobs, evidence["profileRef"]),
          {:ok, %{} = profile} <- Canonical.decode_json(bytes),
-         :ok <- Profile.validate(profile) do
+         true <- Canonical.encode(profile) == bytes,
+         :ok <- Schema.validate(Definitions.profile_schema(), profile, suite) do
       case profile["retention"] do
         %{"disposal" => "by-record", "keepContentForSeconds" => seconds} ->
           {:ok, instant(evidence) + seconds * 1_000_000_000 <= at}

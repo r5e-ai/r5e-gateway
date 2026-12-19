@@ -84,7 +84,7 @@ defmodule Recurse.Gateway.Extractors.ClaudeCodeJsonl do
   | read          | "cat"             | file_path                              |
   | search        | "glob" / "grep"   | pattern                                |
   | webfetch      | "get" / "search"  | URL or query                           |
-  | mcp           | tool (e.g. `query_metrics`) | `Jason.encode!(input)` (compact JSON) |
+  | mcp           | tool (e.g. `query_metrics`) | `JSON.encode!(input)` (compact JSON) |
   | agent         | "dispatch"        | "subagent_type: <kind>"                |
   | todo          | "todo"            | "<count> todos"                        |
   | notebook_edit | "patch"           | notebook_path                          |
@@ -485,12 +485,9 @@ defmodule Recurse.Gateway.Extractors.ClaudeCodeJsonl do
     Enum.any?(@workdir_outside_prefixes, &String.starts_with?(path, &1))
   end
 
-  defp outside_workdir?(_), do: false
-
   defp target_resources_for_path(nil), do: []
   defp target_resources_for_path(""), do: []
   defp target_resources_for_path(path) when is_binary(path), do: ["file:" <> path]
-  defp target_resources_for_path(_), do: []
 
   # ---------------------------------------------------------------------------
   # Web — URL / host / scheme
@@ -588,13 +585,11 @@ defmodule Recurse.Gateway.Extractors.ClaudeCodeJsonl do
   defp mcp_argument_body(input) when is_map(input) and map_size(input) == 0, do: nil
 
   defp mcp_argument_body(input) when is_map(input) do
-    case Jason.encode(input) do
+    case Recurse.Shared.ToolArgsDecode.encode_term_to_json(input) do
       {:ok, json} -> json
       {:error, _} -> nil
     end
   end
-
-  defp mcp_argument_body(_), do: nil
 
   defp mcp_scope_kind(time_window, _metric) when map_size(time_window) > 0, do: "metrics_query"
   defp mcp_scope_kind(_, metric) when is_binary(metric) and metric != "", do: "metrics_query"

@@ -77,9 +77,12 @@ defmodule Recurse.Gateway.Provenance.Enrolment do
     grants = Enum.filter(opened, &(Evidence.kind_path(&1.evidence) == @endorsement))
     naming = Enum.filter(grants, &(&1.evidence["body"]["subject"] == key_id))
 
-    # The keys the chain is read from: the roots a claimed deployment
-    # declared, or, for a file an operator installed, whoever issued a
-    # grant that rests on nothing above it.
+    deployment_ref =
+      Enum.find_value(opened, fn
+        %{ref: ref, evidence: %{"kind" => "Deployment"}} -> ref
+        _ -> nil
+      end)
+
     tops =
       roots ||
         for(
@@ -89,18 +92,32 @@ defmodule Recurse.Gateway.Provenance.Enrolment do
           do: issuer
         )
 
-    with [_ | _] <- naming || [],
-         [_ | _] <- tops || {:error, :chain_has_no_top},
+    with :ok <- if(naming == [], do: {:error, :no_endorsement_names_this_key}, else: :ok),
+         :ok <-
+           if(is_binary(deployment_ref) and is_list(tops) and tops != [],
+             do: :ok,
+             else: {:error, :chain_has_no_top}
+           ),
          {:ok, wire} <- wire_keys(keys),
+         blobs =
+           for(
+             %{"base64" => text} <- List.wrap(chain_blobs),
+             {:ok, b} <- [Base.decode64(text)],
+             do: {b, nil}
+           ),
          {:ok, bundle} <-
-           Export.build(records: Enum.map(opened, & &1.envelope), keys: wire ++ [own_key]),
-         report = Export.verify(bundle, trusted_roots: tops),
+           Export.build(
+             records: Enum.map(opened, & &1.envelope),
+             keys: wire ++ [own_key],
+             blobs: blobs,
+             seals: List.wrap(Map.get(chain, "seals", []))
+           ),
+         report = Export.verify(bundle, trusted_chain: deployment_ref),
          true <- all_sound?(report) || {:error, :chain_does_not_hold},
          revoked = taken_back(opened, report),
          # A grant that was taken back is no longer acted under.
          [_ | _] = holding <-
-           Enum.reject(holding(naming, report), &MapSet.member?(revoked, &1.ref)) ||
-             {:error, :chain_does_not_hold} do
+           Enum.reject(holding(naming, report), &MapSet.member?(revoked, &1.ref)) do
       {:ok,
        %{
          # The grant badges are issued under, if any lets this gateway vouch.
@@ -117,7 +134,6 @@ defmodule Recurse.Gateway.Provenance.Enrolment do
          blobs: for(%{"ref" => _, "base64" => _} = blob <- List.wrap(chain_blobs), do: blob)
        }}
     else
-      [] when naming == [] -> {:error, :no_endorsement_names_this_key}
       [] -> {:error, :chain_does_not_hold}
       {:error, _} = error -> error
       _ -> {:error, :unreadable_chain}
@@ -296,15 +312,8 @@ defmodule Recurse.Gateway.Provenance.Enrolment do
          message = Envelope.message(payload),
          true <-
            Key.verify(key["algorithm"], message, signature, bytes) || {:error, :bad_signature},
-         {:ok, ours} <- info.signer.sign.(message),
-         envelope = Envelope.assemble(payload, [{info.key_id, ours}, {subject, signature}]),
-         {:ok, %{ref: ref}} <-
-           Pipeline.admit(Runtime.pipeline(), envelope, %{
-             subject => %{algorithm: key["algorithm"], bytes: bytes}
-           }),
-         # In the index before the answer goes out, so the workload's
-         # first record, sent straight away, finds its badge.
-         :ok <- Pipeline.flush(Runtime.pipeline()) do
+         {:ok, ref, envelope} <-
+           admit_or_existing(info, payload, message, subject, key, bytes, signature) do
       # Noted against the workload's key, so that its records can be
       # taken without the badge being sent again, and so that an export
       # of those records carries the badge.
@@ -365,9 +374,35 @@ defmodule Recurse.Gateway.Provenance.Enrolment do
 
   def finalize(_request, _acts_for), do: {:error, :malformed_request}
 
+  # Idempotent replay: if this exact badge payload was already durably
+  # recorded, return the stored envelope byte-for-byte instead of re-signing
+  # (hedged ML-DSA-87 / randomized ECDSA would otherwise emit a different
+  # signature than the one recorded in the chain).
+  defp admit_or_existing(info, payload, message, subject, key, bytes, signature) do
+    ref = Evidence.ref(payload)
+    {module, handle} = info.store
+
+    case module.fetch(handle, ref) do
+      {:ok, %{envelope: existing}} ->
+        {:ok, ref, existing}
+
+      _ ->
+        with {:ok, ours} <- info.signer.sign.(message),
+             envelope = Envelope.assemble(payload, [{info.key_id, ours}, {subject, signature}]),
+             {:ok, %{ref: ^ref}} <-
+               Pipeline.admit(Runtime.pipeline(), envelope, %{
+                 subject => %{algorithm: key["algorithm"], bytes: bytes}
+               }),
+             :ok <- Pipeline.flush(Runtime.pipeline()) do
+          {:ok, ref, envelope}
+        end
+    end
+  end
+
   # -- what the badge says -------------------------------------------------
 
-  defp subject(%{"algorithm" => algorithm, "bytes" => text} = key) when is_binary(text) do
+  defp subject(%{"algorithm" => "ml-dsa-87" = algorithm, "bytes" => text} = key)
+       when is_binary(text) do
     with {:ok, bytes} <- strict64(text),
          {:ok, id} <- Key.id(algorithm, bytes) do
       {:ok, Map.take(key, ["algorithm", "bytes"]), id}
@@ -503,7 +538,7 @@ defmodule Recurse.Gateway.Provenance.Enrolment do
   end
 
   defp ticket_message(payload, expires),
-    do: @ticket_context <> <<0>> <> :crypto.hash(:sha256, payload) <> <<expires::unsigned-64>>
+    do: @ticket_context <> <<0>> <> :crypto.hash(:sha384, payload) <> <<expires::unsigned-64>>
 
   defp strict64(text) when is_binary(text) do
     case Base.decode64(text) do

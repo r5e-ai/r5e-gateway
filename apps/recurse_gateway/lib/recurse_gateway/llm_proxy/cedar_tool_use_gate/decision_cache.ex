@@ -5,9 +5,11 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate.DecisionCache do
 
   ## Cache shape
 
-    * **Key**: `{principal_id, tool_name, tool_args_hash, cedar_bundle_hash}`
-    * **Value**: the `evaluate/2` return value — `{:allow}` |
-      `{:deny, %{...}}` | `{:error, atom()}`
+    * **Key**: structural cryptographic digest of the deterministic Erlang
+      external term encoding of the exact Cedar evaluation payload
+      (`{principal_uid, action_uid, resource_uid, cedar_context, typed_fields,
+      entities_payload, bundle_canonical_hash, deny_on_any_policy_error}`)
+    * **Value**: opaque cached evaluation entry owned by `CedarToolUseGate`
 
   ## Iron-Law check (`elixir:otp-thinking`)
 
@@ -51,11 +53,9 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate.DecisionCache do
   use GenServer
 
   @typedoc """
-  Cache key. Matches the `:ets` lookup tuple shape.
+  Cache key. Structural digest binary built by `CedarToolUseGate.cache_key/3`.
   """
-  @type key ::
-          {principal_id :: String.t(), tool_name :: String.t(), tool_args_hash :: binary(),
-           cedar_bundle_hash :: binary()}
+  @type key :: binary()
 
   @typedoc """
   Cached value — opaque to the cache; the gate consumes its own union.
@@ -176,6 +176,7 @@ defmodule Recurse.Gateway.LlmProxy.CedarToolUseGate.DecisionCache do
   def init(opts) do
     name = Keyword.get(opts, :name, __MODULE__)
     table_name = Keyword.get(opts, :table_name, default_table_name(name))
+    Process.set_label({:recurse_cedar_decision_cache, table_name})
     ttl_ms = Keyword.get(opts, :ttl_ms, @default_ttl_ms)
     max_size = Keyword.get(opts, :max_size, @default_max_size)
 

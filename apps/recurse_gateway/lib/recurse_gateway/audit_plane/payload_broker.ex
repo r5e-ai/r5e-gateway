@@ -150,10 +150,6 @@ defmodule Recurse.Gateway.AuditPlane.PayloadBroker do
       {:error, {:fetch_failed, reason}} ->
         Logger.error(fn -> "payload_broker fetch failed: #{inspect(reason)}" end)
         Authz.send_internal_error(conn, reason)
-
-      {:error, reason} ->
-        Logger.error(fn -> "payload_broker unexpected error: #{inspect(reason)}" end)
-        Authz.send_internal_error(conn, reason)
     end
   end
 

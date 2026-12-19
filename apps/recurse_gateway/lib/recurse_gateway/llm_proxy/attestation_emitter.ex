@@ -32,7 +32,9 @@ defmodule Recurse.Gateway.LlmProxy.AttestationEmitter do
   Mirrors the `intents_seen` accumulator on `StreamingProxy` /
   `WebSocketBridge` state.
   """
-  @type intent_decision :: {ToolUseIntent.t(), gate_decision()}
+  @type intent_decision ::
+          {ToolUseIntent.t(), gate_decision()}
+          | {ToolUseIntent.t(), gate_decision(), map()}
 
   @typedoc """
   Cedar gate decisions per `Recurse.Gateway.LlmProxy.CedarToolUseGate`.
@@ -140,7 +142,10 @@ defmodule Recurse.Gateway.LlmProxy.AttestationEmitter do
           optional(:upstream_org_id) => String.t() | nil,
           optional(:upstream_response_headers) => [{String.t(), String.t()}] | nil,
           optional(:request_payload) => PayloadCapture.result() | nil,
-          optional(:response_payload) => PayloadCapture.result() | nil
+          optional(:response_payload) => PayloadCapture.result() | nil,
+          optional(:tls_selected_group) => String.t() | nil,
+          optional(:tls_protocol) => String.t() | nil,
+          optional(:tls_cipher_suite) => String.t() | nil
         }
 
   @typedoc "Which parser read the response, at which version, for which wire format."
@@ -296,13 +301,14 @@ defmodule Recurse.Gateway.LlmProxy.AttestationEmitter do
       not is_binary(call_state[:session_id]) or call_state[:session_id] == "" ->
         {:error, {:invariant, :session_id}}
 
-      not match?(<<_::binary-size(32)>>, call_state[:prompt_hash]) ->
+      not match?(<<_::binary-size(48)>>, call_state[:prompt_hash]) ->
         {:error, {:invariant, :prompt_hash}}
 
-      not match?(<<_::binary-size(32)>>, call_state[:response_hash]) ->
+      not match?(<<_::binary-size(48)>>, call_state[:response_hash]) ->
         {:error, {:invariant, :response_hash}}
 
-      not match?(<<_::binary-size(32)>>, call_state[:cedar_bundle_hash]) ->
+      not (is_binary(call_state[:cedar_bundle_hash]) and
+               byte_size(call_state[:cedar_bundle_hash]) in [32, 48]) ->
         {:error, {:invariant, :cedar_bundle_hash}}
 
       not is_list(call_state[:intents]) ->

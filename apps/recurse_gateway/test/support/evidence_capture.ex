@@ -29,7 +29,7 @@ defmodule Recurse.Gateway.Test.EvidenceCapture do
     start_supervised!(
       {Runtime,
        deployment: "test-#{System.unique_integer([:positive])}",
-       signer: Key.generate("es256"),
+       signer: Key.generate("ml-dsa-87"),
        dir: dir,
        partitions: 2,
        flush_interval_ms: 20}

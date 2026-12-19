@@ -47,18 +47,21 @@ defmodule Recurse.Shared.LlmProxy.Parsers.SharedPropertyTest do
   # Build a single well-formed SSE event with optional event: field
   # and exactly one data: line.
   defp sse_event_gen do
-    gen all event_field <- StreamData.one_of([StreamData.constant(nil), sse_data_value_gen()]),
-            data <- sse_data_value_gen() do
+    gen all(
+          event_field <- StreamData.one_of([StreamData.constant(nil), sse_data_value_gen()]),
+          data <- sse_data_value_gen()
+        ) do
       %{event: event_field, data: data}
     end
   end
 
   defp render_sse_event(%{event: nil, data: data}), do: "data: " <> data <> "\n\n"
+
   defp render_sse_event(%{event: ev, data: data}),
     do: "event: " <> ev <> "\n" <> "data: " <> data <> "\n\n"
 
   defp sse_stream_gen do
-    gen all events <- StreamData.list_of(sse_event_gen(), max_length: 8) do
+    gen all(events <- StreamData.list_of(sse_event_gen(), max_length: 8)) do
       bytes = events |> Enum.map(&render_sse_event/1) |> IO.iodata_to_binary()
       {events, bytes}
     end
@@ -72,7 +75,7 @@ defmodule Recurse.Shared.LlmProxy.Parsers.SharedPropertyTest do
     if size == 0 do
       StreamData.constant([])
     else
-      gen all offsets <- StreamData.list_of(StreamData.integer(0..size), max_length: 10) do
+      gen all(offsets <- StreamData.list_of(StreamData.integer(0..size), max_length: 10)) do
         offsets
         |> Enum.uniq()
         |> Enum.sort()
@@ -92,9 +95,11 @@ defmodule Recurse.Shared.LlmProxy.Parsers.SharedPropertyTest do
   # =========================================================================
 
   property "SSE: any chunked split produces the same events as a single-chunk parse" do
-    check all {events_in, bytes} <- sse_stream_gen(),
-              chunks <- chunked_split_gen(bytes),
-              max_runs: 200 do
+    check all(
+            {events_in, bytes} <- sse_stream_gen(),
+            chunks <- chunked_split_gen(bytes),
+            max_runs: 200
+          ) do
       single = parse_all(Shared.sse_buffer_new(), [bytes])
       multi = parse_all(Shared.sse_buffer_new(), chunks)
 
@@ -128,14 +133,14 @@ defmodule Recurse.Shared.LlmProxy.Parsers.SharedPropertyTest do
   # =========================================================================
 
   property "sse_buffer_push: arbitrary byte input never raises" do
-    check all chunk <- StreamData.binary(), max_runs: 300 do
+    check all(chunk <- StreamData.binary(), max_runs: 300) do
       buf = Shared.sse_buffer_new()
       {_, _events} = Shared.sse_buffer_push(buf, chunk)
     end
   end
 
   property "sse_buffer_push: byte-by-byte feeding never raises" do
-    check all input <- StreamData.binary(max_length: 256), max_runs: 100 do
+    check all(input <- StreamData.binary(max_length: 256), max_runs: 100) do
       Enum.reduce(:binary.bin_to_list(input), Shared.sse_buffer_new(), fn b, buf ->
         {buf2, _evs} = Shared.sse_buffer_push(buf, <<b>>)
         buf2
@@ -144,8 +149,10 @@ defmodule Recurse.Shared.LlmProxy.Parsers.SharedPropertyTest do
   end
 
   property "json_buffer: arbitrary push + try_decode never raises" do
-    check all chunks <- StreamData.list_of(StreamData.binary(), max_length: 8),
-              max_runs: 300 do
+    check all(
+            chunks <- StreamData.list_of(StreamData.binary(), max_length: 8),
+            max_runs: 300
+          ) do
       buf = Enum.reduce(chunks, Shared.json_buffer_new(), &Shared.json_buffer_push(&2, &1))
       result = Shared.json_buffer_try_decode(buf)
 
@@ -155,13 +162,15 @@ defmodule Recurse.Shared.LlmProxy.Parsers.SharedPropertyTest do
     end
   end
 
-  # JSON roundtrip: any value Jason can encode + decode survives a chunked
+  # JSON roundtrip: any value stdlib JSON can encode + decode survives a chunked
   # accumulator. This is the property the per-provider parsers depend on
   # for `arguments.delta` / `input_json_delta` accumulation.
-  property "json_buffer: chunked-feed of Jason-encoded value decodes back to value" do
-    check all value <- json_value_gen(),
-              chunks <- chunks_of_jason(value),
-              max_runs: 200 do
+  property "json_buffer: chunked-feed of JSON-encoded value decodes back to value" do
+    check all(
+            value <- json_value_gen(),
+            chunks <- chunks_of_jason(value),
+            max_runs: 200
+          ) do
       buf = Enum.reduce(chunks, Shared.json_buffer_new(), &Shared.json_buffer_push(&2, &1))
       assert {:ok, ^value} = Shared.json_buffer_try_decode(buf)
     end
@@ -187,13 +196,13 @@ defmodule Recurse.Shared.LlmProxy.Parsers.SharedPropertyTest do
   end
 
   defp chunks_of_jason(value) do
-    bytes = Jason.encode!(value)
+    bytes = JSON.encode!(value)
     size = byte_size(bytes)
 
     if size == 0 do
       StreamData.constant([""])
     else
-      gen all offsets <- StreamData.list_of(StreamData.integer(0..size), max_length: 10) do
+      gen all(offsets <- StreamData.list_of(StreamData.integer(0..size), max_length: 10)) do
         offsets
         |> Enum.uniq()
         |> Enum.sort()

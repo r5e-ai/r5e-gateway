@@ -22,7 +22,7 @@ defmodule RecurseProviders.MixProject do
       config_path: "../../config/config.exs",
       deps_path: "../../deps",
       lockfile: "../../mix.lock",
-      elixir: "~> 1.19",
+      elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps()
@@ -48,23 +48,23 @@ defmodule RecurseProviders.MixProject do
       # Provenance v2 evidence; this app supplies its durable store.
       {:recurse_provenance, in_umbrella: true},
       # Outbound HTTP — upstream LLM, KMS, downstream-service calls (FR-030/047).
-      {:req, "~> 0.5"},
+      {:req, "~> 0.7"},
       # Named HTTP connection pools (F002 T016: :openai_pool, :kms_pool, :s3_pool,
       # :jwks_pool). Finch is referenced directly by the Gateway supervision
       # tree's child specs; declared here so transitively-available in Gateway
       # without Gateway declaring a direct vendor dep (preserves Principle V).
-      {:finch, "~> 0.18"},
+      {:finch, "~> 0.25"},
       # AWS — reference impls for Managed SaaS shape.
-      {:ex_aws, "~> 2.6"},
-      {:ex_aws_s3, "~> 2.5"},
-      {:ex_aws_kms, "~> 2.5"},
+      {:ex_aws, "~> 2.8"},
+      {:ex_aws_s3, "~> 2.6"},
+      {:ex_aws_kms, "~> 2.7"},
       {:ex_aws_secretsmanager, "~> 2.0"},
       # Postgres-Merkle LedgerProvider backend. ecto_sql + postgrex are
       # scoped to the Postgres-Merkle impl under lib/recurse_providers/impls/
       # per Provider-Interface Neutrality (Principle V); the Repo module
       # (Recurse.Providers.Repo) is the concrete boundary.
-      {:ecto_sql, "~> 3.13"},
-      {:postgrex, "~> 0.22"},
+      {:ecto_sql, "~> 3.15"},
+      {:postgrex, "~> 0.23"},
       # Test-only.
       {:mox, "~> 1.2", only: :test},
       {:stream_data, "~> 1.3", only: :test},
@@ -77,8 +77,8 @@ defmodule RecurseProviders.MixProject do
       # Bandit's sibling stack, so pinning it explicitly as a test-only
       # dep is the zero-conflict path. Scoped `only: :test` so it never
       # appears in the production dependency tree.
-      {:plug_cowboy, "~> 2.8", only: :test},
-      {:plug, "~> 1.16", only: :test}
+      {:plug_cowboy, "~> 2.9", only: :test},
+      {:plug, "~> 1.20", only: :test}
     ]
   end
 end

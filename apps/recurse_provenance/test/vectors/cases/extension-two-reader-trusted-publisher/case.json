@@ -1,0 +1,17 @@
+{
+  "description": "Two-reader acceptance (Reader A): sealed extension bundle with RFC 9162 SHA-384 Merkle inclusion proof; reader pins trustedChain and trusts Acme publisher scoped to acme.example.com without R5E endorsement -> signature ok, publication ok, authority ok, epoch ok, membership ok (exit 0), report.definitions shows exact schemaRef and r5eEndorsed=false.",
+  "minStartSeq": null,
+  "name": "extension-two-reader-trusted-publisher",
+  "trustedChain": "evidence:sha384:1ec63cf64b2c621dab8fe80c0e43fb58e3e7d5dae8f5a97c0763aeb2a2aff56522b66d0f8c926e5fb22bbb660113b246",
+  "trustedProfiles": [
+    "bytes:sha384:0494bd097d21915b8618b238b9fbabc6e7a0222e056b0754524c220eb1749a98e0ad7181d57565d3329e80a2fe48e47b",
+    "bytes:sha384:63c2b1898fb6868b34a6524450a9b6234509cbbc4faee7059bbc123b166c55fbce541e99a24e137220ba7aaa432d2c0a",
+    "bytes:sha384:98c1e4a4da6247edb26298e4c4100112eae93628c4b8f04253dc3dd4e65c0c45baaad0c44ae13ebf737a9ecd87739fad",
+    "bytes:sha384:c4b8150eeed9df15226d3bef81569fbee5abdf8dc924ff4009f54fafff932596509fd08a1e467b01ed1d5b642d1acff5"
+  ],
+  "trustedPublishers": [
+    "key:ml-dsa-87:sha384:ead25a141e6fb890a28aeef442ed2a255780a22e9973372d7967a75be824a5c49cb4650e03ca156e37a9328a0df05084=r5e.io",
+    "key:ml-dsa-87:sha384:62deba6e7399b0a0d9e6c260a63a1a53680a72479e5f7f31a7bd4bbfe6d1be77143bb4d921537fc55f59cbbfe0b46293=acme.example.com"
+  ],
+  "trustedRoots": null
+}

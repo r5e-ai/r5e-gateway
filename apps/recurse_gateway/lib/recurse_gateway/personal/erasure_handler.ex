@@ -216,7 +216,7 @@ defmodule Recurse.Gateway.Personal.ErasureHandler do
       |> then(&["{", &1, "}"])
       |> IO.iodata_to_binary()
 
-    "sha256:" <> Base.encode16(:crypto.hash(:sha256, canonical), case: :lower)
+    "sha384:" <> Base.encode16(:crypto.hash(:sha384, canonical), case: :lower)
   end
 
   defp resolve_approval(

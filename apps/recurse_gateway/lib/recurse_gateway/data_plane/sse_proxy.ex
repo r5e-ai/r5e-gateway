@@ -250,7 +250,7 @@ defmodule Recurse.Gateway.DataPlane.SseProxy do
           do: payload
 
     Enum.flat_map(data_payloads, fn raw ->
-      case Jason.decode(raw) do
+      case JSON.decode(raw) do
         {:ok, %{} = decoded} -> [decoded]
         _ -> []
       end
